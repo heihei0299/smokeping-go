@@ -30,11 +30,15 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 	r5Cut := bucketCut(now.Add(-s.retention.Rollup5m), 300)
 	r1Cut := bucketCut(now.Add(-s.retention.Rollup1h), 3600)
 
+	// Clear any orphan queue rows left by an interrupted earlier pass before
+	// running retention work. Their rounds are gone, so they can never be
+	// evaluated and must not linger in the queue.
+	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+		return st, err
+	}
+
 	var err error
-	if st.RawDeleted, err = s.deleteBatched(ctx,
-		`DELETE FROM rounds WHERE rowid IN (SELECT rowid FROM rounds WHERE scheduled_at < ? LIMIT 10000)`,
-		rawCut,
-	); err != nil {
+	if st.RawDeleted, err = s.deleteExpiredRounds(ctx, rawCut); err != nil {
 		return st, err
 	}
 	if st.Rollup5mDel, err = s.deleteBatched(ctx,
@@ -59,13 +63,7 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 	defer tx.Rollback()
 	// Drop queued evaluations whose raw round has expired; they can no longer
 	// be evaluated and would otherwise stay in the queue forever.
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM alert_pending
-		WHERE NOT EXISTS (
-			SELECT 1 FROM rounds r
-			WHERE r.series_id=alert_pending.series_id
-			  AND r.scheduled_at=alert_pending.scheduled_at
-		)`); err != nil {
+	if _, err := tx.ExecContext(ctx, deleteOrphanAlertPendingSQL); err != nil {
 		return st, fmt.Errorf("storage: cleanup alert pending: %w", err)
 	}
 	cut := now.Add(-time.Hour).Unix()
@@ -114,6 +112,70 @@ func (s *Store) deleteBatched(ctx context.Context, query string, cutoff int64) (
 		n, err := res.RowsAffected()
 		if err != nil {
 			return total, fmt.Errorf("storage: retention delete result: %w", err)
+		}
+		total += n
+		if n < 10000 {
+			return total, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+	}
+}
+
+const deleteOrphanAlertPendingSQL = `
+	DELETE FROM alert_pending
+	WHERE NOT EXISTS (
+		SELECT 1 FROM rounds r
+		WHERE r.series_id=alert_pending.series_id
+		  AND r.scheduled_at=alert_pending.scheduled_at
+	)`
+
+// cleanupOrphanAlertPending removes queue rows whose rounds no longer exist.
+func (s *Store) cleanupOrphanAlertPending(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: begin alert pending cleanup: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, deleteOrphanAlertPendingSQL); err != nil {
+		return fmt.Errorf("storage: cleanup alert pending: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: commit alert pending cleanup: %w", err)
+	}
+	return nil
+}
+
+// deleteExpiredRounds deletes expired raw rounds in bounded batches. Each
+// batch also removes alert_pending rows whose round was just deleted, in the
+// same transaction, so an interrupted maintenance pass cannot leave orphan
+// queue rows behind.
+func (s *Store) deleteExpiredRounds(ctx context.Context, cutoff int64) (int64, error) {
+	var total int64
+	for {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return total, fmt.Errorf("storage: begin retention delete: %w", err)
+		}
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM rounds WHERE rowid IN (SELECT rowid FROM rounds WHERE scheduled_at < ? LIMIT 10000)`,
+			cutoff)
+		if err != nil {
+			tx.Rollback()
+			return total, fmt.Errorf("storage: retention delete: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			tx.Rollback()
+			return total, fmt.Errorf("storage: retention delete result: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, deleteOrphanAlertPendingSQL); err != nil {
+			tx.Rollback()
+			return total, fmt.Errorf("storage: cleanup alert pending: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return total, fmt.Errorf("storage: commit retention delete: %w", err)
 		}
 		total += n
 		if n < 10000 {

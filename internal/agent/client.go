@@ -149,10 +149,17 @@ func (c *Client) Run(ctx context.Context) error {
 				c.logger.Error("agent offline limit exceeded; stopping probes until server returns",
 					"agent", c.cfg.ID, "max_offline", c.cfg.MaxOffline)
 				uctx, ucancel := context.WithTimeout(ctx, 10*time.Second)
-				_ = c.sched.Update(uctx, nil)
+				uerr := c.sched.Update(uctx, nil)
 				ucancel()
-				c.assigned = nil
-				c.offlineStopped = true
+				if uerr != nil {
+					// Keep retrying the stop on later failed polls instead of
+					// pretending the scheduler accepted an empty assignment.
+					c.logger.Warn("failed to stop probes after offline limit; will retry",
+						"agent", c.cfg.ID, "err", uerr)
+				} else {
+					c.assigned = nil
+					c.offlineStopped = true
+				}
 			}
 		}
 		timer.Reset(c.cfg.PollInterval)

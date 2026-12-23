@@ -71,9 +71,10 @@ type Rejection struct {
 // authenticated agent.
 type SyncResponse struct {
 	Protocol int `json:"protocol"`
-	// ServerTime is the legacy arrival timestamp retained for older agents.
-	// New agents use ServerReceivedAt and ServerSentAt for NTP-style offset
-	// estimation so server processing time cancels out.
+	// ServerTime is the legacy completion timestamp retained for older agents;
+	// the server sets it equal to ServerSentAt. New agents use
+	// ServerReceivedAt and ServerSentAt for NTP-style offset estimation so
+	// server processing time cancels out.
 	ServerTime       time.Time          `json:"server_time"`
 	ServerReceivedAt time.Time          `json:"server_received_at,omitempty"`
 	ServerSentAt     time.Time          `json:"server_sent_at,omitempty"`

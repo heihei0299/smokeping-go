@@ -99,6 +99,7 @@ func (s *Store) PendingAlertRounds(ctx context.Context, now time.Time, limit int
 		WHERE p.next_attempt_at<=?
 		  AND p.scheduled_at=(
 			SELECT MIN(p2.scheduled_at) FROM alert_pending p2
+			JOIN rounds r2 ON r2.series_id=p2.series_id AND r2.scheduled_at=p2.scheduled_at
 			WHERE p2.series_id=p.series_id
 		  )
 		ORDER BY p.scheduled_at, p.series_id
@@ -129,15 +130,24 @@ func (s *Store) PendingAlertRounds(ctx context.Context, now time.Time, limit int
 }
 
 // CompleteAlertRound removes a round from the pending alert evaluation queue.
-func (s *Store) CompleteAlertRound(ctx context.Context, seriesKey string, scheduledAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+// The delete is conditional on the queue row generation observed by the
+// caller, matching DeferAlertRound: a duplicate ingest that reset the row while
+// evaluation was in flight increments its generation, so the stale completion
+// leaves the reset row queued for re-evaluation. It reports whether the delete
+// was applied.
+func (s *Store) CompleteAlertRound(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM alert_pending
 		WHERE series_id=(SELECT id FROM series WHERE series_key=?)
-		  AND scheduled_at=?`, seriesKey, scheduledAt.UTC().Unix())
+		  AND scheduled_at=? AND generation=?`, seriesKey, scheduledAt.UTC().Unix(), generation)
 	if err != nil {
-		return fmt.Errorf("storage: complete alert round: %w", err)
+		return false, fmt.Errorf("storage: complete alert round: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: complete alert round result: %w", err)
+	}
+	return n > 0, nil
 }
 
 // DeferAlertRound reschedules a failed evaluation with retry metadata. The

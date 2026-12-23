@@ -399,3 +399,112 @@ func TestResolverSharedLookupTimeoutRetriesLiveWaiter(t *testing.T) {
 		t.Fatalf("lookup calls = %d, want 2", got)
 	}
 }
+
+func TestResolverPropagatesImmediateLookupContextError(t *testing.T) {
+	for _, ctxMode := range []string{"background", "deadline"} {
+		for _, lookupErr := range []error{context.DeadlineExceeded, context.Canceled} {
+			t.Run(ctxMode+"/"+lookupErr.Error(), func(t *testing.T) {
+				var calls atomic.Int32
+				r := &Resolver{
+					TTL: time.Minute,
+					Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+						calls.Add(1)
+						return nil, lookupErr
+					},
+				}
+				ctx := context.Background()
+				cancel := func() {}
+				if ctxMode == "deadline" {
+					ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+				}
+				defer cancel()
+				errCh := make(chan error, 1)
+				go func() {
+					_, err := r.Resolve(ctx, "example.test", "ipv4")
+					errCh <- err
+				}()
+				select {
+				case err := <-errCh:
+					if !errors.Is(err, lookupErr) {
+						t.Fatalf("Resolve error = %v, want %v", err, lookupErr)
+					}
+				case <-time.After(500 * time.Millisecond):
+					t.Fatalf("Resolve did not return promptly after %d lookup calls", calls.Load())
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("lookup calls = %d, want 1 for an immediate context error from Lookup", got)
+				}
+			})
+		}
+	}
+}
+
+func TestResolverBackgroundCallerBoundsRepeatedSharedLookupTimeout(t *testing.T) {
+	var calls atomic.Int32
+	r := &Resolver{
+		TTL:           time.Minute,
+		LookupTimeout: 15 * time.Millisecond,
+		Lookup: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Resolve error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Resolve did not stop after repeated shared lookup timeouts")
+	}
+	if got := calls.Load(); got < 1 || got > maxLookupRetries+1 {
+		t.Fatalf("lookup calls = %d, want between 1 and %d", got, maxLookupRetries+1)
+	}
+}
+
+func TestResolverSharedLookupTimeoutRetriesConcurrentHealthyWaiter(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	r := &Resolver{
+		TTL:           time.Minute,
+		LookupTimeout: 300 * time.Millisecond,
+		Lookup: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.11")}}, nil
+		},
+	}
+	results := make(chan error, 2)
+	go func() {
+		_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+		results <- err
+	}()
+	<-entered
+	go func() {
+		_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+		results <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let the waiter join the first flight
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("resolve failed after shared lookup timeout: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("resolve did not finish")
+		}
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("lookup calls = %d, want 2", got)
+	}
+}

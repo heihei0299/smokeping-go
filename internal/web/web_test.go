@@ -17,6 +17,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
@@ -147,11 +148,11 @@ func TestAgentSyncValidationFixedErrorsAndServerTime(t *testing.T) {
 	if resp.Protocol != agentproto.ProtocolVersion || resp.ConfigVersion != "cfg-v1" {
 		t.Fatalf("unexpected sync response: %+v", resp)
 	}
-	if resp.ServerTime.IsZero() || resp.ServerTime.After(callStart) || resp.ServerTime.Before(before.Add(-time.Millisecond)) {
-		t.Fatalf("server_time=%v not captured at handler arrival (before=%v call=%v)", resp.ServerTime, before, callStart)
+	if resp.ServerReceivedAt.IsZero() || resp.ServerReceivedAt.After(callStart) || resp.ServerReceivedAt.Before(before.Add(-time.Millisecond)) {
+		t.Fatalf("server_received_at=%v not captured at handler arrival (before=%v call=%v)", resp.ServerReceivedAt, before, callStart)
 	}
-	if !resp.ServerReceivedAt.Equal(resp.ServerTime) || resp.ServerReceivedAt.IsZero() {
-		t.Fatalf("server_received_at=%v does not match arrival server_time=%v", resp.ServerReceivedAt, resp.ServerTime)
+	if resp.ServerTime.IsZero() || !resp.ServerTime.Equal(resp.ServerSentAt) {
+		t.Fatalf("legacy server_time=%v does not match completion server_sent_at=%v", resp.ServerTime, resp.ServerSentAt)
 	}
 	if resp.ServerSentAt.Before(callStart) || resp.ServerSentAt.Sub(resp.ServerReceivedAt) < 50*time.Millisecond {
 		t.Fatalf("server_sent_at=%v was not sampled after handler work (received=%v call=%v)",
@@ -297,8 +298,8 @@ func TestClientKeyNormalizationAndForwardedTrust(t *testing.T) {
 			want: "127.0.0.1", sharedLoopback: true,
 		},
 		{
-			name: "x-real-ip fallback", remote: "127.0.0.1:4000",
-			xreal: "2001:db8::2", want: "2001:db8::2",
+			name: "x-real-ip ignored", remote: "127.0.0.1:4000",
+			xreal: "2001:db8::2", want: "127.0.0.1", sharedLoopback: true,
 		},
 		{
 			name: "invalid remote uses unknown", remote: "not-an-address",
@@ -323,6 +324,170 @@ func TestClientKeyNormalizationAndForwardedTrust(t *testing.T) {
 				t.Fatalf("sharedLoopback = %v, want %v", id.sharedLoopback, tc.sharedLoopback)
 			}
 		})
+	}
+}
+
+func TestClientIdentityCombinesMultipleXFFHeaders(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers []string
+		want    string
+		shared  bool
+	}{
+		{
+			name:    "appended header line wins over spoofed left line",
+			headers: []string{"203.0.113.7", "198.51.100.9"},
+			want:    "198.51.100.9",
+		},
+		{
+			name:    "rightmost entry of last header wins across comma lists",
+			headers: []string{"203.0.113.1, 203.0.113.2", "2001:0db8:0:0:0:0:0:1"},
+			want:    "2001:db8::1",
+		},
+		{
+			name:    "mapped ipv4 normalized in last header",
+			headers: []string{"203.0.113.7", "::ffff:192.0.2.10"},
+			want:    "192.0.2.10",
+		},
+		{
+			name:    "malformed rightmost in last header falls back to peer",
+			headers: []string{"203.0.113.7", "not-an-ip"},
+			want:    "127.0.0.1", shared: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			req.RemoteAddr = "127.0.0.1:4000"
+			for _, h := range tc.headers {
+				req.Header.Add("X-Forwarded-For", h)
+			}
+			id := clientIdentityFor(req)
+			if id.key != tc.want || id.sharedLoopback != tc.shared {
+				t.Fatalf("client identity = %+v, want key=%q sharedLoopback=%v", id, tc.want, tc.shared)
+			}
+		})
+	}
+}
+
+func TestLoopbackWithoutForwardedHeaderWarnsOnce(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	s := New(Deps{
+		Config: func() *config.Runtime { return rt },
+		SyncAgent: func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+			return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+		},
+		Version: "test",
+		Logger:  logger,
+	})
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+	for i := 0; i < 3; i++ {
+		rec := doAgentRequest(s, "127.0.0.1:4000", "", "203.0.113.7", "Bearer "+token, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := strings.Count(logs.String(), "loopback proxy request has no usable X-Forwarded-For"); got != 1 {
+		t.Fatalf("shared loopback warning count = %d, logs=%s", got, logs.String())
+	}
+	if got := strings.Count(logs.String(), "X-Real-IP"); got != 0 {
+		t.Fatalf("unexpected X-Real-IP trust warning: %s", logs.String())
+	}
+}
+
+func TestLegacyAgentFormulaGetsServerCompletionTime(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		time.Sleep(60 * time.Millisecond)
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+	})
+	started := time.Now().UTC()
+	rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", []byte(`{"protocol":1,"agent_id":"edge1"}`), "application/json", "Bearer "+token, false)
+	finished := time.Now().UTC()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp agentproto.SyncResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ServerTime.Equal(resp.ServerSentAt) {
+		t.Fatalf("legacy server_time=%v, server_sent_at=%v", resp.ServerTime, resp.ServerSentAt)
+	}
+	// An old agent combines server_time with its local round-trip midpoint.
+	// The server must return its completion time there so processing delay
+	// does not bias the estimate negative.
+	mid := started.Add(finished.Sub(started) / 2)
+	if legacyOffset := resp.ServerTime.Sub(mid); legacyOffset <= 0 {
+		t.Fatalf("legacy offset = %v, want positive completion-time bias (started=%v finished=%v server_time=%v)",
+			legacyOffset, started, finished, resp.ServerTime)
+	}
+	// New agents use the four-timestamp NTP estimate, where processing cancels.
+	ntpOffset := (resp.ServerReceivedAt.Sub(started) + resp.ServerSentAt.Sub(finished)) / 2
+	if ntpOffset < -25*time.Millisecond || ntpOffset > 25*time.Millisecond {
+		t.Fatalf("NTP offset = %v, want near zero despite 60ms server processing", ntpOffset)
+	}
+}
+
+func TestAgentSyncLargeConfigStampsAfterEncoding(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	const count = 3000
+	assignments := make([]model.Assignment, count)
+	for i := range assignments {
+		assignments[i] = model.Assignment{
+			SeriesKey: strings.Repeat("s", 96), TargetID: "t", ProbeName: "p",
+			Host: "example.test", AgentID: "edge1",
+		}
+	}
+	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		time.Sleep(20 * time.Millisecond)
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1", Config: assignments}, nil
+	})
+	started := time.Now().UTC()
+	rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", []byte(`{"protocol":1,"agent_id":"edge1"}`), "application/json", "Bearer "+token, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp agentproto.SyncResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Config) != count {
+		t.Fatalf("config len = %d, want %d", len(resp.Config), count)
+	}
+	if !resp.ServerTime.Equal(resp.ServerSentAt) {
+		t.Fatalf("server_time=%v != server_sent_at=%v", resp.ServerTime, resp.ServerSentAt)
+	}
+	if resp.ServerSentAt.Before(started) || resp.ServerSentAt.Before(resp.ServerReceivedAt) {
+		t.Fatalf("large response sent_at=%v not after start=%v received=%v",
+			resp.ServerSentAt, started, resp.ServerReceivedAt)
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte(syncTimeSentinel.Format(syncTimeLayout))) {
+		t.Fatal("response leaked timestamp sentinel")
+	}
+
+	// Stamping accepts an explicit send time after encoding, proving serialization
+	// time can be excluded from the server_sent_at sample.
+	body, err := encodeAgentSyncResponse(agentproto.SyncResponse{
+		Protocol: agentproto.ProtocolVersion, ServerReceivedAt: started,
+		ConfigVersion: "cfg-v1", Config: assignments,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentAt := time.Date(2026, 1, 1, 12, 0, 0, 987654321, time.UTC)
+	body = stampAgentSyncTimes(body, sentAt)
+	var stamped agentproto.SyncResponse
+	if err := json.Unmarshal(body, &stamped); err != nil {
+		t.Fatalf("stamped response is invalid JSON: %v", err)
+	}
+	if !stamped.ServerTime.Equal(sentAt) || !stamped.ServerSentAt.Equal(sentAt) {
+		t.Fatalf("stamped times = %v / %v, want %v", stamped.ServerTime, stamped.ServerSentAt, sentAt)
 	}
 }
 

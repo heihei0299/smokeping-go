@@ -201,6 +201,12 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// Startup compensation for an earlier interrupted retention pass that left
+	// alert queue rows whose raw rounds no longer exist.
+	if _, err := db.ExecContext(ctx, deleteOrphanAlertPendingSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("storage: cleanup alert pending: %w", err)
+	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value='2'`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("storage: record schema version: %w", err)

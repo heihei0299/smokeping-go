@@ -1292,6 +1292,117 @@ alerts:
 	}
 }
 
+func TestAppRunAbnormalExitWaitsForReloadBeforeClosingStore(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	doc := fmt.Sprintf(`
+server:
+  listen: "not-a-valid-listen-address"
+  data_dir: %q
+  freshness: 10m
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: loop
+    title: loop
+    host: 127.0.0.1
+    probes: [icmp]
+`, dir)
+	if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(cfgPath, rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	pruneEntered := make(chan struct{})
+	releasePrune := make(chan struct{})
+	app.pruneAlertStatesFn = func(ctx context.Context, _ map[string]bool, _ map[string]bool) (int64, error) {
+		close(pruneEntered)
+		<-ctx.Done()
+		<-releasePrune
+		return 0, ctx.Err()
+	}
+
+	reloadCtx, reloadCancel := context.WithCancel(context.Background())
+	var reloadWG sync.WaitGroup
+	reloadWG.Add(1)
+	reloadDone := make(chan error, 1)
+	go func() {
+		defer reloadWG.Done()
+		reloadDone <- app.Reload(reloadCtx)
+	}()
+	select {
+	case <-pruneEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload did not reach prune")
+	}
+
+	hookEntered := make(chan struct{})
+	hookStoreOpen := make(chan error, 1)
+	app.SetBeforeClose(func() {
+		close(hookEntered)
+		reloadCancel()
+		reloadWG.Wait()
+		hookStoreOpen <- app.store.DB().PingContext(context.Background())
+	})
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- app.Run(context.Background()) }()
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not invoke the before-close hook on listener failure")
+	}
+	select {
+	case err := <-runDone:
+		t.Fatalf("App.Run returned while reload still held the store: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := app.store.DB().PingContext(context.Background()); err != nil {
+		t.Fatalf("store closed before reload finished: %v", err)
+	}
+	select {
+	case err := <-reloadDone:
+		t.Fatalf("reload finished before prune release: %v", err)
+	default:
+	}
+	close(releasePrune)
+	if err := <-reloadDone; err == nil {
+		t.Fatal("reload should observe its canceled context")
+	}
+	select {
+	case err := <-hookStoreOpen:
+		if err != nil {
+			t.Fatalf("store was already closed inside before-close hook: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("before-close hook did not finish")
+	}
+	select {
+	case err := <-runDone:
+		if err == nil {
+			t.Fatal("Run unexpectedly succeeded with an invalid listen address")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not return after reload finished")
+	}
+	if err := app.store.DB().PingContext(context.Background()); err == nil {
+		t.Fatal("store remained open after App.Run returned")
+	}
+}
+
 func getBody(t *testing.T, url string, wantStatus int) string {
 	t.Helper()
 	resp, err := http.Get(url)

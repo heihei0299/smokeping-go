@@ -18,6 +18,13 @@ import (
 // others. Callers still stop waiting at their own context deadline.
 const defaultLookupTimeout = 5 * time.Second
 
+// maxLookupRetries bounds how many fresh shared lookups one caller may start
+// after the shared lookup itself expired. Lookup implementations that return a
+// context error on their own are propagated immediately and never consume
+// retries; this cap only protects callers from retrying shared timeouts
+// forever.
+const maxLookupRetries = 2
+
 // Address is one resolved target address.
 type Address struct {
 	IP   net.IP
@@ -41,9 +48,10 @@ type cacheEntry struct {
 }
 
 type inflight struct {
-	done chan struct{}
-	err  error
-	addr Address
+	done          chan struct{}
+	err           error
+	addr          Address
+	sharedExpired bool // the shared lookup context itself expired or was canceled
 }
 
 // Resolver resolves hostnames with a small TTL cache. It never falls back to
@@ -93,6 +101,7 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 		return addr, nil
 	}
 	key := host + "\x00" + family
+	retries := 0
 
 	for {
 		now := time.Now()
@@ -117,7 +126,8 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 				// The shared lookup has its own timeout. A waiter whose own
 				// context is still alive must not inherit that timeout as a
 				// DNS failure; take a fresh flight instead.
-				if isContextError(f.err) {
+				if f.sharedExpired && retries < maxLookupRetries {
+					retries++
 					continue
 				}
 				return Address{}, f.err
@@ -145,7 +155,8 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 			return Address{}, err
 		}
 		if f.err != nil {
-			if isContextError(f.err) {
+			if f.sharedExpired && retries < maxLookupRetries {
+				retries++
 				continue
 			}
 			return Address{}, f.err
@@ -164,6 +175,7 @@ func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *i
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	addrs, err := r.lookup(ctx, host, family)
+	sharedExpired := err != nil && isContextError(err) && ctx.Err() != nil
 	if err == nil && len(addrs) == 0 {
 		err = fmt.Errorf("target %q has no %s address", host, family)
 	}
@@ -183,6 +195,7 @@ func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *i
 		f.addr = addrs[0]
 	}
 	f.err = err
+	f.sharedExpired = sharedExpired
 	close(f.done)
 }
 

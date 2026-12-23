@@ -41,6 +41,12 @@ type pendingFailure struct {
 	errMsg   string
 }
 
+type pendingRetry struct {
+	attempts int
+	next     time.Time
+	errMsg   string
+}
+
 // Dispatcher reads the outbox and delivers notifications sequentially. The
 // configuration provider is called for every delivery so reloads take effect.
 type Dispatcher struct {
@@ -55,6 +61,7 @@ type Dispatcher struct {
 	now              func() time.Time
 	deliveredPending map[int64]time.Time
 	failedPending    map[int64]pendingFailure
+	retryPending     map[int64]pendingRetry
 	deliverFn        func(context.Context, config.Notifier, []byte, string) error
 
 	delivered atomic.Uint64
@@ -74,6 +81,7 @@ func New(store *storage.Store, conf func() map[string]config.Notifier, logger *s
 		now:              func() time.Time { return time.Now().UTC() },
 		deliveredPending: make(map[int64]time.Time),
 		failedPending:    make(map[int64]pendingFailure),
+		retryPending:     make(map[int64]pendingRetry),
 	}
 }
 
@@ -211,6 +219,16 @@ func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) er
 		d.failed.Add(1)
 		return nil
 	}
+	if pr, ok := d.pendingRetry(e.ID); ok {
+		// The previous transient failure was delivered to the outbox but
+		// recording the retry state failed. Retry only that state update;
+		// never resend the notification for this entry.
+		if err := d.retryOutbox(ctx, e.ID, pr.attempts, pr.next, pr.errMsg); err != nil {
+			return err
+		}
+		d.clearPendingRetry(e.ID)
+		return nil
+	}
 	notifier, ok := d.lookup(e.Notifier)
 	if !ok {
 		attempts, errMsg := e.Attempts+1, "notifier is not configured"
@@ -259,8 +277,14 @@ func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) er
 		delay = maxBackoff
 	}
 	next := d.currentTime().Add(delay)
+	errMsg := err.Error()
 	d.logger.Warn("notification attempt failed; will retry", "id", e.ID, "notifier", e.Notifier, "attempt", attempts, "next", next, "err", err)
-	return d.retryOutbox(ctx, e.ID, attempts, next, err.Error())
+	d.recordPendingRetry(e.ID, attempts, next, errMsg)
+	if rerr := d.retryOutbox(ctx, e.ID, attempts, next, errMsg); rerr != nil {
+		return rerr
+	}
+	d.clearPendingRetry(e.ID)
+	return nil
 }
 
 func (d *Dispatcher) deliverNotification(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
@@ -330,6 +354,25 @@ func (d *Dispatcher) clearPendingFailed(id int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.failedPending, id)
+}
+
+func (d *Dispatcher) pendingRetry(id int64) (pendingRetry, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pr, ok := d.retryPending[id]
+	return pr, ok
+}
+
+func (d *Dispatcher) recordPendingRetry(id int64, attempts int, next time.Time, errMsg string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.retryPending[id] = pendingRetry{attempts: attempts, next: next, errMsg: errMsg}
+}
+
+func (d *Dispatcher) clearPendingRetry(id int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.retryPending, id)
 }
 
 func (d *Dispatcher) lookup(name string) (config.Notifier, bool) {

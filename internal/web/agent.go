@@ -13,6 +13,12 @@ import (
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 )
 
+// syncTimeLayout is a fixed-width UTC timestamp so server_time and
+// server_sent_at can be stamped into the already-encoded JSON body.
+const syncTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+var syncTimeSentinel = time.Date(2000, 1, 1, 0, 0, 0, 123456789, time.UTC)
+
 var (
 	errInvalidJSONRequest     = errors.New("invalid JSON request")
 	errUnsupportedContentType = errors.New("Content-Type must be application/json")
@@ -32,7 +38,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusForbidden, "agent API requires HTTPS or an explicit server.allow_insecure_agents setting")
 		return
 	}
-	identity := clientIdentityFor(r)
+	identity := s.clientIdentity(r)
 	ipKey := "ip:" + identity.key
 	if allowed, wait := s.agentIPLimit.allow(ipKey); !allowed {
 		w.Header().Set("Retry-After", retryAfterSeconds(wait))
@@ -131,11 +137,61 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Protocol = agentproto.ProtocolVersion
-	resp.ServerTime = receivedAt
 	resp.ServerReceivedAt = receivedAt
-	resp.ServerSentAt = time.Now().UTC()
 	resp.ConfigVersion = rt.Version
-	writeJSON(w, http.StatusOK, resp)
+	// Encode the full response (including a large assignment list) before
+	// sampling the send timestamp. Serialization time must not bias the
+	// four-timestamp clock estimate reported to the agent.
+	body, err := encodeAgentSyncResponse(resp)
+	if err != nil {
+		s.deps.Logger.Error("encode agent sync", "agent", agentID, "err", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
+		return
+	}
+	body = stampAgentSyncTimes(body, time.Now().UTC())
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+// encodeAgentSyncResponse pre-encodes the response with fixed-width timestamp
+// placeholders. The caller stamps both server_time (legacy completion time)
+// and server_sent_at right before writing the body.
+func encodeAgentSyncResponse(resp agentproto.SyncResponse) ([]byte, error) {
+	resp.ServerTime = syncTimeSentinel
+	resp.ServerSentAt = syncTimeSentinel
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(resp); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func stampAgentSyncTimes(body []byte, sentAt time.Time) []byte {
+	sentinel, err := json.Marshal(syncTimeSentinel)
+	if err != nil {
+		return body
+	}
+	stamp, err := json.Marshal(sentAt.UTC().Format(syncTimeLayout))
+	if err != nil {
+		return body
+	}
+	for _, field := range []string{"server_time", "server_sent_at"} {
+		needle := make([]byte, 0, len(field)+len(sentinel)+4)
+		needle = append(needle, '"')
+		needle = append(needle, field...)
+		needle = append(needle, '"', ':')
+		needle = append(needle, sentinel...)
+		repl := make([]byte, 0, len(field)+len(stamp)+4)
+		repl = append(repl, '"')
+		repl = append(repl, field...)
+		repl = append(repl, '"', ':')
+		repl = append(repl, stamp...)
+		body = bytes.ReplaceAll(body, needle, repl)
+	}
+	return body
 }
 
 // decodeSyncRequest bounds the body, requires JSON, and counts the results

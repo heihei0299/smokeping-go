@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -546,8 +548,8 @@ func TestIngestQueuesAlertEvaluationsInOrderAndRetries(t *testing.T) {
 	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(base) {
 		t.Fatalf("duplicate must not add a second queue row: %+v", pending)
 	}
-	if err := s.CompleteAlertRound(ctx, a.SeriesKey, base); err != nil {
-		t.Fatal(err)
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, pending[0].Generation); err != nil || !applied {
+		t.Fatalf("complete alert round: applied=%v err=%v", applied, err)
 	}
 	pending, err = s.PendingAlertRounds(ctx, base.Add(time.Hour), 100)
 	if err != nil {
@@ -687,8 +689,8 @@ func TestPendingAlertRoundsBarrierPerSeries(t *testing.T) {
 	if len(pending) != 1 || pending[0].Round.SeriesKey != b.SeriesKey || !pending[0].Round.ScheduledAt.Equal(base) {
 		t.Fatalf("expected only series B while A's earliest is deferred: %+v", pending)
 	}
-	if err := s.CompleteAlertRound(ctx, b.SeriesKey, base); err != nil {
-		t.Fatal(err)
+	if applied, err := s.CompleteAlertRound(ctx, b.SeriesKey, base, 0); err != nil || !applied {
+		t.Fatalf("complete series B round: applied=%v err=%v", applied, err)
 	}
 	if pending, err := s.PendingAlertRounds(ctx, base.Add(10*time.Second), 100); err != nil || len(pending) != 0 {
 		t.Fatalf("series A newer round bypassed its deferred barrier: %+v err=%v", pending, err)
@@ -700,8 +702,8 @@ func TestPendingAlertRoundsBarrierPerSeries(t *testing.T) {
 	if len(pending) != 1 || pending[0].Round.SeriesKey != a.SeriesKey || !pending[0].Round.ScheduledAt.Equal(base) || pending[0].Attempts != 1 {
 		t.Fatalf("deferred earliest round not returned after due: %+v", pending)
 	}
-	if err := s.CompleteAlertRound(ctx, a.SeriesKey, base); err != nil {
-		t.Fatal(err)
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, 0); err != nil || !applied {
+		t.Fatalf("complete deferred series A round: applied=%v err=%v", applied, err)
 	}
 	pending, err = s.PendingAlertRounds(ctx, base.Add(5*time.Minute), 100)
 	if err != nil {
@@ -925,6 +927,191 @@ func TestIngestAndMaintainUseOneRetentionCutoffWindow(t *testing.T) {
 		}
 		if sentSum != 6 || valid != 3 {
 			t.Fatalf("%s shrunk under concurrent ingest/maintain: sent=%d valid=%d", table, sentSum, valid)
+		}
+	}
+}
+
+func TestOrphanAlertPendingDoesNotBlockSeriesBarrier(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	older := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	newer := roundAt(a, base.Add(time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0)
+	if res, err := s.IngestRounds(ctx, []model.Round{older, newer}); err != nil || len(res.Inserted) != 2 {
+		t.Fatalf("ingest: %+v err=%v", res, err)
+	}
+	// Simulate an interrupted retention pass: the raw round is gone but its
+	// alert_pending row survived.
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM rounds
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND scheduled_at=?`,
+		a.SeriesKey, older.ScheduledAt.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	var pendingRows int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?)`, a.SeriesKey).Scan(&pendingRows); err != nil {
+		t.Fatal(err)
+	}
+	if pendingRows != 2 {
+		t.Fatalf("expected orphan plus valid pending row, got %d", pendingRows)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(newer.ScheduledAt) {
+		t.Fatalf("orphan pending round blocked newer due round: %+v", pending)
+	}
+	if applied, err := s.SaveAlertEvaluation(ctx, "rule", a.SeriesKey, newer.ScheduledAt.Unix(), nil, nil); err != nil || !applied {
+		t.Fatalf("save newer evaluation: applied=%v err=%v", applied, err)
+	}
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, newer.ScheduledAt, pending[0].Generation); err != nil || !applied {
+		t.Fatalf("complete newer round: applied=%v err=%v", applied, err)
+	}
+	if pending, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 100); err != nil || len(pending) != 0 {
+		t.Fatalf("orphan pending row must not remain eligible: %+v err=%v", pending, err)
+	}
+
+	// Maintain removes the orphan even though its raw round is already gone.
+	s.SetClock(func() time.Time { return base.Add(time.Hour) })
+	if _, err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?)`, a.SeriesKey).Scan(&pendingRows); err != nil {
+		t.Fatal(err)
+	}
+	if pendingRows != 0 {
+		t.Fatalf("Maintain left %d orphan pending rows", pendingRows)
+	}
+}
+
+func TestMaintainDeletesOrphanPendingWithExpiredRawBatch(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	expired := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	retained := roundAt(a, base.Add(time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0)
+	if res, err := s.IngestRounds(ctx, []model.Round{expired, retained}); err != nil || len(res.Inserted) != 2 {
+		t.Fatalf("ingest: %+v err=%v", res, err)
+	}
+	now := base.Add(ret.Raw + 30*time.Second)
+	s.SetClock(func() time.Time { return now })
+	st, err := s.Maintain(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RawDeleted != 1 {
+		t.Fatalf("expected one expired raw round, got %d", st.RawDeleted)
+	}
+	pending, err := s.PendingAlertRounds(ctx, now, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(retained.ScheduledAt) {
+		t.Fatalf("expected only the retained round pending, got %+v", pending)
+	}
+}
+
+func TestCompleteAlertRoundRequiresGeneration(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	round := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	if _, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+		t.Fatal(err)
+	}
+	// A duplicate upload resets the row to immediately due with a new
+	// generation while evaluation of generation 0 is still in flight.
+	if dup, err := s.IngestRounds(ctx, []model.Round{round}); err != nil || dup.Duplicates != 1 {
+		t.Fatalf("duplicate ingest: %+v err=%v", dup, err)
+	}
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, 0); err != nil || applied {
+		t.Fatalf("stale completion must not delete reset row: applied=%v err=%v", applied, err)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Generation != 1 || pending[0].Attempts != 0 {
+		t.Fatalf("reset pending row was swallowed: %+v", pending)
+	}
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, pending[0].Generation); err != nil || !applied {
+		t.Fatalf("current-generation completion: applied=%v err=%v", applied, err)
+	}
+	if pending, err := s.PendingAlertRounds(ctx, base, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("expected empty queue after completion: %+v err=%v", pending, err)
+	}
+}
+
+func TestCompleteAlertRoundConcurrentDuplicateResetKeepsPending(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		at := base.Add(-time.Duration(i) * time.Minute)
+		round := roundAt(a, at, 2, 2, 1000, 1000, 1000, 1000, 0)
+		if _, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := s.CompleteAlertRound(ctx, a.SeriesKey, at, 0); err != nil {
+				errs <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			if dup, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+				errs <- err
+			} else if dup.Duplicates != 1 {
+				errs <- fmt.Errorf("expected duplicate, got %+v", dup)
+			}
+		}()
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("iteration %d: %v", i, err)
+		}
+		var rows int
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM alert_pending
+			WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND scheduled_at=?`,
+			a.SeriesKey, at.Unix()).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 1 {
+			t.Fatalf("iteration %d: duplicate upload plus stale completion swallowed pending row", i)
 		}
 	}
 }

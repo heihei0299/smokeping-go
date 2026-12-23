@@ -679,3 +679,59 @@ func TestTerminalFailureStateMemoryPreventsResendAfterDBError(t *testing.T) {
 		t.Fatalf("stats delivered=%d failed=%d", delivered, failed)
 	}
 }
+
+func TestTransientRetryStateWriteFailurePreventsResend(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := notifyStore(t)
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
+	conf := map[string]config.Notifier{
+		"hook": {Name: "hook", Type: "webhook", URL: "http://invalid.test", Timeout: time.Second},
+	}
+	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d.SetClock(func() time.Time { return base })
+	d.SetRetryPolicy(5, time.Hour)
+	var calls atomic.Int32
+	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+		calls.Add(1)
+		return fmt.Errorf("temporary delivery failure")
+	}
+
+	entries := pendingAt(t, s, base)
+	if len(entries) != 1 {
+		t.Fatalf("want one pending entry, got %d", len(entries))
+	}
+	if _, err := s.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER fail_retry_outbox_update BEFORE UPDATE ON outbox
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'retry update failed'); END;`, entries[0].ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.deliverEntry(context.Background(), entries[0]); err == nil {
+		t.Fatal("expected retry state write failure")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("delivery calls after failed retry write = %d, want 1", calls.Load())
+	}
+	if remaining := pendingAt(t, s, base); len(remaining) != 1 || remaining[0].Attempts != 0 {
+		t.Fatalf("failed retry write should leave old state pending: %+v", remaining)
+	}
+
+	if _, err := s.DB().Exec(`DROP TRIGGER fail_retry_outbox_update`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.deliverEntry(context.Background(), entries[0]); err != nil {
+		t.Fatalf("retry state retry: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("retry state update resent notification: calls = %d", calls.Load())
+	}
+	if remaining := pendingAt(t, s, base); len(remaining) != 0 {
+		t.Fatalf("retry state was not advanced after recovery: %+v", remaining)
+	}
+	later := pendingAt(t, s, base.Add(2*time.Hour))
+	if len(later) != 1 || later[0].Attempts != 1 {
+		t.Fatalf("pending entry after backoff = %+v, want one entry with attempts=1", later)
+	}
+	if delivered, failed := d.Stats(); delivered != 0 || failed != 0 {
+		t.Fatalf("stats delivered=%d failed=%d", delivered, failed)
+	}
+}

@@ -18,9 +18,11 @@ type clientIdentity struct {
 
 // clientIdentity derives a rate-limit key from the direct peer. Forwarded
 // headers are trusted only when the immediate peer is loopback, which matches
-// the documented local reverse-proxy deployment. X-Forwarded-For is read from
-// the right because the nearest trusted proxy appends the real client address
-// there; any attacker-supplied values are to its left.
+// the documented local reverse-proxy deployment. All X-Forwarded-For header
+// lines are merged and read from the right because the nearest trusted proxy
+// appends the real client address there; any attacker-supplied values are to
+// its left. X-Real-IP is not trusted: a proxy may forward a client-supplied
+// value in that header, and its trust boundary is not established here.
 func clientIdentityFor(r *http.Request) clientIdentity {
 	peer, ok := parseRemoteAddr(r.RemoteAddr)
 	fallback := "unknown"
@@ -30,8 +32,8 @@ func clientIdentityFor(r *http.Request) clientIdentity {
 	if !ok || !peer.IsLoopback() {
 		return clientIdentity{key: fallback}
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
+	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+		parts := strings.Split(strings.Join(values, ","), ",")
 		if key, valid := normalizeIP(parts[len(parts)-1]); valid {
 			return clientIdentity{key: key, forwarded: true}
 		}
@@ -39,10 +41,19 @@ func clientIdentityFor(r *http.Request) clientIdentity {
 		// established. Do not fall back to a spoofable value on the left.
 		return clientIdentity{key: fallback, sharedLoopback: true}
 	}
-	if key, valid := normalizeIP(r.Header.Get("X-Real-IP")); valid {
-		return clientIdentity{key: key, forwarded: true}
-	}
 	return clientIdentity{key: fallback, sharedLoopback: true}
+}
+
+// clientIdentity wraps clientIdentityFor and warns once when a loopback proxy
+// forwards no usable client address, which makes every client share one
+// loopback rate-limit and authentication-backoff bucket.
+func (s *Server) clientIdentity(r *http.Request) clientIdentity {
+	id := clientIdentityFor(r)
+	if id.sharedLoopback && s.loopbackWarn.CompareAndSwap(false, true) {
+		s.deps.Logger.Warn("loopback proxy request has no usable X-Forwarded-For; configure the proxy to overwrite or append X-Forwarded-For with the client address so rate limits and authentication backoff do not share the loopback bucket",
+			"remote", r.RemoteAddr)
+	}
+	return id
 }
 
 func clientKey(r *http.Request) string {

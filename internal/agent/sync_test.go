@@ -226,3 +226,99 @@ func TestPendingRealignSurvivesApplyFailure(t *testing.T) {
 		t.Fatalf("realign calls = %d, want 2", realigns)
 	}
 }
+
+type offlineStopScheduler struct {
+	mu            sync.Mutex
+	updates       int
+	client        *Client
+	called        chan int
+	sawRetained   bool
+	sawNotStopped bool
+}
+
+func (f *offlineStopScheduler) Run(context.Context, []model.Assignment) {}
+
+func (f *offlineStopScheduler) Update(_ context.Context, _ []model.Assignment) error {
+	f.mu.Lock()
+	f.updates++
+	n := f.updates
+	f.mu.Unlock()
+	if n == 1 {
+		f.called <- n
+		return errors.New("update failed")
+	}
+	if n == 2 {
+		// Called from the Run goroutine, so reading fields that Run owns is
+		// safe here and proves the failed stop did not commit a stopped state.
+		f.mu.Lock()
+		f.sawRetained = len(f.client.assigned) == 1
+		f.sawNotStopped = !f.client.offlineStopped
+		f.mu.Unlock()
+		f.called <- n
+	}
+	return nil
+}
+
+func (f *offlineStopScheduler) Realign(context.Context, []model.Assignment) error { return nil }
+
+func TestOfflineStopRetriesAfterSchedulerUpdateFailure(t *testing.T) {
+	sp, err := openSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sp.Close() })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c := testClient()
+	c.cfg.ServerURL = srv.URL
+	c.cfg.Token = "test-token"
+	c.cfg.PollInterval = 50 * time.Millisecond
+	c.cfg.MaxOffline = time.Nanosecond
+	c.version = "test"
+	c.spool = sp
+	c.http = srv.Client()
+	initial := []model.Assignment{testAgentAssignment()}
+	c.assigned = initial
+	f := &offlineStopScheduler{client: c, called: make(chan int, 2)}
+	c.sched = f
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	for want := 1; want <= 2; want++ {
+		select {
+		case got := <-f.called:
+			if got != want {
+				t.Fatalf("scheduler update call = %d, want %d", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			cancel()
+			<-done
+			t.Fatalf("scheduler update call %d did not happen", want)
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	f.mu.Lock()
+	sawRetained, sawNotStopped := f.sawRetained, f.sawNotStopped
+	f.mu.Unlock()
+	if !sawRetained || !sawNotStopped {
+		t.Fatalf("failed stop committed state early: assignedRetained=%v offlineStopped=%v",
+			sawRetained, sawNotStopped)
+	}
+	if len(c.assigned) != 0 || !c.offlineStopped {
+		t.Fatalf("successful retry did not stop probes: assigned=%d offlineStopped=%v",
+			len(c.assigned), c.offlineStopped)
+	}
+}

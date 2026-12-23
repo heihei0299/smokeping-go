@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
@@ -76,6 +77,7 @@ type Server struct {
 	agentIDLimit *keyedLimiter
 	authFailures *authFailureTracker
 	syncSem      chan struct{}
+	loopbackWarn atomic.Bool
 
 	authMu     sync.Mutex
 	authRT     *config.Runtime
@@ -179,7 +181,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		strings.HasPrefix(r.URL.Path, "/api/v1/") {
-		if ok, wait := s.readLimiter.allow(clientKey(r)); !ok {
+		if ok, wait := s.readLimiter.allow(s.clientIdentity(r).key); !ok {
 			h.Set("Retry-After", retryAfterSeconds(wait))
 			writeAPIError(w, http.StatusTooManyRequests, "too many requests")
 			return

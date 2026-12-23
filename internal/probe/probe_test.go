@@ -172,8 +172,40 @@ func TestExpiredContextBeforeSampleIsNotAttempted(t *testing.T) {
 		}
 	}
 	out := collectOutcome(results, infra, "")
-	if out.Sent != 0 || out.Received != 0 {
-		t.Fatalf("zero-attempt outcome = %+v, want Sent=0 Received=0", out)
+	if out.Sent != 0 || out.Received != 0 || len(out.RTTs) != 0 {
+		t.Fatalf("zero-attempt outcome = %+v, want Sent=0 Received=0 and no RTTs", out)
+	}
+	if !out.Infra || out.Error == "" || !strings.Contains(out.ErrorDetail, "no probe attempts") {
+		t.Fatalf("zero-attempt outcome must be explicit infra failure, got %+v", out)
+	}
+}
+
+func TestMeasureZeroAttemptIsExplicitInfraFailure(t *testing.T) {
+	for _, typ := range []string{model.ProbePing, model.ProbeTCP, model.ProbeUDP} {
+		t.Run(typ, func(t *testing.T) {
+			p, err := New(typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel()
+			port := 80
+			mode := model.UDPReply
+			if typ == model.ProbePing {
+				port, mode = 0, ""
+			} else if typ == model.ProbeTCP {
+				mode = ""
+			}
+			req := baseRequest("127.0.0.1", port, mode, time.Second)
+			req.Samples = 3
+			out := p.Measure(ctx, req)
+			if !out.Infra || out.Sent != 0 || out.Received != 0 {
+				t.Fatalf("measure with expired context = %+v, want Infra with sent=0 received=0", out)
+			}
+			if out.Error == "" || !strings.Contains(out.ErrorDetail, "no probe attempts") {
+				t.Fatalf("zero-attempt measure missing explicit error/detail: %+v", out)
+			}
+		})
 	}
 }
 
@@ -195,8 +227,14 @@ func TestAttemptedSampleTimeoutRemainsAttempted(t *testing.T) {
 		t.Fatalf("attempted timeout result = %+v", results)
 	}
 	out := collectOutcome(results, infra, "")
+	if out.Infra {
+		t.Fatalf("attempted timeout outcome must not be infrastructure: %+v", out)
+	}
 	if out.Sent != 1 || out.Received != 0 {
 		t.Fatalf("attempted timeout outcome = %+v, want Sent=1 Received=0", out)
+	}
+	if out.Error != model.ErrorTimeout {
+		t.Fatalf("attempted timeout error = %q, want %q", out.Error, model.ErrorTimeout)
 	}
 }
 

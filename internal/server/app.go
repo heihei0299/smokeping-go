@@ -47,6 +47,10 @@ type App struct {
 	pruneRetry  atomic.Bool
 	now         func() time.Time
 
+	beforeCloseMu   sync.Mutex
+	beforeCloseOnce sync.Once
+	beforeClose     func()
+
 	rt atomic.Pointer[config.Runtime]
 
 	// Test seams; nil falls back to the concrete dependency.
@@ -192,9 +196,32 @@ func alertKeepSets(rt *config.Runtime) (rules, series map[string]bool) {
 	return rules, series
 }
 
+// SetBeforeClose registers a hook that runs once immediately before the store
+// is closed, after Run has stopped its workers. It lets the process lifecycle
+// cancel and wait for operations that still use the store (such as an in-flight
+// configuration reload) before storage is torn down. It must be set before Run
+// starts; later calls are ignored for a hook that already ran.
+func (a *App) SetBeforeClose(fn func()) {
+	a.beforeCloseMu.Lock()
+	a.beforeClose = fn
+	a.beforeCloseMu.Unlock()
+}
+
+func (a *App) runBeforeClose() {
+	a.beforeCloseOnce.Do(func() {
+		a.beforeCloseMu.Lock()
+		fn := a.beforeClose
+		a.beforeCloseMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
+}
+
 // Close closes the store. Run closes it on return; tests that construct an
-// App without Run must call Close.
+// App without Run must call Close. A registered before-close hook runs first.
 func (a *App) Close() error {
+	a.runBeforeClose()
 	if a.storeClosed.Swap(true) {
 		return nil
 	}
@@ -497,9 +524,15 @@ func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime,
 	meta, err := a.store.LookupSeries(ctx, pr.Round.SeriesKey)
 	if err != nil {
 		if errors.Is(err, storage.ErrSeriesNotFound) {
-			if derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt); derr != nil {
+			applied, derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
+			if derr != nil {
 				a.logger.Error("drop alert evaluation for removed series", "series", pr.Round.SeriesKey, "err", derr)
 				return false
+			}
+			if !applied {
+				a.logger.Info("alert evaluation completion superseded by newer enqueue",
+					"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
+					"generation", pr.Generation)
 			}
 			return true
 		}
@@ -509,9 +542,15 @@ func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime,
 	if !meta.RetiredAt.IsZero() {
 		// Late results for a removed series remain queryable history but must
 		// not recreate alert state after retirement.
-		if derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt); derr != nil {
+		applied, derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
+		if derr != nil {
 			a.logger.Error("complete retired-series alert round", "series", pr.Round.SeriesKey, "err", derr)
 			return false
+		}
+		if !applied {
+			a.logger.Info("alert evaluation completion superseded by newer enqueue",
+				"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
+				"generation", pr.Generation)
 		}
 		return true
 	}
@@ -522,11 +561,19 @@ func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime,
 		}
 		return a.deferPendingAlertRound(ctx, pr, err)
 	}
-	if err := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt); err != nil {
+	applied, err := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
+	if err != nil {
 		// Evaluation may have committed state; the retry will advance the
 		// watermark/state idempotently and complete the queue row.
 		a.logger.Error("complete alert evaluation", "series", pr.Round.SeriesKey, "err", err)
 		return false
+	}
+	if !applied {
+		// A duplicate ingest reset the queue row while evaluation was in
+		// flight. Keep the reset row so it is evaluated again.
+		a.logger.Info("alert evaluation completion superseded by newer enqueue",
+			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
+			"generation", pr.Generation)
 	}
 	return true
 }

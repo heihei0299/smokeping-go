@@ -157,6 +157,14 @@ func runServe(args []string) int {
 		runReloadLoop(reloadCtx, reloads, logger, app.Reload)
 	}()
 
+	// App.Run closes storage on every return path, including an early listener
+	// or TLS failure. Install the shutdown hook so an in-flight SIGHUP reload
+	// is always canceled and finished before the store can be closed.
+	app.SetBeforeClose(func() {
+		reloadCancel()
+		reloadWG.Wait()
+	})
+
 	appDone := make(chan error, 1)
 	go func() { appDone <- app.Run(serveCtx) }()
 

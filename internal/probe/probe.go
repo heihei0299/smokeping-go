@@ -155,6 +155,36 @@ func collectOutcome(results []sampleResult, infra bool, resolved string) model.O
 		}
 		return out
 	}
+	anyAttempted := false
+	for _, r := range results {
+		if r.attempted {
+			anyAttempted = true
+			break
+		}
+	}
+	if !anyAttempted {
+		// No sample entered its probe function (for example because the
+		// round deadline expired first). Report this explicitly as an
+		// infrastructure failure so callers cannot mistake the empty
+		// Sent/Received counts for a successful zero-loss round or target
+		// packet loss.
+		out.Infra = true
+		out.Error = model.ErrorTimeout
+		detail := "no probe attempts"
+		for _, r := range results {
+			switch {
+			case r.detail != "":
+				detail += ": " + r.detail
+			case r.errCode != "":
+				detail += ": " + r.errCode
+			default:
+				continue
+			}
+			break
+		}
+		out.ErrorDetail = detail
+		return out
+	}
 	for _, r := range results {
 		if r.attempted {
 			out.Sent++
@@ -174,8 +204,5 @@ func collectOutcome(results []sampleResult, infra bool, resolved string) model.O
 	if out.Error == "" && out.Received < out.Sent {
 		out.Error = model.ErrorTimeout
 	}
-	// A result with Sent==0 means no sample entered its probe function (for
-	// example because the round deadline expired first). Callers must treat
-	// that as a zero-attempt round rather than fabricating packets sent.
 	return out
 }
