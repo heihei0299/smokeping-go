@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 )
 
 func parseIP(s string) bool {
-	return net.ParseIP(s) != nil
+	_, err := netip.ParseAddr(s)
+	return err == nil
 }
 
 func parseHTTPURL(raw string) (*url.URL, error) {

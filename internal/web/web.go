@@ -3,6 +3,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -16,9 +17,11 @@ import (
 	"io/fs"
 	"log/slog"
 	"mime"
-	"net"
 	"net/http"
+	"path"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
@@ -67,6 +70,16 @@ type Server struct {
 	targetTmpl *template.Template
 	assetHash  map[string]string
 	staticFS   fs.FS
+
+	readLimiter  *keyedLimiter
+	agentIPLimit *keyedLimiter
+	agentIDLimit *keyedLimiter
+	authFailures *authFailureTracker
+	syncSem      chan struct{}
+
+	authMu     sync.Mutex
+	authRT     *config.Runtime
+	authTokens []agentTokenEntry
 }
 
 //go:embed templates/*.html static/*
@@ -99,7 +112,14 @@ func New(deps Deps) *Server {
 			hashes[e.Name()] = hex.EncodeToString(sum[:4])
 		}
 	}
-	s := &Server{deps: deps, mux: http.NewServeMux(), assetHash: hashes, staticFS: staticFS}
+	s := &Server{
+		deps: deps, mux: http.NewServeMux(), assetHash: hashes, staticFS: staticFS,
+		readLimiter:  newKeyedLimiter(30, 120),
+		agentIPLimit: newKeyedLimiter(20, 60),
+		agentIDLimit: newKeyedLimiter(20, 60),
+		authFailures: newAuthFailureTracker(5, time.Second, 5*time.Minute),
+		syncSem:      make(chan struct{}, 16),
+	}
 	funcs := template.FuncMap{"asset": s.assetURL}
 	s.homeTmpl = parseTemplates(funcs, "templates/layout.html", "templates/index.html")
 	s.targetTmpl = parseTemplates(funcs, "templates/layout.html", "templates/target.html")
@@ -143,8 +163,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /readyz", s.handleReady)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
-	static := http.StripPrefix("/static/", http.FileServer(http.FS(s.staticFS)))
-	s.mux.Handle("GET /static/", static)
+	s.mux.HandleFunc("GET /static/{name}", s.handleStatic)
 }
 
 // ServeHTTP applies security headers and routes the request.
@@ -154,12 +173,45 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-	if strings.HasPrefix(r.URL.Path, "/static/") {
-		h.Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
-		h.Set("Cache-Control", "no-store")
+	if requestIsHTTPS(r) {
+		h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+	h.Set("Cache-Control", "no-store")
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		if ok, wait := s.readLimiter.allow(clientKey(r)); !ok {
+			h.Set("Retry-After", retryAfterSeconds(wait))
+			writeAPIError(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if name == "" || strings.Contains(name, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	if _, ok := s.assetHash[name]; !ok {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(s.staticFS, name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Query().Get("v") != "" {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 
 // ServeHTTPContext is a convenience for embedding the handler.
@@ -178,23 +230,60 @@ func (s *Server) runtime() (*config.Runtime, error) {
 	return rt, nil
 }
 
+const maxAgentTokenBytes = 4096
+
+type agentTokenEntry struct {
+	id   string
+	hash [32]byte
+}
+
+// agentTokensFor caches the immutable hash list for one runtime snapshot.
+// Reloads publish a new Runtime pointer, so the cache invalidates naturally.
+func (s *Server) agentTokensFor(rt *config.Runtime) []agentTokenEntry {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.authRT == rt {
+		return s.authTokens
+	}
+	tokens := make([]agentTokenEntry, 0, len(rt.Agents))
+	for id, reg := range rt.Agents {
+		tokens = append(tokens, agentTokenEntry{id: id, hash: reg.TokenHash})
+	}
+	sort.Slice(tokens, func(i, j int) bool { return tokens[i].id < tokens[j].id })
+	s.authRT = rt
+	s.authTokens = tokens
+	return tokens
+}
+
+func (s *Server) authenticateAgent(rt *config.Runtime, header string) (string, bool) {
+	return authenticateTokens(s.agentTokensFor(rt), header)
+}
+
 // authenticateAgent compares the bearer token against all registered agents
 // without short-circuiting on a match.
 func authenticateAgent(rt *config.Runtime, header string) (string, bool) {
+	tokens := make([]agentTokenEntry, 0, len(rt.Agents))
+	for id, reg := range rt.Agents {
+		tokens = append(tokens, agentTokenEntry{id: id, hash: reg.TokenHash})
+	}
+	return authenticateTokens(tokens, header)
+}
+
+func authenticateTokens(tokens []agentTokenEntry, header string) (string, bool) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(header, prefix) {
 		return "", false
 	}
 	token := strings.TrimPrefix(header, prefix)
-	if token == "" || len(token) > 4096 {
+	if token == "" || len(token) > maxAgentTokenBytes {
 		return "", false
 	}
 	sum := sha256.Sum256([]byte(token))
 	matched := ""
 	found := 0
-	for id, reg := range rt.Agents {
-		if subtle.ConstantTimeCompare(sum[:], reg.TokenHash[:]) == 1 {
-			matched = id
+	for _, entry := range tokens {
+		if subtle.ConstantTimeCompare(sum[:], entry.hash[:]) == 1 {
+			matched = entry.id
 			found = 1
 		}
 	}
@@ -202,12 +291,25 @@ func authenticateAgent(rt *config.Runtime, header string) (string, bool) {
 }
 
 func remoteIsLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
+	ip, ok := parseRemoteAddr(addr)
+	return ok && ip.IsLoopback()
+}
+
+// requestIsHTTPS trusts forwarded protocol information only from a local
+// reverse proxy. A remote client cannot opt itself into HSTS with a header.
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !remoteIsLoopback(r.RemoteAddr) {
 		return false
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if proto == "" {
+		return false
+	}
+	parts := strings.Split(proto, ",")
+	return strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "https")
 }
 
 func agentTransportAllowed(r *http.Request, rt *config.Runtime) bool {

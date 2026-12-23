@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -77,5 +79,323 @@ func TestResolverLiteralAndFamilyRules(t *testing.T) {
 	v6, err := r.Resolve(context.Background(), "2001:db8::1", "auto")
 	if err != nil || v6.IP.String() != "2001:db8::1" || !v6.V6 {
 		t.Fatalf("literal v6 = %+v err=%v", v6, err)
+	}
+}
+
+func TestResolverTTLStartsAfterLookup(t *testing.T) {
+	const ttl = 200 * time.Millisecond
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var lookupReturned time.Time
+	r := &Resolver{
+		TTL: ttl,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			close(entered)
+			<-release
+			lookupReturned = time.Now()
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, nil
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+		done <- err
+	}()
+	<-entered
+	time.Sleep(150 * time.Millisecond)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	entry := r.cache["example.test\x00ipv4"]
+	r.mu.Unlock()
+	if entry == nil {
+		t.Fatal("cache entry missing")
+	}
+	if remaining := entry.expires.Sub(lookupReturned); remaining < ttl/2 {
+		t.Fatalf("cache TTL started before lookup finished: expires %s after lookup, want about %s", remaining, ttl)
+	}
+}
+
+func TestResolverCoalescesConcurrentMisses(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			calls.Add(1)
+			once.Do(func() { close(entered) })
+			<-release
+			return []net.IPAddr{
+				{IP: net.ParseIP("192.0.2.1")},
+				{IP: net.ParseIP("192.0.2.2")},
+			}, nil
+		},
+	}
+	const n = 16
+	results := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+			results <- err
+		}()
+	}
+	<-entered
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	for i := 0; i < n; i++ {
+		if err := <-results; err != nil {
+			t.Fatalf("concurrent resolve: %v", err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("lookup calls = %d, want 1", got)
+	}
+}
+
+func TestResolverFailureKeepsConcurrentFreshEntry(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+				return nil, errors.New("dns failed")
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.9")}}, nil
+		},
+	}
+	key := "example.test\x00ipv4"
+	stale := &cacheEntry{
+		addrs:   []Address{{IP: net.ParseIP("192.0.2.1")}},
+		expires: time.Now().Add(-time.Second),
+	}
+	fresh := &cacheEntry{
+		addrs:   []Address{{IP: net.ParseIP("192.0.2.9")}},
+		expires: time.Now().Add(time.Minute),
+	}
+	r.cache = map[string]*cacheEntry{key: stale}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+		errCh <- err
+	}()
+	<-started
+	r.mu.Lock()
+	r.cache[key] = fresh
+	r.mu.Unlock()
+	close(release)
+	if err := <-errCh; err == nil {
+		t.Fatal("expected lookup failure")
+	}
+	r.mu.Lock()
+	got := r.cache[key]
+	r.mu.Unlock()
+	if got != fresh {
+		t.Fatal("failed refresh evicted a concurrently written fresh cache entry")
+	}
+	addr, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || addr.IP.String() != "192.0.2.9" {
+		t.Fatalf("fresh entry should be served from cache: %+v err=%v", addr, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("unexpected extra lookup, calls = %d", calls.Load())
+	}
+}
+
+func TestResolverIPv4MappedLiteralMatchesDNS(t *testing.T) {
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			t.Fatal("literal IP must not call DNS")
+			return nil, nil
+		},
+	}
+	for _, family := range []string{"auto", "ipv4"} {
+		got, err := r.Resolve(context.Background(), "::ffff:192.0.2.1", family)
+		if err != nil || got.IP.String() != "192.0.2.1" || got.V6 {
+			t.Fatalf("mapped literal family=%s: %+v err=%v", family, got, err)
+		}
+	}
+	if _, err := r.Resolve(context.Background(), "::ffff:192.0.2.1", "ipv6"); err == nil {
+		t.Fatal("IPv4-mapped literal must not satisfy family=ipv6")
+	}
+
+	dns := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("::ffff:192.0.2.5")}}, nil
+		},
+	}
+	got, err := dns.Resolve(context.Background(), "example.test", "auto")
+	if err != nil || got.IP.String() != "192.0.2.5" || got.V6 {
+		t.Fatalf("mapped DNS result: %+v err=%v", got, err)
+	}
+}
+
+func TestResolverMappedLiteralWithZoneDropsZone(t *testing.T) {
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			t.Fatal("literal IP must not call DNS")
+			return nil, nil
+		},
+	}
+	got, err := r.Resolve(context.Background(), "::ffff:127.0.0.1%lo", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.IP.String() != "127.0.0.1" || got.V6 || got.Zone != "" || got.String() != "127.0.0.1" {
+		t.Fatalf("mapped literal with zone = %+v (string %q)", got, got.String())
+	}
+}
+
+func TestFilterAddressesDropsZoneForMappedIPv4(t *testing.T) {
+	got := filterAddresses([]net.IPAddr{{IP: net.ParseIP("::ffff:192.0.2.5"), Zone: "eth0"}}, "auto")
+	if len(got) != 1 {
+		t.Fatalf("filterAddresses returned %d results: %+v", len(got), got)
+	}
+	if got[0].IP.String() != "192.0.2.5" || got[0].V6 || got[0].Zone != "" || got[0].String() != "192.0.2.5" {
+		t.Fatalf("mapped DNS address retained IPv6 zone: %+v (string %q)", got[0], got[0].String())
+	}
+}
+
+func TestResolverLeaderCancelDoesNotFailWaiter(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			calls.Add(1)
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, nil
+		},
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(leaderCtx, "example.test", "ipv4")
+		leaderErr <- err
+	}()
+	<-entered
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(context.Background(), "example.test", "ipv4")
+		waiterErr <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let the waiter join the flight
+	cancelLeader()
+	select {
+	case err := <-leaderErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled leader error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled leader did not return promptly")
+	}
+	close(release)
+	select {
+	case err := <-waiterErr:
+		if err != nil {
+			t.Fatalf("healthy waiter failed after leader cancellation: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not finish")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("lookup calls = %d, want 1", got)
+	}
+}
+
+func TestResolverShortTimeoutLeaderDoesNotFailLongWaiter(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	var once sync.Once
+	release := make(chan struct{})
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			calls.Add(1)
+			once.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.7")}}, nil
+		},
+	}
+	leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelLeader()
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(leaderCtx, "example.test", "ipv4")
+		leaderErr <- err
+	}()
+	<-entered
+	waiterCtx, cancelWaiter := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelWaiter()
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(waiterCtx, "example.test", "ipv4")
+		waiterErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond) // let the waiter join the flight
+	select {
+	case err := <-leaderErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short-timeout leader error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("short-timeout leader did not return")
+	}
+	close(release)
+	select {
+	case err := <-waiterErr:
+		if err != nil {
+			t.Fatalf("long-timeout waiter failed after leader timeout: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not finish")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("lookup calls = %d, want 1", got)
+	}
+}
+
+func TestResolverSharedLookupTimeoutRetriesLiveWaiter(t *testing.T) {
+	var calls atomic.Int32
+	r := &Resolver{
+		TTL:           time.Minute,
+		LookupTimeout: 40 * time.Millisecond,
+		Lookup: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			if calls.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.9")}}, nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	got, err := r.Resolve(ctx, "example.test", "ipv4")
+	if err != nil || got.IP.String() != "192.0.2.9" {
+		t.Fatalf("live waiter did not retry after shared lookup timeout: %+v err=%v", got, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("lookup calls = %d, want 2", got)
 	}
 }

@@ -9,6 +9,7 @@ Type=simple
 User=smokeping
 Group=smokeping
 StateDirectory=smokeping
+WorkingDirectory=/var/lib/smokeping
 ExecStart=/usr/local/bin/smokeping serve --config /etc/smokeping/config.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

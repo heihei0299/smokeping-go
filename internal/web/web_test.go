@@ -1,0 +1,620 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/storage"
+)
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func newTestServer(rt *config.Runtime, syncFn func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error)) *Server {
+	return New(Deps{
+		Config:    func() *config.Runtime { return rt },
+		SyncAgent: syncFn,
+		Version:   "test",
+		Logger:    testLogger(),
+	})
+}
+
+func testRuntime() *config.Runtime {
+	return &config.Runtime{
+		Version: "cfg-v1",
+		Server: config.ServerConfig{
+			AllowInsecureAgents: true,
+			Freshness:           time.Minute,
+		},
+	}
+}
+
+func agentRuntime(token string) *config.Runtime {
+	rt := testRuntime()
+	rt.Agents = map[string]config.AgentRegistration{
+		"edge1": {TokenHash: sha256.Sum256([]byte(token))},
+	}
+	return rt
+}
+
+func doRequest(s *Server, method, target string, body []byte, contentType, authorization string, withTLS bool) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, bytes.NewReader(body))
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
+	if withTLS {
+		req.TLS = &tls.ConnectionState{}
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestStaticWhitelistCacheHeadersAndHSTS(t *testing.T) {
+	s := newTestServer(testRuntime(), nil)
+	if rec := doRequest(s, http.MethodGet, "/static/", nil, "", "", false); rec.Code != http.StatusNotFound {
+		t.Fatalf("static directory listing status = %d", rec.Code)
+	}
+	if rec := doRequest(s, http.MethodGet, "/static/app.js", nil, "", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("app.js status = %d", rec.Code)
+	} else {
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("unversioned asset cache-control = %q", cc)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+			t.Fatalf("app.js content-type = %q", ct)
+		}
+	}
+	if rec := doRequest(s, http.MethodGet, "/static/app.js?v=abc123", nil, "", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("versioned app.js status = %d", rec.Code)
+	} else if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("versioned asset cache-control = %q", cc)
+	}
+	if rec := doRequest(s, http.MethodGet, "/static/missing.js?v=abc", nil, "", "", false); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing asset status = %d", rec.Code)
+	} else if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("404 cache-control = %q", cc)
+	}
+	rec := doRequest(s, http.MethodGet, "/static/app.js?unexpected=1", nil, "", "", false)
+	if cc := rec.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
+		t.Fatalf("unversioned asset got immutable cache-control: %q", cc)
+	}
+
+	plain := doRequest(s, http.MethodGet, "/healthz", nil, "", "", false)
+	if h := plain.Header().Get("Strict-Transport-Security"); h != "" {
+		t.Fatalf("HSTS set on plain HTTP: %q", h)
+	}
+	secure := doRequest(s, http.MethodGet, "/healthz", nil, "", "", true)
+	if h := secure.Header().Get("Strict-Transport-Security"); h != "max-age=31536000; includeSubDomains" {
+		t.Fatalf("HSTS = %q", h)
+	}
+}
+
+func TestReadAPIRateLimit(t *testing.T) {
+	s := newTestServer(testRuntime(), nil)
+	s.readLimiter = newKeyedLimiter(1, 1)
+	if rec := doRequest(s, http.MethodGet, "/api/v1/missing", nil, "", "", false); rec.Code != http.StatusNotFound {
+		t.Fatalf("first request status = %d", rec.Code)
+	}
+	rec := doRequest(s, http.MethodGet, "/api/v1/missing", nil, "", "", false)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("limited request status = %d", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("rate-limited response missing Retry-After")
+	}
+}
+
+func TestAgentSyncValidationFixedErrorsAndServerTime(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	var callStart time.Time
+	syncFn := func(ctx context.Context, agentID string, req agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		callStart = time.Now().UTC()
+		time.Sleep(60 * time.Millisecond)
+		return agentproto.SyncResponse{Accepted: len(req.Results)}, nil
+	}
+	s := newTestServer(rt, syncFn)
+	auth := "Bearer " + token
+	valid := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+
+	before := time.Now().UTC()
+	rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", valid, "application/json", auth, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid sync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp agentproto.SyncResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Protocol != agentproto.ProtocolVersion || resp.ConfigVersion != "cfg-v1" {
+		t.Fatalf("unexpected sync response: %+v", resp)
+	}
+	if resp.ServerTime.IsZero() || resp.ServerTime.After(callStart) || resp.ServerTime.Before(before.Add(-time.Millisecond)) {
+		t.Fatalf("server_time=%v not captured at handler arrival (before=%v call=%v)", resp.ServerTime, before, callStart)
+	}
+	if !resp.ServerReceivedAt.Equal(resp.ServerTime) || resp.ServerReceivedAt.IsZero() {
+		t.Fatalf("server_received_at=%v does not match arrival server_time=%v", resp.ServerReceivedAt, resp.ServerTime)
+	}
+	if resp.ServerSentAt.Before(callStart) || resp.ServerSentAt.Sub(resp.ServerReceivedAt) < 50*time.Millisecond {
+		t.Fatalf("server_sent_at=%v was not sampled after handler work (received=%v call=%v)",
+			resp.ServerSentAt, resp.ServerReceivedAt, callStart)
+	}
+
+	cases := []struct {
+		name        string
+		body        []byte
+		contentType string
+		auth        string
+		wantStatus  int
+		wantBody    string
+	}{
+		{"malformed", []byte(`{"protocol":1,`), "application/json", auth, http.StatusBadRequest, "invalid JSON request"},
+		{"unknown field", []byte(`{"protocol":1,"agent_id":"edge1","bogus":1}`), "application/json", auth, http.StatusBadRequest, "invalid JSON request"},
+		{"missing content type", valid, "", auth, http.StatusBadRequest, "Content-Type must be application/json"},
+		{"wrong content type", valid, "text/plain", auth, http.StatusBadRequest, "Content-Type must be application/json"},
+		{"results not array", []byte(`{"protocol":1,"agent_id":"edge1","results":{}}`), "application/json", auth, http.StatusBadRequest, "invalid JSON request"},
+		{"overlong token", valid, "application/json", "Bearer " + strings.Repeat("a", 5000), http.StatusUnauthorized, "invalid agent token"},
+		{"body too large", bytes.Repeat([]byte(" "), agentproto.MaxBodyBytes+16), "application/json", auth, http.StatusRequestEntityTooLarge, "request body is too large"},
+	}
+	tooMany := append([]byte(`{"protocol":1,"agent_id":"edge1","results":[`), []byte(strings.Repeat("{},", agentproto.MaxRoundsPerSync))...)
+	tooMany = append(tooMany, []byte("{}]}")...)
+	cases = append(cases, struct {
+		name        string
+		body        []byte
+		contentType string
+		auth        string
+		wantStatus  int
+		wantBody    string
+	}{"too many results", tooMany, "application/json", auth, http.StatusRequestEntityTooLarge, "too many results in one sync"})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", tc.body, tc.contentType, tc.auth, false)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantBody) {
+				t.Fatalf("body = %s, want %q", rec.Body.String(), tc.wantBody)
+			}
+			for _, leaked := range []string{"unexpected EOF", "cannot unmarshal", "invalid character", "MaxBytesError"} {
+				if strings.Contains(rec.Body.String(), leaked) {
+					t.Fatalf("decoder internals leaked in body: %s", rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestAgentAuthFailureBackoffByIP(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	syncFn := func(ctx context.Context, agentID string, req agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+	}
+	s := newTestServer(rt, syncFn)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s.authFailures = newAuthFailureTracker(2, time.Minute, 5*time.Minute)
+	s.authFailures.now = func() time.Time { return now }
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+	for i := 0; i < 2; i++ {
+		if rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer wrong", false); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d status = %d", i, rec.Code)
+		}
+	}
+	rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer wrong", false)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("backoff status=%d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	// Even the valid token is blocked during the per-IP backoff window.
+	if rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer "+token, false); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("valid token during backoff status = %d", rec.Code)
+	}
+	now = now.Add(2 * time.Minute)
+	if rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer "+token, false); rec.Code != http.StatusOK {
+		t.Fatalf("valid token after backoff status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer wrong", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("failure state not reset after success: status = %d", rec.Code)
+	}
+}
+
+func doAgentRequest(s *Server, remote, xff, xreal, authorization string, body []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agent/sync", bytes.NewReader(body))
+	req.RemoteAddr = remote
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", authorization)
+	if xff != "" {
+		req.Header.Set("X-Forwarded-For", xff)
+	}
+	if xreal != "" {
+		req.Header.Set("X-Real-IP", xreal)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestClientKeyNormalizationAndForwardedTrust(t *testing.T) {
+	cases := []struct {
+		name           string
+		remote         string
+		xff            string
+		xreal          string
+		want           string
+		sharedLoopback bool
+	}{
+		{
+			name: "left spoof ignored", remote: "127.0.0.1:4000",
+			xff: "203.0.113.7, 198.51.100.9", want: "198.51.100.9",
+		},
+		{
+			name: "rightmost with port", remote: "127.0.0.1:4000",
+			xff: "203.0.113.7, [2001:db8::1]:443", want: "2001:db8::1",
+		},
+		{
+			name: "invalid rightmost falls back to peer", remote: "127.0.0.1:4000",
+			xff: "203.0.113.7, not-an-ip", want: "127.0.0.1", sharedLoopback: true,
+		},
+		{
+			name: "ipv6 compressed", remote: "127.0.0.1:4000",
+			xff: "2001:0db8:0:0:0:0:0:1", want: "2001:db8::1",
+		},
+		{
+			name: "ipv6 zone and port removed", remote: "127.0.0.1:4000",
+			xff: "[fe80::1%25eth0]:443", want: "fe80::1",
+		},
+		{
+			name: "ipv4 mapped normalized", remote: "127.0.0.1:4000",
+			xff: "::ffff:192.0.2.10", want: "192.0.2.10",
+		},
+		{
+			name: "remote peer cannot spoof", remote: "198.51.100.20:5555",
+			xff: "203.0.113.7", xreal: "203.0.113.8", want: "198.51.100.20",
+		},
+		{
+			name: "remote ipv6 normalized", remote: "[2001:0db8::1]:5555",
+			xff: "203.0.113.7", want: "2001:db8::1",
+		},
+		{
+			name: "loopback without headers is shared", remote: "127.0.0.1:4000",
+			want: "127.0.0.1", sharedLoopback: true,
+		},
+		{
+			name: "x-real-ip fallback", remote: "127.0.0.1:4000",
+			xreal: "2001:db8::2", want: "2001:db8::2",
+		},
+		{
+			name: "invalid remote uses unknown", remote: "not-an-address",
+			want: "unknown",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			req.RemoteAddr = tc.remote
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if tc.xreal != "" {
+				req.Header.Set("X-Real-IP", tc.xreal)
+			}
+			id := clientIdentityFor(req)
+			if id.key != tc.want {
+				t.Fatalf("client key = %q, want %q", id.key, tc.want)
+			}
+			if id.sharedLoopback != tc.sharedLoopback {
+				t.Fatalf("sharedLoopback = %v, want %v", id.sharedLoopback, tc.sharedLoopback)
+			}
+		})
+	}
+}
+
+func TestLoopbackSharedAuthFailuresDoNotBlockAllAgents(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+	})
+	s.authFailures = newAuthFailureTracker(2, time.Minute, 5*time.Minute)
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+
+	for i := 0; i < 5; i++ {
+		rec := doAgentRequest(s, "127.0.0.1:4000", "", "", "Bearer wrong", body)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("shared loopback failure %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doAgentRequest(s, "127.0.0.1:4000", "", "", "Bearer "+token, body); rec.Code != http.StatusOK {
+		t.Fatalf("valid agent blocked by shared loopback failures: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// A proxy-provided client identity still gets per-IP backoff, and changing
+	// the attacker-controlled left side of XFF does not create a new bucket.
+	for i := 0; i < 2; i++ {
+		xff := "203.0.113.50, 198.51.100.9"
+		if i == 1 {
+			xff = "203.0.113.51, 198.51.100.9"
+		}
+		if rec := doAgentRequest(s, "127.0.0.1:4000", xff, "", "Bearer wrong", body); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("forwarded failure %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	rec := doAgentRequest(s, "127.0.0.1:4000", "203.0.113.52, 198.51.100.9", "", "Bearer wrong", body)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("forwarded identity backoff status=%d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestHSTSOnlyFromLoopbackHTTPSProxy(t *testing.T) {
+	s := newTestServer(testRuntime(), nil)
+	cases := []struct {
+		name   string
+		remote string
+		proto  string
+		want   bool
+	}{
+		{name: "loopback proxy https", remote: "127.0.0.1:4000", proto: "https", want: true},
+		{name: "loopback proxy http", remote: "127.0.0.1:4000", proto: "http", want: false},
+		{name: "loopback no header", remote: "127.0.0.1:4000", want: false},
+		{name: "remote spoof https", remote: "198.51.100.20:5555", proto: "https", want: false},
+		{name: "left proto spoof ignored", remote: "127.0.0.1:4000", proto: "https, http", want: false},
+		{name: "rightmost https", remote: "127.0.0.1:4000", proto: "http, https", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			req.RemoteAddr = tc.remote
+			if tc.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			got := rec.Header().Get("Strict-Transport-Security")
+			if tc.want && got != "max-age=31536000; includeSubDomains" {
+				t.Fatalf("HSTS = %q, want set", got)
+			}
+			if !tc.want && got != "" {
+				t.Fatalf("HSTS = %q, want empty", got)
+			}
+		})
+	}
+}
+
+func TestAgentSyncConcurrencyLimit(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	syncFn := func(ctx context.Context, agentID string, req agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+	}
+	s := newTestServer(rt, syncFn)
+	s.syncSem = make(chan struct{}, 1)
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+	auth := "Bearer " + token
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", auth, false)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first sync did not reach handler")
+	}
+	busy := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", auth, false)
+	if busy.Code != http.StatusServiceUnavailable || !strings.Contains(busy.Body.String(), "agent sync is busy") {
+		t.Fatalf("concurrent request status=%d body=%s", busy.Code, busy.Body.String())
+	}
+	close(release)
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusOK {
+			t.Fatalf("first sync status = %d body=%s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first sync did not finish")
+	}
+}
+
+type gateReader struct {
+	data    []byte
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newGateReader(data []byte) *gateReader {
+	return &gateReader{data: data, started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gateReader) Read(p []byte) (int, error) {
+	g.once.Do(func() {
+		close(g.started)
+		<-g.release
+	})
+	if len(g.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, g.data)
+	g.data = g.data[n:]
+	return n, nil
+}
+
+func TestSlowUploadDoesNotHoldSyncSlot(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+	})
+	s.syncSem = make(chan struct{}, 1)
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+
+	gate := newGateReader(body)
+	slowReq := httptest.NewRequest(http.MethodPost, "/api/v1/agent/sync", gate)
+	slowReq.RemoteAddr = "127.0.0.1:4000"
+	slowReq.Header.Set("Content-Type", "application/json")
+	slowReq.Header.Set("Authorization", "Bearer "+token)
+	slowRec := httptest.NewRecorder()
+	slowDone := make(chan struct{})
+	go func() {
+		s.ServeHTTP(slowRec, slowReq)
+		close(slowDone)
+	}()
+	select {
+	case <-gate.started:
+	case <-time.After(time.Second):
+		t.Fatal("slow upload did not reach body read")
+	}
+
+	// The blocked upload must not own the only DB slot.
+	rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer "+token, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fast request during slow upload status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	close(gate.release)
+	select {
+	case <-slowDone:
+	case <-time.After(time.Second):
+		t.Fatal("slow upload did not finish")
+	}
+	if slowRec.Code != http.StatusOK {
+		t.Fatalf("slow upload status=%d body=%s", slowRec.Code, slowRec.Body.String())
+	}
+}
+
+type blockingResponseWriter struct {
+	header  http.Header
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newBlockingResponseWriter() *blockingResponseWriter {
+	return &blockingResponseWriter{
+		header:  make(http.Header),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *blockingResponseWriter) Header() http.Header { return w.header }
+
+func (w *blockingResponseWriter) WriteHeader(int) {}
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	return len(p), nil
+}
+
+func TestResponseWriteDoesNotHoldSyncSlot(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+	})
+	s.syncSem = make(chan struct{}, 1)
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agent/sync", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:4000"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := newBlockingResponseWriter()
+	done := make(chan struct{})
+	go func() {
+		s.ServeHTTP(w, req)
+		close(done)
+	}()
+	select {
+	case <-w.started:
+	case <-time.After(time.Second):
+		t.Fatal("first response did not block in Write")
+	}
+
+	// The DB slot was released before response serialization/write.
+	rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", "Bearer "+token, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request during blocked response status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	close(w.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("blocked response did not finish")
+	}
+}
+
+func TestAutoStepAlignsWithStorageSourceAndStepRules(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	configs := []config.StorageConfig{
+		{Raw: 48 * time.Hour, Rollup5m: 30 * 24 * time.Hour, Rollup1h: 365 * 24 * time.Hour},
+		{Raw: 7 * 24 * time.Hour, Rollup5m: 30 * 24 * time.Hour, Rollup1h: 365 * 24 * time.Hour},
+		{Raw: 48 * time.Hour, Rollup5m: 72 * time.Hour, Rollup1h: 365 * 24 * time.Hour},
+	}
+	offsets := []time.Duration{
+		-time.Hour, -10 * time.Minute, -5 * time.Minute, -time.Second,
+		0, time.Second, 5 * time.Minute, 10 * time.Minute, time.Hour,
+	}
+	for _, st := range configs {
+		for _, boundary := range []time.Time{now.Add(-st.Raw), now.Add(-st.Rollup5m)} {
+			for _, off := range offsets {
+				from := boundary.Add(off)
+				if !from.Before(now) {
+					continue
+				}
+				step := autoStep(st, from, now, now)
+				stepSec := int64(step / time.Second)
+				if step < time.Second || stepSec*int64(time.Second) != int64(step) {
+					t.Fatalf("invalid step %v for from=%v", step, from)
+				}
+				var minStep time.Duration
+				switch {
+				case !from.Before(now.Add(-st.Raw)):
+					minStep = time.Second
+				case !from.Before(now.Add(-st.Rollup5m)):
+					minStep = 5 * time.Minute
+				default:
+					minStep = time.Hour
+				}
+				minSec := int64(minStep / time.Second)
+				if stepSec < minSec || stepSec%minSec != 0 {
+					t.Fatalf("step %v violates storage source min %v (raw=%v r5=%v from=%v)",
+						step, minStep, st.Raw, st.Rollup5m, from)
+				}
+				outStart := floorUnixSec(from.Unix(), stepSec)
+				toEnd := now.Unix()
+				outEnd := ((toEnd + stepSec - 1) / stepSec) * stepSec
+				n := (outEnd - outStart) / stepSec
+				if n <= 0 || n > storage.MaxQueryPoints {
+					t.Fatalf("point count %d out of bounds for step=%v from=%v", n, step, from)
+				}
+			}
+		}
+	}
+}

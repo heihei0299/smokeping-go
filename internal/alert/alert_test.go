@@ -251,3 +251,109 @@ func TestAlertScopeDoesNotMatchOtherGroup(t *testing.T) {
 		t.Fatalf("out-of-scope series should have no state: %+v", st)
 	}
 }
+
+func TestAlertIgnoresOutOfOrderLateRounds(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	rules := []config.AlertRule{{
+		Name:       "loss-high",
+		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+		For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
+	}}
+	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
+	fireAt := base.Add(2 * time.Minute)
+	engine.SetClock(func() time.Time { return fireAt })
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, fireAt, false, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey); st == nil || st.State != StateFiring {
+		t.Fatalf("expected firing: %+v", st)
+	}
+	// An older healthy round that arrives late must not resolve the alert.
+	lateAt := base.Add(time.Minute)
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, lateAt, true, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey); st == nil || st.State != StateFiring {
+		t.Fatalf("out-of-order round rewound state: %+v", st)
+	}
+	if entries := outbox(t, s, ctx); len(entries) != 1 {
+		t.Fatalf("out-of-order round created notifications: %+v", entries)
+	}
+	nextAt := base.Add(3 * time.Minute)
+	engine.SetClock(func() time.Time { return nextAt })
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, nextAt, true, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey); st == nil || st.State != StateOK {
+		t.Fatalf("newer round should resolve: %+v", st)
+	}
+	if wm, err := s.GetAlertWatermark(ctx, "loss-high", a.SeriesKey); err != nil || wm != nextAt.Unix() {
+		t.Fatalf("watermark = %d err=%v, want %d", wm, err, nextAt.Unix())
+	}
+}
+
+func TestAlertMissingMetricDoesNotResolveFiringRule(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	rules := []config.AlertRule{{
+		Name: "loss-low-high-rtt",
+		Conditions: []config.Condition{
+			{Field: "loss_pct", Op: "lt", Value: 50},
+			{Field: "rtt_avg_ms", Op: "gt", Value: 100},
+		},
+		For: 1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
+	}}
+	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, base, true, 200)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.GetAlertState(ctx, "loss-low-high-rtt", a.SeriesKey); st == nil || st.State != StateFiring {
+		t.Fatalf("expected firing: %+v", st)
+	}
+	// Total loss satisfies the first condition's failure but removes the RTT
+	// metric referenced by the second condition. The state must be held.
+	lossAt := base.Add(time.Minute)
+	engine.SetClock(func() time.Time { return lossAt })
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, lossAt, false, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.GetAlertState(ctx, "loss-low-high-rtt", a.SeriesKey); st == nil || st.State != StateFiring {
+		t.Fatalf("missing metric caused premature recovery: %+v", st)
+	}
+	if entries := outbox(t, s, ctx); len(entries) != 1 {
+		t.Fatalf("missing metric produced notifications: %+v", entries)
+	}
+	// A complete healthy round resolves after ClearFor.
+	okAt := base.Add(2 * time.Minute)
+	engine.SetClock(func() time.Time { return okAt })
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, okAt, true, 50)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.GetAlertState(ctx, "loss-low-high-rtt", a.SeriesKey); st == nil || st.State != StateOK {
+		t.Fatalf("healthy round should resolve: %+v", st)
+	}
+}
+
+func TestQueuedEvaluationBypassesFreshness(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	rules := []config.AlertRule{{
+		Name:       "loss-high",
+		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+		For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
+	}}
+	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
+	rt.Server.Freshness = 30 * time.Second
+	retryAt := base.Add(time.Minute)
+	engine.SetClock(func() time.Time { return retryAt })
+	// The round is one minute old, outside the 30s freshness window, but it
+	// was already admitted to the durable queue.
+	if err := engine.EvaluateQueued(ctx, rt, meta, alertRound(a, base, false, 0)); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey)
+	if st == nil || st.State != StateFiring {
+		t.Fatalf("queued evaluation was dropped by freshness: %+v", st)
+	}
+}

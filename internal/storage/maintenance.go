@@ -17,6 +17,13 @@ type MaintenanceStats struct {
 // Maintain deletes expired raw and rollup data in bounded batches. It never
 // deletes a retired series while any of its rows remain.
 func (s *Store) Maintain(ctx context.Context) (MaintenanceStats, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.maintain(ctx)
+}
+
+// maintain runs one retention pass while the caller holds writeMu.
+func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 	var st MaintenanceStats
 	now := s.now().UTC()
 	rawCut := now.Add(-s.retention.Raw).Unix()
@@ -50,6 +57,17 @@ func (s *Store) Maintain(ctx context.Context) (MaintenanceStats, error) {
 		return st, fmt.Errorf("storage: begin series cleanup: %w", err)
 	}
 	defer tx.Rollback()
+	// Drop queued evaluations whose raw round has expired; they can no longer
+	// be evaluated and would otherwise stay in the queue forever.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM alert_pending
+		WHERE NOT EXISTS (
+			SELECT 1 FROM rounds r
+			WHERE r.series_id=alert_pending.series_id
+			  AND r.scheduled_at=alert_pending.scheduled_at
+		)`); err != nil {
+		return st, fmt.Errorf("storage: cleanup alert pending: %w", err)
+	}
 	cut := now.Add(-time.Hour).Unix()
 	res, err := tx.ExecContext(ctx, `
 		DELETE FROM series
@@ -67,6 +85,10 @@ func (s *Store) Maintain(ctx context.Context) (MaintenanceStats, error) {
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM alert_state WHERE series_key NOT IN (SELECT series_key FROM series)`); err != nil {
 			return st, fmt.Errorf("storage: cleanup alert state: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM alert_watermark WHERE series_key NOT IN (SELECT series_key FROM series)`); err != nil {
+			return st, fmt.Errorf("storage: cleanup alert watermark: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

@@ -76,8 +76,32 @@ func (e *Engine) SetClock(now func() time.Time) {
 	e.now = now
 }
 
+type queuedEvaluationKey struct{}
+
+// WithQueuedEvaluation marks ctx as evaluating a round that was already
+// admitted to the durable alert queue. Freshness is an admission policy:
+// once queued, retries and startup compensation must evaluate the round even
+// when the wall clock has moved beyond the configured freshness window.
+func WithQueuedEvaluation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, queuedEvaluationKey{}, true)
+}
+
+func isQueuedEvaluation(ctx context.Context) bool {
+	v, _ := ctx.Value(queuedEvaluationKey{}).(bool)
+	return v
+}
+
+// EvaluateQueued evaluates a round already admitted to the durable queue,
+// bypassing the wall-clock freshness check that Evaluate applies to newly
+// submitted rounds.
+func (e *Engine) EvaluateQueued(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
+	return e.Evaluate(WithQueuedEvaluation(ctx), rt, meta, round)
+}
+
 // Evaluate advances all matching rules for one newly inserted round. It is
 // safe to call late or duplicate rounds; freshness and state suppress both.
+// Rounds delivered through the durable queue must use WithQueuedEvaluation or
+// EvaluateQueued so freshness is not re-applied to retries.
 func (e *Engine) Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
 	if rt == nil {
 		return nil
@@ -86,22 +110,37 @@ func (e *Engine) Evaluate(ctx context.Context, rt *config.Runtime, meta model.Se
 	defer e.mu.Unlock()
 
 	now := e.now().UTC()
-	freshSince := now.Add(-rt.Server.Freshness)
-	if round.ScheduledAt.Before(freshSince) {
-		return nil
+	if !isQueuedEvaluation(ctx) {
+		freshSince := now.Add(-rt.Server.Freshness)
+		if round.ScheduledAt.Before(freshSince) {
+			return nil
+		}
 	}
 	values := metricValues(round)
 	loss := round.LossPct()
+	scheduledAt := round.ScheduledAt.Unix()
 	for i := range rt.Alerts {
 		rule := rt.Alerts[i]
 		if !ruleMatches(rule, meta) {
+			continue
+		}
+		watermark, err := e.store.GetAlertWatermark(ctx, rule.Name, meta.Key)
+		if err != nil {
+			return err
+		}
+		if watermark > 0 && scheduledAt <= watermark {
+			// Never let a late or out-of-order round move state backwards.
 			continue
 		}
 		failing, complete := evalConditions(rule.Conditions, values)
 		if !complete {
 			// A rule whose referenced metric does not exist in this round
 			// (for example RTT during 100% loss) holds its prior state rather
-			// than treating missing data as recovery.
+			// than treating missing data as recovery. The watermark still
+			// advances so the round is not evaluated twice.
+			if _, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, scheduledAt, nil, nil); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := e.apply(ctx, rt, rule, meta, round, failing, values, loss, now); err != nil {
@@ -123,16 +162,17 @@ func metricValues(r model.Round) map[string]float64 {
 }
 
 func evalConditions(conditions []config.Condition, values map[string]float64) (failing, complete bool) {
+	failing = true
 	for _, c := range conditions {
 		v, ok := values[c.Field]
 		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
 			return false, false
 		}
 		if !compare(v, c.Op, c.Value) {
-			return false, true
+			failing = false
 		}
 	}
-	return true, true
+	return failing, true
 }
 
 func compare(v float64, op string, target float64) bool {
@@ -247,12 +287,16 @@ func (e *Engine) apply(ctx context.Context, rt *config.Runtime, rule config.Aler
 
 	changed := prev == nil || oldState != st.State || oldFail != st.FailCount ||
 		oldOK != st.OKCount || notify || prev.ValueJSON != st.ValueJSON
-	if !changed {
-		return nil
-	}
+	persist := changed
 	if !notify && prev == nil && !failing {
 		// First healthy observation with no prior state has no hysteresis
-		// information worth persisting.
+		// information worth persisting, but the round was evaluated.
+		persist = false
+	}
+	if !persist {
+		if _, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, round.ScheduledAt.Unix(), nil, nil); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -279,8 +323,14 @@ func (e *Engine) apply(ctx context.Context, rt *config.Runtime, rule config.Aler
 		}
 		st.LastNotified = now.Unix()
 	}
-	if err := e.store.SaveAlertStateAndOutbox(ctx, st, msgs); err != nil {
+	applied, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, round.ScheduledAt.Unix(), &st, msgs)
+	if err != nil {
 		return err
+	}
+	if !applied {
+		e.logger.Info("alert evaluation skipped by watermark", "rule", rule.Name,
+			"series", meta.Key, "scheduled_at", round.ScheduledAt)
+		return nil
 	}
 	e.logger.Info("alert state transition", "rule", rule.Name, "target", meta.TargetID,
 		"probe", meta.ProbeName, "series", meta.Key, "from", oldState, "to", st.State, "event", event)

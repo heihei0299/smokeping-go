@@ -27,7 +27,7 @@ func (udpProber) Measure(ctx context.Context, req model.ProbeRequest) model.Outc
 	results, infra := runSamples(ctx, n, req.Spacing, req.Timeout, func(sctx context.Context) sampleResult {
 		return udpOne(sctx, ip, zone, v6, req.Port, req.Mode, req.PayloadSize)
 	})
-	if ctx.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return model.Outcome{Infra: true, ErrorDetail: ctx.Err().Error()}
 	}
 	return collectOutcome(results, infra, req.Host)
@@ -110,18 +110,8 @@ func udpOne(ctx context.Context, ip net.IP, zone string, v6 bool, port int, mode
 }
 
 func udpFailure(ctx context.Context, res sampleResult, err error) sampleResult {
-	if ctx.Err() != nil {
-		switch {
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			res.errCode = model.ErrorTimeout
-			res.detail = err.Error()
-			return res
-		case errors.Is(ctx.Err(), context.Canceled):
-			res.errCode = "canceled"
-			res.infra = true
-			res.detail = ctx.Err().Error()
-			return res
-		}
+	if out, ok := contextFailure(ctx, res, err); ok {
+		return out
 	}
 	code, infra := classifyNetError(err)
 	res.errCode = code

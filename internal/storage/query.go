@@ -61,7 +61,14 @@ func (a *bucketAgg) mergeMax(v *float64) {
 }
 
 // QueryPoints returns a bounded, uniformly stepped series. The source table is
-// selected from requested age: raw rounds, 5 minute rollups, or 1 hour rollups.
+// selected from the requested window start (not the aligned output start):
+// raw rounds, 5 minute rollups, or 1 hour rollups.
+//
+// Output buckets span [floor(from, step), ceil(to, step)). A bucket aggregates
+// only samples with scheduled_at inside [from, to): raw rounds are read with an
+// exact half-open window, and rollup rows are read only for buckets fully
+// contained in [from, to) because a rollup bucket cannot be partially
+// reconstructed.
 func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time.Time, step time.Duration) (PointResult, error) {
 	res := PointResult{SeriesKey: seriesKey, From: from.UTC(), To: to.UTC(), Step: step}
 	from = from.UTC()
@@ -74,24 +81,24 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 	}
 	stepSec := int64(step / time.Second)
 	outStart := floorUnix(from.Unix(), stepSec)
-	outEnd := to.Unix()
+	toEnd := to.Unix()
 	if to.Nanosecond() != 0 {
-		outEnd++
+		toEnd++
 	}
-	n := (outEnd - outStart + stepSec - 1) / stepSec
+	outEnd := ceilUnixStep(toEnd, stepSec)
+	n := (outEnd - outStart) / stepSec
 	if n <= 0 {
 		return res, ErrBadRange
 	}
 	if n > MaxQueryPoints {
 		return res, ErrTooManyPoints
 	}
-	endLimit := outStart + n*stepSec
 
 	now := s.now().UTC()
 	cutRaw := now.Add(-s.retention.Raw)
 	cut5 := now.Add(-s.retention.Rollup5m).Add(-5 * time.Minute)
 	cut1 := now.Add(-s.retention.Rollup1h).Add(-time.Hour)
-	if outStart < cut1.Unix() {
+	if from.Before(cut1) {
 		return res, ErrOutsideRetention
 	}
 
@@ -102,9 +109,9 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 	}
 	var src source
 	switch {
-	case outStart >= cutRaw.Unix():
+	case !from.Before(cutRaw):
 		src = source{table: "rounds", width: 1, rollup: false}
-	case outStart >= cut5.Unix():
+	case !from.Before(cut5):
 		src = source{table: "rollup_5m", width: 300, rollup: true}
 	default:
 		src = source{table: "rollup_1h", width: 3600, rollup: true}
@@ -122,16 +129,28 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 	if err != nil {
 		return res, err
 	}
-	var query string
+	fromBound := from.Unix()
+	if from.Nanosecond() > 0 {
+		fromBound++
+	}
+	var rows *sql.Rows
 	if src.rollup {
-		query = `
+		// Only whole rollup buckets inside [from, to) can be used without
+		// including samples before from or after to.
+		lower := ceilUnixStep(fromBound, src.width)
+		lastBucket := floorDiv(to.Unix()-src.width, src.width) * src.width
+		rows, err = s.db.QueryContext(ctx, `
 			SELECT bucket, sent_sum, recv_sum, min_us, max_us,
 				weighted_avg_sum_us, median_sum_us, valid_rounds
-			FROM ` + src.table + `
-			WHERE series_id=? AND bucket>=? AND bucket<?
-			ORDER BY bucket`
+			FROM `+src.table+`
+			WHERE series_id=? AND bucket>=? AND bucket<=?
+			ORDER BY bucket`, meta.ID, lower, lastBucket)
 	} else {
-		query = `
+		toBound := to.Unix()
+		if to.Nanosecond() != 0 {
+			toBound++
+		}
+		rows, err = s.db.QueryContext(ctx, `
 			SELECT scheduled_at, sent, recv,
 				CASE WHEN recv>0 THEN rtt_min_us END,
 				CASE WHEN recv>0 THEN rtt_max_us END,
@@ -140,9 +159,8 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 				CASE WHEN recv>0 THEN 1 ELSE 0 END
 			FROM rounds
 			WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
-			ORDER BY scheduled_at`
+			ORDER BY scheduled_at`, meta.ID, fromBound, toBound)
 	}
-	rows, err := s.db.QueryContext(ctx, query, meta.ID, outStart, endLimit)
 	if err != nil {
 		return res, fmt.Errorf("storage: query points: %w", err)
 	}
@@ -180,7 +198,7 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 	}
 
 	points := make([]model.Point, 0, n)
-	for b := outStart; b < endLimit; b += stepSec {
+	for b := outStart; b < outEnd; b += stepSec {
 		p := model.Point{Time: b}
 		if a := aggs[b]; a != nil && a.sent > 0 {
 			p.HasData = true
@@ -215,4 +233,12 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 
 func floorUnix(v, width int64) int64 {
 	return floorDiv(v, width) * width
+}
+
+func ceilUnixStep(v, width int64) int64 {
+	floored := floorDiv(v, width) * width
+	if floored < v {
+		floored += width
+	}
+	return floored
 }

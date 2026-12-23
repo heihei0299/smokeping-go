@@ -83,6 +83,19 @@ func (s *Store) SaveAlertStateAndOutbox(ctx context.Context, st AlertState, msgs
 		return fmt.Errorf("storage: begin alert transition: %w", err)
 	}
 	defer tx.Rollback()
+	if err := saveAlertStateTx(ctx, tx, st); err != nil {
+		return err
+	}
+	if err := saveOutboxTx(ctx, tx, msgs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: commit alert transition: %w", err)
+	}
+	return nil
+}
+
+func saveAlertStateTx(ctx context.Context, tx *sql.Tx, st AlertState) error {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO alert_state(rule_name,series_key,state,fail_count,ok_count,
 			since,last_notified,updated_at,value_json)
@@ -96,6 +109,13 @@ func (s *Store) SaveAlertStateAndOutbox(ctx context.Context, st AlertState, msgs
 		st.Since, st.LastNotified, st.UpdatedAt, st.ValueJSON,
 	); err != nil {
 		return fmt.Errorf("storage: save alert state: %w", err)
+	}
+	return nil
+}
+
+func saveOutboxTx(ctx context.Context, tx *sql.Tx, msgs []OutboxMessage) error {
+	if len(msgs) == 0 {
+		return nil
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO outbox(dedupe_key,notifier,event,payload,created_at,
@@ -111,9 +131,6 @@ func (s *Store) SaveAlertStateAndOutbox(ctx context.Context, st AlertState, msgs
 			m.Payload, m.CreatedAt, m.CreatedAt); err != nil {
 			return fmt.Errorf("storage: insert outbox: %w", err)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("storage: commit alert transition: %w", err)
 	}
 	return nil
 }
@@ -255,7 +272,10 @@ func (s *Store) PruneAlertStates(ctx context.Context, keepRules, keepSeries map[
 	// Read outside the write transaction. A deferred SQLite transaction that
 	// reads first and then tries to write can fail with SQLITE_BUSY_SNAPSHOT
 	// when a concurrent outbox update commits in WAL mode.
-	rows, err := s.db.QueryContext(ctx, `SELECT rule_name, series_key FROM alert_state`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT rule_name, series_key FROM alert_state
+		UNION
+		SELECT rule_name, series_key FROM alert_watermark`)
 	if err != nil {
 		return 0, fmt.Errorf("storage: list alert keys: %w", err)
 	}
@@ -290,6 +310,11 @@ func (s *Store) PruneAlertStates(ctx context.Context, keepRules, keepSeries map[
 		return 0, fmt.Errorf("storage: prepare alert prune: %w", err)
 	}
 	defer del.Close()
+	delWatermark, err := tx.PrepareContext(ctx, `DELETE FROM alert_watermark WHERE rule_name=? AND series_key=?`)
+	if err != nil {
+		return 0, fmt.Errorf("storage: prepare alert watermark prune: %w", err)
+	}
+	defer delWatermark.Close()
 	var n int64
 	for _, k := range obsolete {
 		res, err := del.ExecContext(ctx, k.rule, k.series)
@@ -298,6 +323,9 @@ func (s *Store) PruneAlertStates(ctx context.Context, keepRules, keepSeries map[
 		}
 		affected, _ := res.RowsAffected()
 		n += affected
+		if _, err := delWatermark.ExecContext(ctx, k.rule, k.series); err != nil {
+			return 0, fmt.Errorf("storage: delete obsolete alert watermark: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("storage: commit alert prune: %w", err)

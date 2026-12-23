@@ -13,6 +13,6 @@ func setupSignals() (context.Context, func()) {
 }
 
 // Windows has no SIGHUP. Restart the service to apply configuration changes.
-func setupReloadSignal() <-chan os.Signal {
-	return make(chan os.Signal)
+func setupReloadSignal() (<-chan os.Signal, func()) {
+	return make(chan os.Signal), func() {}
 }

@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/netip"
 	"os"
 	"path"
 	"regexp"
@@ -276,6 +278,8 @@ func Parse(data []byte, source string, mode Mode) (*Runtime, error) {
 	var extra any
 	if err := dec.Decode(&extra); err == nil {
 		return nil, fmt.Errorf("config: %s: multiple YAML documents are not supported", source)
+	} else if !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("config: %s: %w", source, err)
 	}
 	if err := checkYAMLDepth(data); err != nil {
 		return nil, fmt.Errorf("config: %s: %w", source, err)
@@ -547,9 +551,16 @@ func compileProbes(raw map[string]probeYAML, rt *Runtime, errs *[]string) {
 			add("payload_size must be between 16 and 65000")
 		}
 		if samples > 0 && spacing > 0 && timeout > 0 && interval > 0 {
-			need := time.Duration(samples-1)*spacing + timeout
+			// Each round may spend up to timeout on DNS resolution, up to
+			// (samples-1)*spacing+timeout on measurements, and may be delayed
+			// by scheduler jitter of min(interval/10, 2s).
+			maxJitter := interval / 10
+			if maxJitter > 2*time.Second {
+				maxJitter = 2 * time.Second
+			}
+			need := time.Duration(samples-1)*spacing + timeout + timeout + maxJitter
 			if need > interval {
-				add("sampling budget %s exceeds interval %s", need, interval)
+				add("sampling budget %s (including DNS timeout and scheduler jitter) exceeds interval %s", need, interval)
 			}
 		}
 		port := 0
@@ -671,8 +682,15 @@ func validHost(h string) error {
 		if strings.HasPrefix(h, "[") || strings.TrimSpace(h) != h {
 			return errors.New("IPv6 literals must be written without brackets")
 		}
-		if !strings.Contains(h, ":") || !isIP(h) {
+		addr, err := netip.ParseAddr(h)
+		if err != nil || !addr.Is6() {
 			return errors.New("invalid IP address")
+		}
+		if addr.Is4In6() && addr.Zone() != "" {
+			return errors.New("IPv4-mapped IPv6 addresses must not include a zone")
+		}
+		if zone := addr.Zone(); zone != "" && !validZone(zone) {
+			return errors.New("invalid IPv6 zone")
 		}
 		return nil
 	}
@@ -696,6 +714,19 @@ func validHost(h string) error {
 		}
 	}
 	return nil
+}
+
+func validZone(zone string) bool {
+	if zone == "" || len(zone) > 64 {
+		return false
+	}
+	for _, r := range zone {
+		if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') &&
+			r != '_' && r != '-' && r != '.' && r != ':' {
+			return false
+		}
+	}
+	return true
 }
 
 func isIP(h string) bool {
@@ -860,8 +891,8 @@ func compileAgents(raw map[string]agentRegistrationYAML, rt *Runtime, errs *[]st
 		token, err := resolveSecret("agents."+id+".token", a.Token)
 		if err != nil {
 			problems = append(problems, err.Error())
-		} else if len(token) < 24 {
-			problems = append(problems, "token must contain at least 24 characters")
+		} else if err := validateToken(token); err != nil {
+			problems = append(problems, err.Error())
 		}
 		if len(problems) > 0 {
 			*errs = append(*errs, fmt.Sprintf("agents.%s: %s", id, strings.Join(problems, ", ")))
@@ -896,8 +927,8 @@ func compileAgentClient(y *agentClientYAML, rt *Runtime, errs *[]string) {
 	c.Token, err = resolveSecret("agent.token", y.Token)
 	if err != nil {
 		add("token: %v", err)
-	} else if len(c.Token) < 24 {
-		add("token must contain at least 24 characters")
+	} else if err := validateToken(c.Token); err != nil {
+		add("%v", err)
 	}
 	if c.StateDir == "" {
 		add("state_dir is required")
@@ -919,6 +950,21 @@ func compileAgentClient(y *agentClientYAML, rt *Runtime, errs *[]string) {
 		return
 	}
 	rt.AgentClient = c
+}
+
+func validateToken(token string) error {
+	if len(token) < 24 {
+		return errors.New("token must contain at least 24 characters")
+	}
+	if len(token) > 4096 {
+		return errors.New("token must contain at most 4096 bytes")
+	}
+	for _, r := range token {
+		if r == '\r' || r == '\n' || unicode.IsSpace(r) || unicode.IsControl(r) || r == 0x7f {
+			return errors.New("token must not contain whitespace or control characters")
+		}
+	}
+	return nil
 }
 
 func compileAlerts(raw []alertYAML, rt *Runtime, errs *[]string) {

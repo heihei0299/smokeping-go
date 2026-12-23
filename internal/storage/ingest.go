@@ -32,20 +32,51 @@ type IngestResult struct {
 	Rejected   []Rejection
 }
 
+// IngestOptions controls optional ingestion policies.
+type IngestOptions struct {
+	// AlertFreshness limits alert queue admission to rounds scheduled within
+	// this window of the ingest transaction time. Zero admits every accepted
+	// round. Stale rounds are still stored as measurement history, but a newly
+	// stale round is not added to the durable alert queue. Once a round is in
+	// the queue, retries and startup compensation ignore freshness.
+	AlertFreshness time.Duration
+}
+
 // IngestRounds validates and inserts rounds, then refreshes affected rollups
 // in the same transaction. Rollups and alert dispatch are therefore never
 // left observing a half-applied batch.
 func (s *Store) IngestRounds(ctx context.Context, rounds []model.Round) (IngestResult, error) {
+	return s.IngestRoundsWithOptions(ctx, rounds, IngestOptions{})
+}
+
+// IngestRoundsWithOptions is IngestRounds with explicit admission policies.
+func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Round, opts IngestOptions) (IngestResult, error) {
 	var result IngestResult
-	now := s.now().UTC().Truncate(time.Second)
-	futureLimit := now.Add(5 * time.Minute)
-	oldLimit := now.Add(-s.retention.Raw)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	keys := make([]string, 0, len(rounds))
 	for _, r := range rounds {
 		keys = append(keys, r.SeriesKey)
 	}
 	refs, _ := s.resolveSeries(keys)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return result, fmt.Errorf("storage: begin ingest: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Retention cutoffs are computed inside the write transaction, after any
+	// concurrent maintenance pass has finished. This keeps validation and the
+	// full-rebuild versus rollup-merge decision on one consistent raw window.
+	now := s.now().UTC().Truncate(time.Second)
+	futureLimit := now.Add(5 * time.Minute)
+	oldLimit := now.Add(-s.retention.Raw)
+	var freshSince time.Time
+	if opts.AlertFreshness > 0 {
+		freshSince = now.Add(-opts.AlertFreshness)
+	}
 
 	type candidate struct {
 		round model.Round
@@ -89,11 +120,6 @@ func (s *Store) IngestRounds(ctx context.Context, rounds []model.Round) (IngestR
 		return result, nil
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return result, fmt.Errorf("storage: begin ingest: %w", err)
-	}
-	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO rounds(series_id,scheduled_at,received_at,sent,recv,
 			rtt_min_us,rtt_median_us,rtt_avg_us,rtt_max_us,rtt_stddev_us,
@@ -105,8 +131,32 @@ func (s *Store) IngestRounds(ctx context.Context, rounds []model.Round) (IngestR
 	}
 	defer stmt.Close()
 
-	dirty5 := make(map[int64]struct{})
-	dirty1 := make(map[int64]struct{})
+	pendingStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO alert_pending(series_id,scheduled_at,attempts,next_attempt_at,last_error,generation)
+		VALUES(?,?,0,0,'',0)
+		ON CONFLICT(series_id,scheduled_at) DO UPDATE SET
+			attempts=0,
+			next_attempt_at=0,
+			last_error='',
+			generation=alert_pending.generation+1`)
+	if err != nil {
+		return result, fmt.Errorf("storage: prepare alert queue insert: %w", err)
+	}
+	defer pendingStmt.Close()
+	refreshPendingStmt, err := tx.PrepareContext(ctx, `
+		UPDATE alert_pending SET
+			attempts=0,
+			next_attempt_at=0,
+			last_error='',
+			generation=generation+1
+		WHERE series_id=? AND scheduled_at=?`)
+	if err != nil {
+		return result, fmt.Errorf("storage: prepare alert queue refresh: %w", err)
+	}
+	defer refreshPendingStmt.Close()
+
+	dirty5 := newRollupDirty()
+	dirty1 := newRollupDirty()
 	for _, c := range candidates {
 		r := c.round
 		res, err := stmt.ExecContext(ctx,
@@ -121,6 +171,22 @@ func (s *Store) IngestRounds(ctx context.Context, rounds []model.Round) (IngestR
 		if err != nil {
 			return result, fmt.Errorf("storage: round insert result: %w", err)
 		}
+		// Queue the round for alert evaluation in the same transaction as the
+		// round itself, including duplicates: a retry after a failed or
+		// cancelled evaluation must still be able to complete the evaluation.
+		// Freshness only gates admission of a new queue entry. An already
+		// queued round is reset to immediately due on a duplicate upload, and
+		// stale rounds that were never queued are left out of the queue.
+		fresh := opts.AlertFreshness <= 0 || !r.ScheduledAt.Before(freshSince)
+		if fresh {
+			if _, err := pendingStmt.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
+				return result, fmt.Errorf("storage: enqueue alert evaluation: %w", err)
+			}
+		} else {
+			if _, err := refreshPendingStmt.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
+				return result, fmt.Errorf("storage: refresh queued alert evaluation: %w", err)
+			}
+		}
 		if n == 0 {
 			result.Duplicates++
 			continue
@@ -129,15 +195,8 @@ func (s *Store) IngestRounds(ctx context.Context, rounds []model.Round) (IngestR
 		ts := r.ScheduledAt.Unix()
 		b5 := floorDiv(ts, 300) * 300
 		b1 := floorDiv(ts, 3600) * 3600
-		// Never rebuild a bucket whose oldest raw seconds have already been
-		// pruned. Rebuilding from the incomplete raw remainder would shrink
-		// previously correct rollup history.
-		if b5 >= oldLimit.Unix() {
-			dirty5[b5] = struct{}{}
-		}
-		if b1 >= oldLimit.Unix() {
-			dirty1[b1] = struct{}{}
-		}
+		dirty5.addSeriesBucket(c.ref.id, b5, oldLimit.Unix(), r)
+		dirty1.addSeriesBucket(c.ref.id, b1, oldLimit.Unix(), r)
 	}
 	if err := recomputeRollups(ctx, tx, dirty5, dirty1); err != nil {
 		return result, err
@@ -172,48 +231,152 @@ func floorDiv(a, b int64) int64 {
 	return q
 }
 
-// flushRollup executes the delete/recompute/summary statements for each dirty
-// bucket. It is shared by ingestion and maintenance.
-func recomputeRollups(ctx context.Context, tx *sql.Tx, dirty5, dirty1 map[int64]struct{}) error {
+type rollupKey struct {
+	seriesID int64
+	bucket   int64
+}
+
+type rollupDelta struct {
+	sentSum int64
+	recvSum int64
+	minUS   *float64
+	maxUS   *float64
+	wAvgSum float64
+	medSum  float64
+	valid   int64
+}
+
+func (d *rollupDelta) add(r model.Round) {
+	d.sentSum += int64(r.Sent)
+	d.recvSum += int64(r.Received)
+	if r.Received > 0 {
+		if d.minUS == nil || r.RTTMinUS < *d.minUS {
+			v := r.RTTMinUS
+			d.minUS = &v
+		}
+		if d.maxUS == nil || r.RTTMaxUS > *d.maxUS {
+			v := r.RTTMaxUS
+			d.maxUS = &v
+		}
+		d.wAvgSum += r.RTTAvgUS * float64(r.Received)
+		d.medSum += r.RTTMedianUS
+		d.valid++
+	}
+}
+
+type rollupDirty struct {
+	full  map[rollupKey]struct{}
+	delta map[rollupKey]*rollupDelta
+}
+
+func newRollupDirty() rollupDirty {
+	return rollupDirty{
+		full:  make(map[rollupKey]struct{}),
+		delta: make(map[rollupKey]*rollupDelta),
+	}
+}
+
+// addSeriesBucket selects a full rebuild when every raw round of the bucket is
+// still available. Otherwise the oldest raw data may already be pruned, so the
+// new round is merged into the existing rollup instead of rebuilding from the
+// incomplete raw remainder.
+func (d *rollupDirty) addSeriesBucket(seriesID, bucket, oldLimit int64, r model.Round) {
+	key := rollupKey{seriesID: seriesID, bucket: bucket}
+	if bucket >= oldLimit {
+		d.full[key] = struct{}{}
+		return
+	}
+	delta := d.delta[key]
+	if delta == nil {
+		delta = &rollupDelta{}
+		d.delta[key] = delta
+	}
+	delta.add(r)
+}
+
+// recomputeRollups refreshes only the affected (series, bucket) rows. It is
+// shared by ingestion and maintenance.
+func recomputeRollups(ctx context.Context, tx *sql.Tx, dirty5, dirty1 rollupDirty) error {
 	if err := recomputeBuckets(ctx, tx, "rollup_5m", 300, dirty5); err != nil {
 		return err
 	}
 	return recomputeBuckets(ctx, tx, "rollup_1h", 3600, dirty1)
 }
 
-func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64, dirty map[int64]struct{}) error {
-	if len(dirty) == 0 {
+func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64, dirty rollupDirty) error {
+	if len(dirty.full) == 0 && len(dirty.delta) == 0 {
 		return nil
 	}
 	if table != "rollup_5m" && table != "rollup_1h" {
 		return fmt.Errorf("storage: invalid rollup table %q", table)
 	}
-	del, err := tx.PrepareContext(ctx, `DELETE FROM `+table+` WHERE bucket=?`)
-	if err != nil {
-		return fmt.Errorf("storage: prepare rollup delete: %w", err)
-	}
-	defer del.Close()
-	ins, err := tx.PrepareContext(ctx, `
-		INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
-			weighted_avg_sum_us,median_sum_us,valid_rounds)
-		SELECT series_id, ?, SUM(sent), SUM(recv),
-			MIN(CASE WHEN recv>0 THEN rtt_min_us END),
-			MAX(CASE WHEN recv>0 THEN rtt_max_us END),
-			SUM(CASE WHEN recv>0 THEN rtt_avg_us*recv ELSE 0 END),
-			SUM(CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END),
-			SUM(CASE WHEN recv>0 THEN 1 ELSE 0 END)
-		FROM rounds WHERE scheduled_at>=? AND scheduled_at<?
-		GROUP BY series_id`)
-	if err != nil {
-		return fmt.Errorf("storage: prepare rollup insert: %w", err)
-	}
-	defer ins.Close()
-	for b := range dirty {
-		if _, err := del.ExecContext(ctx, b); err != nil {
-			return fmt.Errorf("storage: delete %s bucket %d: %w", table, b, err)
+	if len(dirty.full) > 0 {
+		del, err := tx.PrepareContext(ctx, `DELETE FROM `+table+` WHERE series_id=? AND bucket=?`)
+		if err != nil {
+			return fmt.Errorf("storage: prepare rollup delete: %w", err)
 		}
-		if _, err := ins.ExecContext(ctx, b, b, b+width); err != nil {
-			return fmt.Errorf("storage: insert %s bucket %d: %w", table, b, err)
+		defer del.Close()
+		ins, err := tx.PrepareContext(ctx, `
+			INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
+				weighted_avg_sum_us,median_sum_us,valid_rounds)
+			SELECT series_id, ?, SUM(sent), SUM(recv),
+				MIN(CASE WHEN recv>0 THEN rtt_min_us END),
+				MAX(CASE WHEN recv>0 THEN rtt_max_us END),
+				SUM(CASE WHEN recv>0 THEN rtt_avg_us*recv ELSE 0 END),
+				SUM(CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END),
+				SUM(CASE WHEN recv>0 THEN 1 ELSE 0 END)
+			FROM rounds WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
+			GROUP BY series_id`)
+		if err != nil {
+			return fmt.Errorf("storage: prepare rollup insert: %w", err)
+		}
+		defer ins.Close()
+		for k := range dirty.full {
+			if _, err := del.ExecContext(ctx, k.seriesID, k.bucket); err != nil {
+				return fmt.Errorf("storage: delete %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+			}
+			if _, err := ins.ExecContext(ctx, k.bucket, k.seriesID, k.bucket, k.bucket+width); err != nil {
+				return fmt.Errorf("storage: insert %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+			}
+		}
+	}
+	if len(dirty.delta) > 0 {
+		up, err := tx.PrepareContext(ctx, `
+			INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
+				weighted_avg_sum_us,median_sum_us,valid_rounds)
+			VALUES(?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(series_id,bucket) DO UPDATE SET
+				sent_sum=sent_sum+excluded.sent_sum,
+				recv_sum=recv_sum+excluded.recv_sum,
+				min_us=CASE
+					WHEN min_us IS NULL THEN excluded.min_us
+					WHEN excluded.min_us IS NULL THEN min_us
+					WHEN excluded.min_us<min_us THEN excluded.min_us
+					ELSE min_us END,
+				max_us=CASE
+					WHEN max_us IS NULL THEN excluded.max_us
+					WHEN excluded.max_us IS NULL THEN max_us
+					WHEN excluded.max_us>max_us THEN excluded.max_us
+					ELSE max_us END,
+				weighted_avg_sum_us=weighted_avg_sum_us+excluded.weighted_avg_sum_us,
+				median_sum_us=median_sum_us+excluded.median_sum_us,
+				valid_rounds=valid_rounds+excluded.valid_rounds`)
+		if err != nil {
+			return fmt.Errorf("storage: prepare rollup merge: %w", err)
+		}
+		defer up.Close()
+		for k, d := range dirty.delta {
+			var minUS, maxUS any
+			if d.minUS != nil {
+				minUS = *d.minUS
+			}
+			if d.maxUS != nil {
+				maxUS = *d.maxUS
+			}
+			if _, err := up.ExecContext(ctx, k.seriesID, k.bucket, d.sentSum,
+				d.recvSum, minUS, maxUS, d.wAvgSum, d.medSum, d.valid); err != nil {
+				return fmt.Errorf("storage: merge %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+			}
 		}
 	}
 	return nil

@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +25,9 @@ func parseTarget(host, family string) (net.IP, string, bool, error) {
 		return nil, "", false, fmt.Errorf("target %s is not IPv6", host)
 	}
 	zone := addr.Zone()
+	if !addr.Is6() {
+		zone = ""
+	}
 	return net.IP(addr.AsSlice()), zone, addr.Is6(), nil
 }
 
@@ -33,7 +37,12 @@ func requestTarget(req model.ProbeRequest) (net.IP, string, bool, error) {
 		if ip == nil {
 			return nil, "", false, fmt.Errorf("invalid resolved IP %q", req.ResolvedIP)
 		}
-		return ip, req.ResolvedZone, req.ResolvedV6, nil
+		v6 := ip.To4() == nil
+		zone := ""
+		if v6 {
+			zone = req.ResolvedZone
+		}
+		return ip, zone, v6, nil
 	}
 	return parseTarget(req.Host, req.Family)
 }
@@ -76,4 +85,26 @@ func classifyNetError(err error) (code string, infra bool) {
 		return model.ErrorTimeout, false
 	}
 	return "unreachable", false
+}
+
+// contextFailure classifies an operation interrupted by a context. A sample
+// deadline is an ordinary target timeout; only caller cancellation is an
+// infrastructure failure.
+func contextFailure(ctx context.Context, res sampleResult, err error) (sampleResult, bool) {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return res, false
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		res.errCode = model.ErrorTimeout
+		res.infra = false
+		res.attempted = true
+		res.detail = err.Error()
+		return res, true
+	}
+	res.ok = false
+	res.errCode = "canceled"
+	res.infra = true
+	res.detail = ctxErr.Error()
+	return res, true
 }

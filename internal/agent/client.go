@@ -30,6 +30,12 @@ const (
 	syncRequestTimeout = 25 * time.Second
 	maxResponseBytes   = 16 << 20
 	maxSyncBatches     = 20
+
+	// Small server-time differences are slewed to avoid schedule jitter. Only
+	// a larger clock correction explicitly re-anchors the scheduler.
+	serverTimeDeadband       = 20 * time.Millisecond
+	serverTimeRealignLimit   = 250 * time.Millisecond
+	serverTimeSmoothingDenom = 4
 )
 
 // Client is one remote agent process.
@@ -39,13 +45,22 @@ type Client struct {
 	logger  *slog.Logger
 	spool   *spool
 	http    *http.Client
-	sched   *scheduler.Scheduler
+	sched   scheduleRunner
 
-	offsetNS atomic.Int64
+	offsetNS          atomic.Int64
+	offsetInitialized atomic.Bool
+	legacyClockLogged atomic.Bool
 
 	assigned       []model.Assignment
+	realignPending bool
 	lastSuccess    time.Time
 	offlineStopped bool
+}
+
+type scheduleRunner interface {
+	Run(ctx context.Context, initial []model.Assignment)
+	Update(ctx context.Context, assignments []model.Assignment) error
+	Realign(ctx context.Context, assignments []model.Assignment) error
 }
 
 // New opens the durable spool and prepares the local scheduler. Run starts
@@ -86,10 +101,11 @@ func New(rt *config.Runtime, version string, logger *slog.Logger) (*Client, erro
 	if rt.Server.Workers > 0 && rt.Server.Workers < workers {
 		workers = rt.Server.Workers
 	}
-	c.sched = scheduler.New(workers, cfg.ID, resolve.New(60*time.Second), c, logger)
-	c.sched.SetClock(func() time.Time {
+	sched := scheduler.New(workers, cfg.ID, resolve.New(60*time.Second), c, logger)
+	sched.SetClock(func() time.Time {
 		return time.Now().Add(time.Duration(c.offsetNS.Load())).UTC()
 	})
+	c.sched = sched
 	return c, nil
 }
 
@@ -144,12 +160,15 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 func (c *Client) syncOnce(ctx context.Context) error {
-	lastAssignments := []model.Assignment(nil)
+	var lastAssignments []model.Assignment
 	gotResponse := false
 	for batch := 0; batch < maxSyncBatches; batch++ {
-		items, err := c.spool.pending(ctx, agentproto.MaxRoundsPerSync)
+		items, err := c.spool.pendingProtected(ctx, agentproto.MaxRoundsPerSync)
 		if err != nil {
 			return err
+		}
+		if len(items) == 0 && gotResponse {
+			break
 		}
 		results := make([]agentproto.Round, 0, len(items))
 		ids := make([]int64, 0, len(items))
@@ -164,37 +183,31 @@ func (c *Client) syncOnce(ctx context.Context) error {
 			results = append(results, r)
 			ids = append(ids, item.ID)
 		}
-		if len(items) == 0 && gotResponse {
-			break
-		}
 		req := agentproto.SyncRequest{
 			Protocol: agentproto.ProtocolVersion,
 			AgentID:  c.cfg.ID,
 			Version:  c.version,
 			Results:  results,
 		}
-		started := time.Now()
-		resp, err := c.postSync(ctx, req)
-		finished := time.Now()
+		resp, started, finished, err := c.postSyncTimed(ctx, req)
 		if err != nil {
+			c.spool.release(ids)
 			return err
 		}
 		gotResponse = true
-		if !resp.ServerTime.IsZero() {
-			mid := started.Add(finished.Sub(started) / 2)
-			off := resp.ServerTime.Sub(mid)
-			old := time.Duration(c.offsetNS.Swap(int64(off)))
-			if absDuration(off-old) > 250*time.Millisecond {
-				c.logger.Info("agent clock offset updated", "agent", c.cfg.ID,
-					"offset_ms", float64(off)/float64(time.Millisecond))
-			}
+		if c.observeServerTime(resp, started, finished) {
+			// A clock correction must survive later batch/cleanup failures, so
+			// keep the realignment request on the client until it is applied.
+			c.realignPending = true
 		}
 		// Delete rows only after the server returned a valid protocol
 		// response. Rejected records are permanently accounted for by the
 		// server and must not be retried forever.
 		if err := c.spool.remove(ctx, ids); err != nil {
+			c.spool.release(ids)
 			return err
 		}
+		c.spool.release(ids)
 		if len(resp.Rejected) > 0 {
 			c.logger.Warn("agent results rejected by server", "agent", c.cfg.ID, "rejected", len(resp.Rejected))
 		}
@@ -206,19 +219,29 @@ func (c *Client) syncOnce(ctx context.Context) error {
 	if !gotResponse {
 		return nil
 	}
-	return c.applyAssignments(ctx, lastAssignments)
+	if err := c.applyAssignmentsMode(ctx, lastAssignments, c.realignPending); err != nil {
+		return err
+	}
+	c.realignPending = false
+	return nil
 }
 
 func (c *Client) postSync(ctx context.Context, req agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+	resp, _, _, err := c.postSyncTimed(ctx, req)
+	return resp, err
+}
+
+func (c *Client) postSyncTimed(ctx context.Context, req agentproto.SyncRequest) (agentproto.SyncResponse, time.Time, time.Time, error) {
 	var resp agentproto.SyncResponse
+	started, finished := time.Time{}, time.Time{}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return resp, fmt.Errorf("agent: encode sync: %w", err)
+		return resp, started, finished, fmt.Errorf("agent: encode sync: %w", err)
 	}
 	url := strings.TrimRight(c.cfg.ServerURL, "/") + "/api/v1/agent/sync"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return resp, fmt.Errorf("agent: build sync request: %w", err)
+		return resp, started, finished, fmt.Errorf("agent: build sync request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -227,38 +250,46 @@ func (c *Client) postSync(ctx context.Context, req agentproto.SyncRequest) (agen
 	ctx, cancel := context.WithTimeout(ctx, syncRequestTimeout)
 	defer cancel()
 	httpReq = httpReq.WithContext(ctx)
+	// Time only the network round trip; body encoding/decoding must not bias
+	// the clock offset estimate.
+	started = time.Now()
 	res, err := c.http.Do(httpReq)
+	finished = time.Now()
 	if err != nil {
-		return resp, fmt.Errorf("agent: sync request: %w", err)
+		return resp, started, finished, fmt.Errorf("agent: sync request: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
-		return resp, fmt.Errorf("agent: sync returned HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(msg)))
+		return resp, started, finished, fmt.Errorf("agent: sync returned HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	limited := io.LimitReader(res.Body, maxResponseBytes+1)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
-		return resp, fmt.Errorf("agent: read sync response: %w", err)
+		return resp, started, finished, fmt.Errorf("agent: read sync response: %w", err)
 	}
 	if len(raw) > maxResponseBytes {
-		return resp, errors.New("agent: sync response is too large")
+		return resp, started, finished, errors.New("agent: sync response is too large")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := dec.Decode(&resp); err != nil {
-		return resp, fmt.Errorf("agent: decode sync response: %w", err)
+		return resp, started, finished, fmt.Errorf("agent: decode sync response: %w", err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		return resp, errors.New("agent: sync response contains extra JSON documents")
+		return resp, started, finished, errors.New("agent: sync response contains extra JSON documents")
 	}
 	if resp.Protocol != agentproto.ProtocolVersion {
-		return resp, fmt.Errorf("agent: unsupported server protocol %d", resp.Protocol)
+		return resp, started, finished, fmt.Errorf("agent: unsupported server protocol %d", resp.Protocol)
 	}
-	return resp, nil
+	return resp, started, finished, nil
 }
 
 func (c *Client) applyAssignments(ctx context.Context, incoming []model.Assignment) error {
+	return c.applyAssignmentsMode(ctx, incoming, false)
+}
+
+func (c *Client) applyAssignmentsMode(ctx context.Context, incoming []model.Assignment, realign bool) error {
 	clean := make([]model.Assignment, 0, len(incoming))
 	seen := make(map[string]bool, len(incoming))
 	for _, a := range incoming {
@@ -280,10 +311,107 @@ func (c *Client) applyAssignments(ctx context.Context, incoming []model.Assignme
 		seen[a.SeriesKey] = true
 		clean = append(clean, a)
 	}
-	// Re-arm scheduled entries when the server clock offset changed enough
-	// to move the next aligned tick.
+	// Ordinary syncs must not reset already-pending tick/jitter state. Only a
+	// changed set is pushed to the scheduler, and only an explicit clock
+	// calibration requests a full realignment.
+	if assignmentsEqual(c.assigned, clean) && !realign {
+		return nil
+	}
+	var err error
+	if realign {
+		err = c.sched.Realign(ctx, clean)
+	} else {
+		err = c.sched.Update(ctx, clean)
+	}
+	if err != nil {
+		return err
+	}
 	c.assigned = clean
-	return c.sched.Update(ctx, clean)
+	return nil
+}
+
+func (c *Client) observeServerTime(resp agentproto.SyncResponse, started, finished time.Time) bool {
+	measured, legacy, ok := measureServerOffset(resp, started, finished)
+	if !ok {
+		return false
+	}
+	if legacy && c.legacyClockLogged.CompareAndSwap(false, true) {
+		c.logger.Warn("server does not provide full clock timestamps; using legacy server_time estimate",
+			"agent", c.cfg.ID)
+	}
+	return c.applyClockOffset(measured)
+}
+
+// measureServerOffset implements the NTP four-timestamp offset formula
+// ((t2-t1)+(t3-t4))/2. Server processing time cancels out when the response
+// carries both arrival (t2) and pre-response (t3) timestamps. Older servers
+// only expose server_time, which is treated as t2 and combined with the client
+// round-trip midpoint as a compatibility fallback.
+func measureServerOffset(resp agentproto.SyncResponse, started, finished time.Time) (time.Duration, bool, bool) {
+	if started.IsZero() || finished.Before(started) {
+		return 0, false, false
+	}
+	if !resp.ServerReceivedAt.IsZero() && !resp.ServerSentAt.IsZero() {
+		if resp.ServerSentAt.Before(resp.ServerReceivedAt) {
+			return 0, false, false
+		}
+		measured := (resp.ServerReceivedAt.Sub(started) + resp.ServerSentAt.Sub(finished)) / 2
+		return measured, false, true
+	}
+	if resp.ServerTime.IsZero() {
+		return 0, false, false
+	}
+	mid := started.Add(finished.Sub(started) / 2)
+	return resp.ServerTime.Sub(mid), true, true
+}
+
+func (c *Client) applyClockOffset(measured time.Duration) bool {
+	old := time.Duration(c.offsetNS.Load())
+	if !c.offsetInitialized.Load() {
+		c.offsetNS.Store(int64(measured))
+		c.offsetInitialized.Store(true)
+		if absDuration(measured) > serverTimeRealignLimit {
+			c.logger.Info("agent clock offset updated", "agent", c.cfg.ID,
+				"offset_ms", float64(measured)/float64(time.Millisecond))
+			return true
+		}
+		return false
+	}
+	if absDuration(measured-old) > serverTimeRealignLimit {
+		c.offsetNS.Store(int64(measured))
+		c.logger.Info("agent clock offset updated", "agent", c.cfg.ID,
+			"offset_ms", float64(measured)/float64(time.Millisecond))
+		return true
+	}
+	if absDuration(measured-old) >= serverTimeDeadband {
+		next := old + (measured-old)/serverTimeSmoothingDenom
+		c.offsetNS.Store(int64(next))
+	}
+	return false
+}
+
+func assignmentsEqual(a, b []model.Assignment) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	byKey := make(map[string]model.Assignment, len(a))
+	for _, asg := range a {
+		if _, dup := byKey[asg.SeriesKey]; dup {
+			return false
+		}
+		byKey[asg.SeriesKey] = asg
+	}
+	for _, asg := range b {
+		old, ok := byKey[asg.SeriesKey]
+		if !ok || old != asg {
+			return false
+		}
+		delete(byKey, asg.SeriesKey)
+	}
+	return len(byKey) == 0
 }
 
 func absDuration(d time.Duration) time.Duration {

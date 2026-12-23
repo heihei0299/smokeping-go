@@ -3,6 +3,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"time"
@@ -84,23 +85,23 @@ func runSamples(ctx context.Context, n int, spacing, timeout time.Duration, fn f
 				select {
 				case <-ctx.Done():
 					timer.Stop()
-					results[i] = sampleResult{errCode: "canceled", detail: ctx.Err().Error()}
+					results[i] = contextSampleResult(ctx)
 					return
 				case <-timer.C:
 				}
 			}
 			if err := ctx.Err(); err != nil {
-				results[i] = sampleResult{errCode: "canceled", detail: err.Error()}
+				results[i] = contextSampleResult(ctx)
 				return
 			}
 			sctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			r := fn(sctx)
-			if ctx.Err() != nil {
+			if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 				r.ok = false
 				r.infra = true
 				r.errCode = "canceled"
-				r.detail = ctx.Err().Error()
+				r.detail = err.Error()
 			}
 			results[i] = r
 		}()
@@ -124,6 +125,16 @@ func runSamples(ctx context.Context, n int, spacing, timeout time.Duration, fn f
 		}
 	}
 	return results, infra
+}
+
+func contextSampleResult(ctx context.Context) sampleResult {
+	err := ctx.Err()
+	if errors.Is(err, context.DeadlineExceeded) {
+		// The sample never entered the probe function, so it must not be
+		// reported as a sent packet or as target loss.
+		return sampleResult{attempted: false, errCode: model.ErrorTimeout, detail: err.Error()}
+	}
+	return sampleResult{attempted: false, errCode: "canceled", detail: err.Error()}
 }
 
 func collectOutcome(results []sampleResult, infra bool, resolved string) model.Outcome {
@@ -163,5 +174,8 @@ func collectOutcome(results []sampleResult, infra bool, resolved string) model.O
 	if out.Error == "" && out.Received < out.Sent {
 		out.Error = model.ErrorTimeout
 	}
+	// A result with Sent==0 means no sample entered its probe function (for
+	// example because the round deadline expired first). Callers must treat
+	// that as a zero-attempt round rather than fabricating packets sent.
 	return out
 }

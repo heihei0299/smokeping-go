@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,6 +76,127 @@ func TestTCPRefusedIsLossNotSuccess(t *testing.T) {
 	out := p.Measure(ctx, baseRequest("127.0.0.1", port, "", 500*time.Millisecond))
 	if out.Infra || out.Received != 0 || out.Sent != 2 || out.Error != model.ErrorRefused {
 		t.Fatalf("expected refused loss, got %+v", out)
+	}
+}
+
+func TestTCPUsesResolvedIPInsteadOfHost(t *testing.T) {
+	ln, port := tcpListener(t)
+	defer ln.Close()
+	p, _ := New(model.ProbeTCP)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req := baseRequest("127.0.0.2", port, "", time.Second)
+	req.Resolved = true
+	req.ResolvedIP = "127.0.0.1"
+	req.ResolvedZone = ""
+	req.ResolvedV6 = false
+	out := p.Measure(ctx, req)
+	if out.Infra || out.Sent != 2 || out.Received != 2 || len(out.RTTs) != 2 {
+		t.Fatalf("tcping should dial resolved IP, got %+v", out)
+	}
+}
+
+func TestTCPTargetUsesResolvedZone(t *testing.T) {
+	req := baseRequest("fe80::1", 443, "", time.Second)
+	req.Resolved = true
+	req.ResolvedIP = "fe80::1"
+	req.ResolvedZone = "eth0"
+	req.ResolvedV6 = true
+	if got := tcpTarget(req, net.ParseIP("fe80::1"), "eth0"); got != "[fe80::1%eth0]:443" {
+		t.Fatalf("tcpTarget with zone = %q", got)
+	}
+	req.Resolved = false
+	req.ResolvedZone = ""
+	if got := tcpTarget(req, net.ParseIP("fe80::1"), ""); got != "[fe80::1]:443" {
+		t.Fatalf("unresolved tcpTarget = %q", got)
+	}
+}
+
+func TestTCPTargetIgnoresZoneOnIPv4(t *testing.T) {
+	req := baseRequest("127.0.0.1", 443, "", time.Second)
+	if got := tcpTarget(req, net.ParseIP("127.0.0.1"), "lo"); got != "127.0.0.1:443" {
+		t.Fatalf("IPv4 tcpTarget with zone = %q", got)
+	}
+	if strings.Contains(tcpTarget(req, net.ParseIP("127.0.0.1"), "lo"), "%") {
+		t.Fatal("IPv4 tcpTarget must not contain a zone separator")
+	}
+	ip, zone, v6, err := requestTarget(model.ProbeRequest{
+		Resolved: true, ResolvedIP: "127.0.0.1", ResolvedZone: "lo",
+	})
+	if err != nil || v6 || zone != "" || !ip.Equal(net.ParseIP("127.0.0.1")) {
+		t.Fatalf("resolved IPv4 target kept zone: ip=%v zone=%q v6=%v err=%v", ip, zone, v6, err)
+	}
+	_, zone, v6, err = parseTarget("::ffff:127.0.0.1%lo", "auto")
+	if err != nil || v6 || zone != "" {
+		t.Fatalf("mapped literal target kept zone: zone=%q v6=%v err=%v", zone, v6, err)
+	}
+}
+
+func TestTCPMeasureIgnoresResolvedIPv4Zone(t *testing.T) {
+	ln, port := tcpListener(t)
+	defer ln.Close()
+	p, err := New(model.ProbeTCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req := baseRequest("127.0.0.1", port, "", time.Second)
+	req.Resolved = true
+	req.ResolvedIP = "127.0.0.1"
+	req.ResolvedZone = "lo"
+	req.ResolvedV6 = false
+	out := p.Measure(ctx, req)
+	if out.Infra || out.Sent != 2 || out.Received != 2 {
+		t.Fatalf("IPv4 measurement with stray zone should succeed, got %+v", out)
+	}
+}
+
+func TestExpiredContextBeforeSampleIsNotAttempted(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	called := false
+	results, infra := runSamples(ctx, 3, 0, time.Second, func(context.Context) sampleResult {
+		called = true
+		return sampleResult{attempted: true}
+	})
+	if called {
+		t.Fatal("probe function called for a sample whose context had already expired")
+	}
+	if infra {
+		t.Fatalf("deadline before attempt should not be infrastructure: %+v", results)
+	}
+	for i, r := range results {
+		if r.attempted || r.errCode != model.ErrorTimeout {
+			t.Fatalf("result[%d] = %+v, want unattempted timeout", i, r)
+		}
+	}
+	out := collectOutcome(results, infra, "")
+	if out.Sent != 0 || out.Received != 0 {
+		t.Fatalf("zero-attempt outcome = %+v, want Sent=0 Received=0", out)
+	}
+}
+
+func TestAttemptedSampleTimeoutRemainsAttempted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	results, infra := runSamples(ctx, 1, 0, 40*time.Millisecond, func(sctx context.Context) sampleResult {
+		res := sampleResult{attempted: true}
+		<-sctx.Done()
+		if out, ok := contextFailure(sctx, res, sctx.Err()); ok {
+			return out
+		}
+		return res
+	})
+	if infra {
+		t.Fatalf("sample timeout should not be infrastructure: %+v", results)
+	}
+	if len(results) != 1 || !results[0].attempted || results[0].errCode != model.ErrorTimeout {
+		t.Fatalf("attempted timeout result = %+v", results)
+	}
+	out := collectOutcome(results, infra, "")
+	if out.Sent != 1 || out.Received != 0 {
+		t.Fatalf("attempted timeout outcome = %+v, want Sent=1 Received=0", out)
 	}
 }
 
@@ -187,6 +309,37 @@ func TestCanceledContextIsInfrastructure(t *testing.T) {
 	out := p.Measure(ctx, baseRequest("127.0.0.1", 1, "", time.Second))
 	if !out.Infra {
 		t.Fatalf("canceled measurement must be infrastructure, got %+v", out)
+	}
+}
+
+func TestContextDeadlineIsTargetTimeoutNotInfrastructure(t *testing.T) {
+	deadlineCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	res, ok := contextFailure(deadlineCtx, sampleResult{attempted: true}, errors.New("i/o timeout"))
+	if !ok || res.errCode != model.ErrorTimeout || res.infra || !res.attempted {
+		t.Fatalf("deadline classification = %+v ok=%v", res, ok)
+	}
+
+	cancelCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	res, ok = contextFailure(cancelCtx, sampleResult{attempted: true}, context.Canceled)
+	if !ok || res.errCode != "canceled" || !res.infra {
+		t.Fatalf("cancel classification = %+v ok=%v", res, ok)
+	}
+}
+
+func TestPingExpiredDeadlineIsTimeoutNotInfrastructure(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	res := pingOne(ctx, net.ParseIP("127.0.0.1"), "", false, 32)
+	if res.infra {
+		if strings.Contains(res.detail, "ICMP") || strings.Contains(res.detail, "socket") {
+			t.Skipf("ICMP unavailable in this environment: %s", res.detail)
+		}
+		t.Fatalf("expired ping deadline must not be infrastructure: %+v", res)
+	}
+	if res.errCode != model.ErrorTimeout || !res.attempted {
+		t.Fatalf("expired ping deadline = %+v", res)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -29,7 +30,7 @@ func (pingProber) Measure(ctx context.Context, req model.ProbeRequest) model.Out
 	results, infra := runSamples(ctx, n, req.Spacing, req.Timeout, func(sctx context.Context) sampleResult {
 		return pingOne(sctx, ip, zone, v6, req.PayloadSize)
 	})
-	if ctx.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return model.Outcome{Infra: true, ErrorDetail: ctx.Err().Error()}
 	}
 	return collectOutcome(results, infra, req.Host)
@@ -112,16 +113,16 @@ func pingOne(ctx context.Context, ip net.IP, zone string, v6 bool, payloadSize i
 	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return sampleResult{infra: true, detail: fmt.Sprintf("set ICMP write deadline: %v", err)}
 	}
+	res := sampleResult{attempted: true}
 	start := time.Now()
 	_, err = conn.WriteTo(packet, writeAddr)
 	if err != nil {
-		if ctx.Err() != nil {
-			return sampleResult{errCode: "canceled", infra: true, detail: ctx.Err().Error()}
+		if out, ok := contextFailure(ctx, res, err); ok {
+			return out
 		}
 		code, infra := classifyNetError(err)
 		return sampleResult{attempted: true, errCode: code, infra: infra, detail: err.Error()}
 	}
-	res := sampleResult{attempted: true}
 	buf := make([]byte, 2048)
 	for {
 		if err := conn.SetReadDeadline(deadline); err != nil {
@@ -131,11 +132,8 @@ func pingOne(ctx context.Context, ip net.IP, zone string, v6 bool, payloadSize i
 		}
 		n, from, err := conn.ReadFrom(buf)
 		if err != nil {
-			if ctx.Err() != nil {
-				res.errCode = "canceled"
-				res.infra = true
-				res.detail = ctx.Err().Error()
-				return res
+			if out, ok := contextFailure(ctx, res, err); ok {
+				return out
 			}
 			code, infra := classifyNetError(err)
 			res.errCode = code

@@ -70,11 +70,16 @@ type Rejection struct {
 // per-upload accounting. Assignments only include measurements owned by the
 // authenticated agent.
 type SyncResponse struct {
-	Protocol      int                `json:"protocol"`
-	ServerTime    time.Time          `json:"server_time"`
-	ConfigVersion string             `json:"config_version"`
-	Config        []model.Assignment `json:"assignments"`
-	Accepted      int                `json:"accepted"`
-	Duplicates    int                `json:"duplicates"`
-	Rejected      []Rejection        `json:"rejected,omitempty"`
+	Protocol int `json:"protocol"`
+	// ServerTime is the legacy arrival timestamp retained for older agents.
+	// New agents use ServerReceivedAt and ServerSentAt for NTP-style offset
+	// estimation so server processing time cancels out.
+	ServerTime       time.Time          `json:"server_time"`
+	ServerReceivedAt time.Time          `json:"server_received_at,omitempty"`
+	ServerSentAt     time.Time          `json:"server_sent_at,omitempty"`
+	ConfigVersion    string             `json:"config_version"`
+	Config           []model.Assignment `json:"assignments"`
+	Accepted         int                `json:"accepted"`
+	Duplicates       int                `json:"duplicates"`
+	Rejected         []Rejection        `json:"rejected,omitempty"`
 }

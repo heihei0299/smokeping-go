@@ -15,11 +15,11 @@ import (
 type tcpProber struct{}
 
 func (tcpProber) Measure(ctx context.Context, req model.ProbeRequest) model.Outcome {
-	_, _, v6, err := requestTarget(req)
+	ip, zone, v6, err := requestTarget(req)
 	if err != nil {
 		return model.Outcome{Infra: true, ErrorDetail: err.Error()}
 	}
-	target := net.JoinHostPort(req.Host, strconv.Itoa(req.Port))
+	target := tcpTarget(req, ip, zone)
 	network := "tcp4"
 	if v6 {
 		network = "tcp6"
@@ -31,10 +31,21 @@ func (tcpProber) Measure(ctx context.Context, req model.ProbeRequest) model.Outc
 	results, infra := runSamples(ctx, n, req.Spacing, req.Timeout, func(sctx context.Context) sampleResult {
 		return tcpOne(sctx, network, target, req.Timeout)
 	})
-	if ctx.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return model.Outcome{Infra: true, ErrorDetail: ctx.Err().Error()}
 	}
 	return collectOutcome(results, infra, req.Host)
+}
+
+func tcpTarget(req model.ProbeRequest, ip net.IP, zone string) string {
+	host := req.Host
+	if req.Resolved {
+		host = ip.String()
+		if zone != "" && ip.To4() == nil {
+			host += "%" + zone
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(req.Port))
 }
 
 func tcpOne(ctx context.Context, network, target string, timeout time.Duration) sampleResult {
@@ -43,16 +54,8 @@ func tcpOne(ctx context.Context, network, target string, timeout time.Duration) 
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, network, target)
 	if err != nil {
-		if ctx.Err() != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				res.errCode = model.ErrorTimeout
-				res.detail = err.Error()
-				return res
-			}
-			res.errCode = "canceled"
-			res.infra = true
-			res.detail = ctx.Err().Error()
-			return res
+		if out, ok := contextFailure(ctx, res, err); ok {
+			return out
 		}
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			res.errCode = model.ErrorRefused

@@ -1,14 +1,29 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 )
 
+var (
+	errInvalidJSONRequest     = errors.New("invalid JSON request")
+	errUnsupportedContentType = errors.New("Content-Type must be application/json")
+	errSyncBodyTooLarge       = errors.New("request body is too large")
+	errTooManySyncResults     = errors.New("too many results in one sync")
+)
+
 func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
+	// Capture arrival time before decoding and database work so ServerTime is
+	// a usable clock sample rather than a processing-completion timestamp.
+	receivedAt := time.Now().UTC()
 	rt, ok := s.withRuntime(w)
 	if !ok {
 		return
@@ -17,20 +32,56 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusForbidden, "agent API requires HTTPS or an explicit server.allow_insecure_agents setting")
 		return
 	}
-	agentID, ok := authenticateAgent(rt, r.Header.Get("Authorization"))
+	identity := clientIdentityFor(r)
+	ipKey := "ip:" + identity.key
+	if allowed, wait := s.agentIPLimit.allow(ipKey); !allowed {
+		w.Header().Set("Retry-After", retryAfterSeconds(wait))
+		writeAPIError(w, http.StatusTooManyRequests, "too many requests")
+		return
+	}
+	// A local proxy that does not forward a client identity would otherwise
+	// make every agent share the 127.0.0.1 bucket, letting one bad-token storm
+	// block all agents. Keep the shared bucket under the request rate limit but
+	// skip the per-IP authentication backoff for it.
+	perIPBackoff := !identity.sharedLoopback
+	if perIPBackoff {
+		if allowed, wait := s.authFailures.allow(ipKey); !allowed {
+			w.Header().Set("Retry-After", retryAfterSeconds(wait))
+			writeAPIError(w, http.StatusTooManyRequests, "too many authentication failures")
+			return
+		}
+	}
+	agentID, ok := s.authenticateAgent(rt, r.Header.Get("Authorization"))
 	if !ok {
+		if perIPBackoff {
+			if delay := s.authFailures.fail(ipKey); delay > 0 {
+				w.Header().Set("Retry-After", retryAfterSeconds(delay))
+			}
+		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="smokeping-agent"`)
 		writeAPIError(w, http.StatusUnauthorized, "invalid agent token")
 		return
 	}
-	var req agentproto.SyncRequest
-	if err := decodeJSON(w, r, &req, agentproto.MaxBodyBytes); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
+	if perIPBackoff {
+		s.authFailures.success(ipKey)
+	}
+	if allowed, wait := s.agentIDLimit.allow("agent:" + agentID); !allowed {
+		w.Header().Set("Retry-After", retryAfterSeconds(wait))
+		writeAPIError(w, http.StatusTooManyRequests, "too many requests")
+		return
+	}
+	req, err := decodeSyncRequest(w, r)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSyncBodyTooLarge):
 			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body is too large")
-			return
+		case errors.Is(err, errTooManySyncResults):
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "too many results in one sync")
+		case errors.Is(err, errUnsupportedContentType):
+			writeAPIError(w, http.StatusBadRequest, "Content-Type must be application/json")
+		default:
+			writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
 		}
-		writeAPIError(w, http.StatusBadRequest, "invalid JSON request: "+err.Error())
 		return
 	}
 	if req.Protocol != agentproto.ProtocolVersion {
@@ -49,14 +100,130 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "agent sync is not available")
 		return
 	}
+	// Acquire the DB concurrency slot only after the request body has been
+	// decoded and validated. Slow uploads therefore cannot occupy all slots
+	// and starve other agents. Release it before writing the response as well.
+	sem := s.syncSem
+	semHeld := false
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			semHeld = true
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeAPIError(w, http.StatusServiceUnavailable, "agent sync is busy")
+			return
+		}
+	}
+	defer func() {
+		if semHeld {
+			<-sem
+		}
+	}()
 	resp, err := s.deps.SyncAgent(r.Context(), agentID, req)
+	if semHeld {
+		<-sem
+		semHeld = false
+	}
 	if err != nil {
 		s.deps.Logger.Error("agent sync", "agent", agentID, "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
 		return
 	}
 	resp.Protocol = agentproto.ProtocolVersion
-	resp.ServerTime = time.Now().UTC()
+	resp.ServerTime = receivedAt
+	resp.ServerReceivedAt = receivedAt
+	resp.ServerSentAt = time.Now().UTC()
 	resp.ConfigVersion = rt.Version
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// decodeSyncRequest bounds the body, requires JSON, and counts the results
+// array before unmarshalling individual rounds. Error text is deliberately
+// fixed so Go decoder internals are never reflected to clients.
+func decodeSyncRequest(w http.ResponseWriter, r *http.Request) (agentproto.SyncRequest, error) {
+	var req agentproto.SyncRequest
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(media, "application/json") {
+		return req, errUnsupportedContentType
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, agentproto.MaxBodyBytes))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return req, errSyncBodyTooLarge
+		}
+		return req, errInvalidJSONRequest
+	}
+	var env struct {
+		Protocol int             `json:"protocol"`
+		AgentID  string          `json:"agent_id"`
+		Version  string          `json:"version,omitempty"`
+		Results  json.RawMessage `json:"results,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&env); err != nil {
+		return req, errInvalidJSONRequest
+	}
+	if err := ensureSingleJSONDocument(dec); err != nil {
+		return req, errInvalidJSONRequest
+	}
+	req.Protocol, req.AgentID, req.Version = env.Protocol, env.AgentID, env.Version
+	results := bytes.TrimSpace(env.Results)
+	if len(results) > 0 && !bytes.Equal(results, []byte("null")) {
+		count, err := countArrayItems(results)
+		if err != nil {
+			return req, errInvalidJSONRequest
+		}
+		if count > agentproto.MaxRoundsPerSync {
+			return req, errTooManySyncResults
+		}
+		rdec := json.NewDecoder(bytes.NewReader(results))
+		rdec.DisallowUnknownFields()
+		if err := rdec.Decode(&req.Results); err != nil {
+			return req, errInvalidJSONRequest
+		}
+		if err := ensureSingleJSONDocument(rdec); err != nil {
+			return req, errInvalidJSONRequest
+		}
+	}
+	return req, nil
+}
+
+func countArrayItems(raw []byte) (int, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return 0, errInvalidJSONRequest
+	}
+	count := 0
+	for dec.More() {
+		var item json.RawMessage
+		if err := dec.Decode(&item); err != nil {
+			return 0, err
+		}
+		count++
+		if count > agentproto.MaxRoundsPerSync {
+			return count, nil
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, err
+	}
+	if err := ensureSingleJSONDocument(dec); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func ensureSingleJSONDocument(dec *json.Decoder) error {
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errInvalidJSONRequest
+	}
+	return nil
 }

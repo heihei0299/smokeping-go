@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,7 +290,7 @@ func TestRegisterAssignmentsRetiresOldAndPreservesHistory(t *testing.T) {
 	}
 }
 
-func TestLateEdgeDoesNotShrinkExistingRollup(t *testing.T) {
+func TestLateRoundMergesIntoRollupAfterRawCutoff(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	ret := Retention{Raw: time.Hour, Rollup5m: 4 * time.Hour, Rollup1h: 24 * time.Hour}
@@ -310,7 +311,7 @@ func TestLateEdgeDoesNotShrinkExistingRollup(t *testing.T) {
 	now := base.Add(time.Hour + 2*time.Minute)
 	s.SetClock(func() time.Time { return now })
 	res, err := s.IngestRounds(ctx, []model.Round{
-		roundAt(a, base.Add(3*time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(a, base.Add(3*time.Minute), 2, 2, 4000, 4000, 4000, 4000, 0),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -318,12 +319,612 @@ func TestLateEdgeDoesNotShrinkExistingRollup(t *testing.T) {
 	if len(res.Inserted) != 1 {
 		t.Fatalf("late edge round should be accepted: %+v", res)
 	}
-	var sentSum int
-	if err := s.db.QueryRowContext(ctx, `SELECT sent_sum FROM rollup_5m WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
-		a.SeriesKey, base.Unix()).Scan(&sentSum); err != nil {
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		var sentSum, recvSum int
+		var wAvg, medSum float64
+		var valid int
+		if err := s.db.QueryRowContext(ctx, `SELECT sent_sum, recv_sum, weighted_avg_sum_us, median_sum_us, valid_rounds FROM `+table+` WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
+			a.SeriesKey, base.Unix()).Scan(&sentSum, &recvSum, &wAvg, &medSum, &valid); err != nil {
+			t.Fatal(err)
+		}
+		if sentSum != 6 || recvSum != 6 || wAvg != 12000 || medSum != 6000 || valid != 3 {
+			t.Fatalf("%s did not merge the late round: sent=%d recv=%d wavg=%v median=%v valid=%d",
+				table, sentSum, recvSum, wAvg, medSum, valid)
+		}
+	}
+	// Raw rounds of the bucket expire, but the rollup still exposes the late
+	// round that was merged before raw expired.
+	if _, err := s.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if sentSum != 4 {
-		t.Fatalf("existing rollup was shrunk/recomputed from partial raw data: sent_sum=%d", sentSum)
+	q, err := s.QueryPoints(ctx, a.SeriesKey, base, base.Add(5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Points) != 1 || !q.Points[0].HasData {
+		t.Fatalf("rollup missing after raw expiry: %+v", q.Points)
+	}
+	p := q.Points[0]
+	if p.RTTAvg == nil || math.Abs(*p.RTTAvg-2) > 1e-9 {
+		t.Fatalf("weighted avg after late merge = %v, want 2", p.RTTAvg)
+	}
+	if p.LossPct == nil || *p.LossPct != 0 {
+		t.Fatalf("loss after late merge = %v, want 0", p.LossPct)
+	}
+}
+
+func TestQueryPointsRawWindowBoundaries(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base.Add(-30*time.Second), 2, 2, 9000, 9000, 9000, 9000, 0),
+		roundAt(a, base.Add(10*time.Second), 10, 0, 0, 0, 0, 0, 0),
+		roundAt(a, base.Add(40*time.Second), 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(a, base.Add(time.Minute), 2, 1, 2000, 2000, 2000, 2000, 0),
+		roundAt(a, base.Add(2*time.Minute+30*time.Second), 2, 1, 3000, 3000, 3000, 3000, 0),
+		roundAt(a, base.Add(2*time.Minute+50*time.Second), 10, 0, 0, 0, 0, 0, 0),
+		roundAt(a, base.Add(3*time.Minute+10*time.Second), 10, 0, 0, 0, 0, 0, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	from := base.Add(15 * time.Second)
+	to := base.Add(2*time.Minute + 45*time.Second)
+	q, err := s.QueryPoints(ctx, a.SeriesKey, from, to, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Points) != 3 {
+		t.Fatalf("got %d points, want 3", len(q.Points))
+	}
+	first, mid, last := q.Points[0], q.Points[1], q.Points[2]
+	if first.Time != base.Unix() || !first.HasData {
+		t.Fatalf("first bucket: %+v", first)
+	}
+	if first.LossPct == nil || *first.LossPct != 0 || first.RTTAvg == nil || *first.RTTAvg != 1 {
+		t.Fatalf("first bucket included data before from: %+v", first)
+	}
+	if _, ok := aggPoint(t, mid, base.Add(time.Minute)); !ok {
+		t.Fatalf("middle bucket missing: %+v", mid)
+	}
+	if last.Time != base.Add(2*time.Minute).Unix() || !last.HasData {
+		t.Fatalf("last bucket: %+v", last)
+	}
+	if last.LossPct == nil || *last.LossPct != 50 || last.RTTAvg == nil || *last.RTTAvg != 3 {
+		t.Fatalf("last bucket included data after to: %+v", last)
+	}
+}
+
+func aggPoint(t *testing.T, p model.Point, at time.Time) (model.Point, bool) {
+	t.Helper()
+	if p.Time != at.Unix() || !p.HasData {
+		return model.Point{}, false
+	}
+	return p, true
+}
+
+func TestQueryPointsRollupWindowClipping(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(a, base.Add(time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(a, base.Add(5*time.Minute), 2, 2, 2000, 2000, 2000, 2000, 0),
+		roundAt(a, base.Add(6*time.Minute), 2, 2, 2000, 2000, 2000, 2000, 0),
+		roundAt(a, base.Add(10*time.Minute), 2, 2, 3000, 3000, 3000, 3000, 0),
+		roundAt(a, base.Add(11*time.Minute), 2, 2, 3000, 3000, 3000, 3000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return base.Add(3 * time.Hour) })
+	from := base.Add(30 * time.Second)
+	to := base.Add(10*time.Minute + 30*time.Second)
+	q, err := s.QueryPoints(ctx, a.SeriesKey, from, to, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Points) != 3 {
+		t.Fatalf("got %d points, want 3", len(q.Points))
+	}
+	if q.Points[0].HasData {
+		t.Fatalf("partial leading rollup bucket was included: %+v", q.Points[0])
+	}
+	if !q.Points[1].HasData || q.Points[1].RTTAvg == nil || *q.Points[1].RTTAvg != 2 {
+		t.Fatalf("whole rollup bucket missing or wrong: %+v", q.Points[1])
+	}
+	if q.Points[2].HasData {
+		t.Fatalf("rollup bucket beyond to was included: %+v", q.Points[2])
+	}
+}
+
+func TestQueryPointsSourceSelectionUsesRequestedStart(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 4 * time.Hour, Rollup1h: 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	// 07:56 is inside the 5 minute rollup window but aligning the output start
+	// to a 900s step moves it to 07:45, before the rollup boundary. The old
+	// logic picked rollup_1h here and rejected the 900s step with 400.
+	from := base.Add(-4*time.Hour - 4*time.Minute)
+	to := from.Add(time.Hour)
+	q, err := s.QueryPoints(ctx, a.SeriesKey, from, to, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("valid aligned query rejected: %v", err)
+	}
+	if len(q.Points) == 0 {
+		t.Fatal("expected output buckets")
+	}
+}
+
+func TestRollupRecomputeIsScopedToSeries(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 4 * time.Hour, Rollup1h: 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target-a", "https", "127.0.0.1")
+	b := testAssignment("target-b", "https", "127.0.0.2")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate raw expiry for series A while its rollup is still retained.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM rounds WHERE series_id=(SELECT id FROM series WHERE series_key=?)`, a.SeriesKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(b, base, 2, 2, 2000, 2000, 2000, 2000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		var sent int
+		if err := s.db.QueryRowContext(ctx, `SELECT sent_sum FROM `+table+` WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
+			a.SeriesKey, base.Unix()).Scan(&sent); err != nil {
+			t.Fatalf("%s lost series A rollup: %v", table, err)
+		}
+		if sent != 2 {
+			t.Fatalf("%s series A sent_sum=%d, want 2", table, sent)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT sent_sum FROM `+table+` WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
+			b.SeriesKey, base.Unix()).Scan(&sent); err != nil {
+			t.Fatalf("%s missing series B rollup: %v", table, err)
+		}
+		if sent != 2 {
+			t.Fatalf("%s series B sent_sum=%d, want 2", table, sent)
+		}
+	}
+}
+
+func TestIngestQueuesAlertEvaluationsInOrderAndRetries(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	older := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	newer := roundAt(a, base.Add(time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0)
+	if res, err := s.IngestRounds(ctx, []model.Round{newer, older}); err != nil || len(res.Inserted) != 2 {
+		t.Fatalf("ingest: %+v err=%v", res, err)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(base) {
+		t.Fatalf("pending rounds must be evaluated in scheduled_at ascending order: %+v", pending)
+	}
+	dup, err := s.IngestRounds(ctx, []model.Round{older})
+	if err != nil || dup.Duplicates != 1 {
+		t.Fatalf("duplicate ingest: %+v err=%v", dup, err)
+	}
+	pending, err = s.PendingAlertRounds(ctx, base.Add(time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(base) {
+		t.Fatalf("duplicate must not add a second queue row: %+v", pending)
+	}
+	if err := s.CompleteAlertRound(ctx, a.SeriesKey, base); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = s.PendingAlertRounds(ctx, base.Add(time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(base.Add(time.Minute)) {
+		t.Fatalf("next round should advance after earliest completion: %+v", pending)
+	}
+	if applied, err := s.DeferAlertRound(ctx, a.SeriesKey, base.Add(time.Minute), 0, 1, base.Add(5*time.Minute), "eval failed"); err != nil || !applied {
+		t.Fatalf("defer alert round: applied=%v err=%v", applied, err)
+	}
+	if due, err := s.PendingAlertRounds(ctx, base.Add(time.Minute), 100); err != nil || len(due) != 0 {
+		t.Fatalf("deferred round should not be due: %+v err=%v", due, err)
+	}
+	due, err := s.PendingAlertRounds(ctx, base.Add(5*time.Minute), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].Attempts != 1 || !due[0].Round.ScheduledAt.Equal(base.Add(time.Minute)) {
+		t.Fatalf("deferred round not returned with attempts: %+v", due)
+	}
+}
+
+func TestAlertWatermarkMonotonicAndPruned(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := s.SaveAlertEvaluation(ctx, "rule", a.SeriesKey, 100, nil, nil); err != nil || !applied {
+		t.Fatalf("save 100: applied=%v err=%v", applied, err)
+	}
+	if applied, err := s.SaveAlertEvaluation(ctx, "rule", a.SeriesKey, 50, nil, nil); err != nil || applied {
+		t.Fatalf("save stale 50: applied=%v err=%v, want applied=false", applied, err)
+	}
+	got, err := s.GetAlertWatermark(ctx, "rule", a.SeriesKey)
+	if err != nil || got != 100 {
+		t.Fatalf("watermark = %d err=%v, want 100", got, err)
+	}
+	st := AlertState{RuleName: "rule", SeriesKey: a.SeriesKey, State: "firing", Since: base.Unix(), UpdatedAt: base.Unix()}
+	if applied, err := s.SaveAlertEvaluation(ctx, "rule", a.SeriesKey, 150, &st, []OutboxMessage{{
+		DedupeKey: "k", Notifier: "hook", Event: "firing", Payload: "{}", CreatedAt: base.Unix(),
+	}}); err != nil || !applied {
+		t.Fatalf("save 150: applied=%v err=%v", applied, err)
+	}
+	if got, _ := s.GetAlertWatermark(ctx, "rule", a.SeriesKey); got != 150 {
+		t.Fatalf("watermark = %d, want 150", got)
+	}
+	if saved, err := s.GetAlertState(ctx, "rule", a.SeriesKey); err != nil || saved == nil || saved.State != "firing" {
+		t.Fatalf("state not saved: %+v err=%v", saved, err)
+	}
+	n, err := s.PruneAlertStates(ctx, map[string]bool{}, map[string]bool{})
+	if err != nil || n != 1 {
+		t.Fatalf("prune = %d err=%v, want 1", n, err)
+	}
+	if got, _ := s.GetAlertWatermark(ctx, "rule", a.SeriesKey); got != 0 {
+		t.Fatalf("pruned watermark = %d, want 0", got)
+	}
+}
+
+func TestListSeriesStatusesLatestFromRollupAfterRawExpiry(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 4 * time.Hour, Rollup1h: 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return base.Add(2 * time.Hour) })
+	if _, err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := s.ListSeriesStatuses(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].Latest == nil {
+		t.Fatalf("expected latest status from rollup: %+v", statuses)
+	}
+	latest := statuses[0].Latest
+	if !latest.ScheduledAt.Equal(base) || latest.Sent != 2 || latest.Received != 2 {
+		t.Fatalf("unexpected rollup latest: %+v", latest)
+	}
+	if latest.RTTAvgUS != 1000 || latest.RTTMedianUS != 1000 {
+		t.Fatalf("unexpected rollup RTT: %+v", latest)
+	}
+	// Once the 5 minute rollup expires, the 1 hour rollup is the newest source.
+	s.SetClock(func() time.Time { return base.Add(10 * time.Hour) })
+	if _, err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err = s.ListSeriesStatuses(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].Latest == nil || !statuses[0].Latest.ScheduledAt.Equal(base) {
+		t.Fatalf("expected latest status from hour rollup: %+v", statuses)
+	}
+}
+
+func TestPendingAlertRoundsBarrierPerSeries(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target-a", "https", "127.0.0.1")
+	b := testAssignment("target-b", "https", "127.0.0.2")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(a, base.Add(time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(b, base, 2, 2, 1000, 1000, 1000, 1000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Defer series A's earliest round. Series A's newer round must be blocked
+	// while series B continues independently.
+	if applied, err := s.DeferAlertRound(ctx, a.SeriesKey, base, 0, 1, base.Add(5*time.Minute), "retry later"); err != nil || !applied {
+		t.Fatalf("defer earliest round: applied=%v err=%v", applied, err)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base.Add(10*time.Second), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Round.SeriesKey != b.SeriesKey || !pending[0].Round.ScheduledAt.Equal(base) {
+		t.Fatalf("expected only series B while A's earliest is deferred: %+v", pending)
+	}
+	if err := s.CompleteAlertRound(ctx, b.SeriesKey, base); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := s.PendingAlertRounds(ctx, base.Add(10*time.Second), 100); err != nil || len(pending) != 0 {
+		t.Fatalf("series A newer round bypassed its deferred barrier: %+v err=%v", pending, err)
+	}
+	pending, err = s.PendingAlertRounds(ctx, base.Add(5*time.Minute), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Round.SeriesKey != a.SeriesKey || !pending[0].Round.ScheduledAt.Equal(base) || pending[0].Attempts != 1 {
+		t.Fatalf("deferred earliest round not returned after due: %+v", pending)
+	}
+	if err := s.CompleteAlertRound(ctx, a.SeriesKey, base); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = s.PendingAlertRounds(ctx, base.Add(5*time.Minute), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(base.Add(time.Minute)) {
+		t.Fatalf("series A did not advance to its next round: %+v", pending)
+	}
+}
+
+func TestSaveAlertEvaluationRejectsStaleStateAndOutbox(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	freshState := AlertState{
+		RuleName: "rule", SeriesKey: a.SeriesKey, State: "firing", FailCount: 3,
+		Since: base.Unix(), UpdatedAt: base.Unix(),
+	}
+	applied, err := s.SaveAlertEvaluation(ctx, "rule", a.SeriesKey, 200, &freshState, []OutboxMessage{{
+		DedupeKey: "fresh", Notifier: "hook", Event: "firing", Payload: "{}", CreatedAt: base.Unix(),
+	}})
+	if err != nil || !applied {
+		t.Fatalf("save fresh evaluation: applied=%v err=%v", applied, err)
+	}
+	staleState := AlertState{
+		RuleName: "rule", SeriesKey: a.SeriesKey, State: "ok", FailCount: 0,
+		Since: base.Unix(), UpdatedAt: base.Unix(),
+	}
+	applied, err = s.SaveAlertEvaluation(ctx, "rule", a.SeriesKey, 100, &staleState, []OutboxMessage{{
+		DedupeKey: "stale", Notifier: "hook", Event: "resolved", Payload: "{}", CreatedAt: base.Unix(),
+	}})
+	if err != nil || applied {
+		t.Fatalf("stale evaluation: applied=%v err=%v, want applied=false", applied, err)
+	}
+	if got, err := s.GetAlertWatermark(ctx, "rule", a.SeriesKey); err != nil || got != 200 {
+		t.Fatalf("watermark = %d err=%v, want 200", got, err)
+	}
+	st, err := s.GetAlertState(ctx, "rule", a.SeriesKey)
+	if err != nil || st == nil || st.State != "firing" || st.FailCount != 3 {
+		t.Fatalf("stale evaluation rewrote state: %+v err=%v", st, err)
+	}
+	var staleOutbox int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox WHERE dedupe_key='stale'`).Scan(&staleOutbox); err != nil {
+		t.Fatal(err)
+	}
+	if staleOutbox != 0 {
+		t.Fatalf("stale evaluation inserted %d outbox rows", staleOutbox)
+	}
+}
+
+func TestDuplicateResetsQueueRetryStateAndRejectsStaleDefer(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	round := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	if _, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := s.DeferAlertRound(ctx, a.SeriesKey, base, 0, 1, base.Add(5*time.Minute), "first failure"); err != nil || !applied {
+		t.Fatalf("defer: applied=%v err=%v", applied, err)
+	}
+	dup, err := s.IngestRounds(ctx, []model.Round{round})
+	if err != nil || dup.Duplicates != 1 {
+		t.Fatalf("duplicate ingest: %+v err=%v", dup, err)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Attempts != 0 || pending[0].Generation != 1 {
+		t.Fatalf("duplicate did not fully reset and re-arm queue row: %+v", pending)
+	}
+	applied, err := s.DeferAlertRound(ctx, a.SeriesKey, base, 0, 2, base.Add(10*time.Minute), "stale defer")
+	if err != nil || applied {
+		t.Fatalf("stale defer: applied=%v err=%v, want applied=false", applied, err)
+	}
+	var attempts, next int
+	var lastErr string
+	var generation int64
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT attempts, next_attempt_at, last_error, generation
+		FROM alert_pending
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND scheduled_at=?`,
+		a.SeriesKey, base.Unix()).Scan(&attempts, &next, &lastErr, &generation); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 || next != 0 || lastErr != "" || generation != 1 {
+		t.Fatalf("stale defer changed queue row: attempts=%d next=%d err=%q gen=%d",
+			attempts, next, lastErr, generation)
+	}
+}
+
+func TestIngestFreshnessGatesAdmissionNotQueuedRetries(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	opts := IngestOptions{AlertFreshness: 30 * time.Second}
+	// A stale round is still measurement history, but a newly admitted stale
+	// round must not create an alert queue entry.
+	stale := roundAt(a, base.Add(-90*time.Second), 2, 2, 1000, 1000, 1000, 1000, 0)
+	res, err := s.IngestRoundsWithOptions(ctx, []model.Round{stale}, opts)
+	if err != nil || len(res.Inserted) != 1 {
+		t.Fatalf("stale round history ingest: %+v err=%v", res, err)
+	}
+	if pending, err := s.PendingAlertRounds(ctx, base, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("stale round was queued for alerts: %+v err=%v", pending, err)
+	}
+	fresh := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	res, err = s.IngestRoundsWithOptions(ctx, []model.Round{fresh}, opts)
+	if err != nil || len(res.Inserted) != 1 {
+		t.Fatalf("fresh round ingest: %+v err=%v", res, err)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base, 10)
+	if err != nil || len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(base) {
+		t.Fatalf("fresh round not queued: %+v err=%v", pending, err)
+	}
+	// The queued round remains queued for retry even after the clock moves
+	// beyond freshness; freshness is enforced at admission, not retry.
+	s.SetClock(func() time.Time { return base.Add(5 * time.Minute) })
+	if applied, err := s.DeferAlertRound(ctx, a.SeriesKey, base, pending[0].Generation, 1, base.Add(5*time.Minute), "failed"); err != nil || !applied {
+		t.Fatalf("defer queued round: applied=%v err=%v", applied, err)
+	}
+	due, err := s.PendingAlertRounds(ctx, base.Add(5*time.Minute), 10)
+	if err != nil || len(due) != 1 || !due[0].Round.ScheduledAt.Equal(base) {
+		t.Fatalf("queued round lost after freshness elapsed: %+v err=%v", due, err)
+	}
+}
+
+func TestIngestAndMaintainUseOneRetentionCutoffWindow(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 4 * time.Hour, Rollup1h: 24 * time.Hour}
+	s := testStore(t, ret, base.Add(5*time.Minute))
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base.Add(10*time.Second), 2, 2, 1000, 1000, 1000, 1000, 0),
+		roundAt(a, base.Add(20*time.Second), 2, 2, 1000, 1000, 1000, 1000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// T1 makes the bucket start look fully retained (oldLimit <= bucket), while
+	// T2 has raw retention past the bucket's first two rounds. Without mutual
+	// exclusion, Ingest could snapshot T1, wait for Maintain at T2 to delete
+	// the raw rounds, then full-rebuild the bucket from the incomplete raw
+	// remainder and shrink the rollup.
+	t1 := base.Add(time.Hour - 5*time.Second)
+	t2 := base.Add(time.Hour + 30*time.Second)
+	ingestAtClock := make(chan struct{})
+	releaseIngest := make(chan struct{})
+	maintainAtClock := make(chan struct{}, 1)
+	var calls int32
+	s.SetClock(func() time.Time {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			close(ingestAtClock)
+			<-releaseIngest
+			return t1
+		}
+		select {
+		case maintainAtClock <- struct{}{}:
+		default:
+		}
+		return t2
+	})
+
+	ingestDone := make(chan error, 1)
+	go func() {
+		_, err := s.IngestRounds(ctx, []model.Round{
+			roundAt(a, base.Add(240*time.Second), 2, 2, 4000, 4000, 4000, 4000, 0),
+		})
+		ingestDone <- err
+	}()
+	<-ingestAtClock
+	maintainDone := make(chan error, 1)
+	go func() {
+		_, err := s.Maintain(ctx)
+		maintainDone <- err
+	}()
+	select {
+	case <-maintainAtClock:
+		// Unsynchronized implementation lets Maintain finish first.
+		if err := <-maintainDone; err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(50 * time.Millisecond):
+		// Serialized implementation blocks Maintain on the write lock.
+	}
+	close(releaseIngest)
+	if err := <-ingestDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-maintainDone; err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		var sentSum, valid int
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT sent_sum, valid_rounds FROM `+table+`
+			WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
+			a.SeriesKey, base.Unix()).Scan(&sentSum, &valid); err != nil {
+			t.Fatal(err)
+		}
+		if sentSum != 6 || valid != 3 {
+			t.Fatalf("%s shrunk under concurrent ingest/maintain: sent=%d valid=%d", table, sentSum, valid)
+		}
 	}
 }

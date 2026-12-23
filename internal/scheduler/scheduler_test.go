@@ -1,8 +1,10 @@
 package scheduler
 
 import (
+	"container/heap"
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,5 +212,188 @@ func TestNextTickAndDeterministicJitter(t *testing.T) {
 	}
 	if j1.Before(exact) || j1.Sub(exact) >= 2*time.Second {
 		t.Fatalf("jitter out of range: %v", j1.Sub(exact))
+	}
+}
+
+func TestUpdatePreservesPendingTickOnlyForUnchangedAssignments(t *testing.T) {
+	s := New(1, "", nil, &testHandler{}, nil)
+	a := localTCPAssignment("keep", 1, 10*time.Second)
+	scheduled := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	pending := &entry{asg: a, scheduled: scheduled, next: scheduled.Add(500 * time.Millisecond)}
+	h := entryHeap{pending}
+	heap.Init(&h)
+	now := scheduled.Add(100 * time.Millisecond) // after boundary, before jitter
+
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{a}}, now)
+	if len(h) != 1 || h[0] != pending {
+		t.Fatalf("unchanged assignment replaced its pending entry: %+v", h)
+	}
+	if !h[0].scheduled.Equal(scheduled) || !h[0].next.Equal(scheduled.Add(500*time.Millisecond)) {
+		t.Fatalf("pending tick was moved: scheduled=%v next=%v", h[0].scheduled, h[0].next)
+	}
+
+	changed := a
+	changed.TargetTitle = "changed"
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{changed}}, now)
+	if len(h) != 1 || h[0] == pending || h[0].asg != changed {
+		t.Fatalf("changed assignment was not re-armed: %+v", h)
+	}
+	if !h[0].scheduled.Equal(nextTick(now, 10*time.Second)) {
+		t.Fatalf("changed scheduled = %v", h[0].scheduled)
+	}
+
+	// An explicit clock realignment must re-arm a future pending tick for an
+	// unchanged assignment. An already-due tick is covered separately and is
+	// preserved once to avoid losing it on a forward clock jump.
+	future := scheduled.Add(10 * time.Second)
+	rearmed := &entry{asg: changed, scheduled: future, next: future.Add(500 * time.Millisecond)}
+	h = entryHeap{rearmed}
+	heap.Init(&h)
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{changed}, realign: true}, now)
+	if len(h) != 1 || h[0] == rearmed {
+		t.Fatalf("realign did not rebuild entry: %+v", h)
+	}
+	if !h[0].scheduled.Equal(nextTick(now, 10*time.Second)) {
+		t.Fatalf("realigned scheduled = %v", h[0].scheduled)
+	}
+}
+
+func TestRealignClampsRollbackToFirstUndispatchedTick(t *testing.T) {
+	s := New(1, "", nil, &testHandler{}, nil)
+	a := localTCPAssignment("rollback", 1, 10*time.Second)
+	dispatched := time.Date(2026, 1, 1, 10, 0, 10, 0, time.UTC)
+	s.lastScheduled[a.SeriesKey] = dispatched
+	pending := dispatched.Add(10 * time.Second)
+	old := &entry{asg: a, scheduled: pending, next: pending}
+	h := entryHeap{old}
+	heap.Init(&h)
+
+	now := time.Date(2026, 1, 1, 9, 30, 0, 0, time.UTC) // large clock rollback
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{a}, realign: true}, now)
+	if len(h) != 1 {
+		t.Fatalf("realign heap length = %d", len(h))
+	}
+	if !h[0].scheduled.After(dispatched) {
+		t.Fatalf("realign reused dispatched scheduled_at: %v <= %v", h[0].scheduled, dispatched)
+	}
+	if want := dispatched.Add(10 * time.Second); !h[0].scheduled.Equal(want) {
+		t.Fatalf("clamped scheduled_at = %v, want %v", h[0].scheduled, want)
+	}
+	if h[0].reanchor {
+		t.Fatal("future pending entry should not keep a due-tick reanchor marker")
+	}
+}
+
+func TestRealignPreservesDuePendingTickThenReanchors(t *testing.T) {
+	s := New(1, "", nil, &testHandler{}, nil)
+	a := localTCPAssignment("forward", 1, 10*time.Second)
+	last := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	due := last.Add(10 * time.Second)
+	now := time.Date(2026, 1, 1, 10, 1, 0, 0, time.UTC) // clock jumped past due tick
+	s.lastScheduled[a.SeriesKey] = last
+	jittered := due.Add(500 * time.Millisecond)
+	old := &entry{asg: a, scheduled: due, next: jittered}
+	h := entryHeap{old}
+	heap.Init(&h)
+
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{a}, realign: true}, now)
+	if len(h) != 1 || h[0] != old {
+		t.Fatalf("due pending tick was not preserved: %+v", h)
+	}
+	if !h[0].reanchor || !h[0].scheduled.Equal(due) || !h[0].next.Equal(jittered) {
+		t.Fatalf("preserved due tick changed: %+v", h[0])
+	}
+
+	// Simulate dispatch of the preserved tick and check the following phase.
+	s.lastScheduled[a.SeriesKey] = due
+	s.advanceAfterDispatch(h[0], now)
+	if want := nextTick(now, 10*time.Second); !h[0].scheduled.Equal(want) {
+		t.Fatalf("post-realign scheduled_at = %v, want %v", h[0].scheduled, want)
+	}
+	if h[0].reanchor {
+		t.Fatal("reanchor marker was not cleared after dispatch")
+	}
+}
+
+func TestRealignDiscardsFuturePendingTick(t *testing.T) {
+	s := New(1, "", nil, &testHandler{}, nil)
+	a := localTCPAssignment("future", 1, 10*time.Second)
+	last := time.Date(2026, 1, 1, 10, 0, 10, 0, time.UTC)
+	future := last.Add(10 * time.Second)
+	s.lastScheduled[a.SeriesKey] = last
+	old := &entry{asg: a, scheduled: future, next: future}
+	h := entryHeap{old}
+	heap.Init(&h)
+
+	now := last.Add(-5 * time.Second) // rollback; future tick not due yet
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{a}, realign: true}, now)
+	if len(h) != 1 || h[0] == old {
+		t.Fatalf("future pending tick was not rebuilt: %+v", h)
+	}
+	if !h[0].scheduled.After(last) {
+		t.Fatalf("rebuilt tick does not advance past last dispatch: %v", h[0].scheduled)
+	}
+}
+
+func TestApplyUpdatePrunesLastScheduledForRemovedSeries(t *testing.T) {
+	s := New(1, "", nil, &testHandler{}, nil)
+	keep := localTCPAssignment("keep", 1, time.Second)
+	gone := localTCPAssignment("gone", 1, time.Second)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s.lastScheduled[keep.SeriesKey] = base
+	s.lastScheduled[gone.SeriesKey] = base
+
+	h := entryHeap{}
+	s.applyUpdate(&h, updateRequest{assignments: []model.Assignment{keep}}, base.Add(time.Second))
+	if _, ok := s.lastScheduled[keep.SeriesKey]; !ok {
+		t.Fatal("active series lost its lastScheduled record")
+	}
+	if _, ok := s.lastScheduled[gone.SeriesKey]; ok {
+		t.Fatal("removed series kept its lastScheduled record")
+	}
+
+	h = nil
+	s.applyUpdate(&h, updateRequest{assignments: nil}, base.Add(2*time.Second))
+	if len(s.lastScheduled) != 0 {
+		t.Fatalf("empty update kept lastScheduled records: %+v", s.lastScheduled)
+	}
+}
+
+type zeroAttemptProber struct{}
+
+func (zeroAttemptProber) Measure(context.Context, model.ProbeRequest) model.Outcome {
+	return model.Outcome{Sent: 0, Received: 0, Error: model.ErrorTimeout}
+}
+
+func TestZeroAttemptOutcomeIsInfraNotPacketLoss(t *testing.T) {
+	asg := localTCPAssignment("zero", 1, time.Second)
+	exec := executeRoundWithProber(
+		context.Background(),
+		resolve.New(time.Second),
+		asg,
+		time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		func(string) (model.Prober, error) { return zeroAttemptProber{}, nil },
+	)
+	if !exec.Infra {
+		t.Fatalf("zero-attempt round was not marked infra: %+v", exec)
+	}
+	if exec.Round.Sent != 0 {
+		t.Fatalf("zero-attempt round fabricated Sent=%d", exec.Round.Sent)
+	}
+	if !strings.Contains(exec.Detail, "no probe attempts") || !strings.Contains(exec.Detail, model.ErrorTimeout) {
+		t.Fatalf("zero-attempt detail = %q", exec.Detail)
+	}
+}
+
+func TestExpiredContextComputesNoSentSamples(t *testing.T) {
+	asg := localTCPAssignment("expired", 1, time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	exec := ExecuteRound(ctx, resolve.New(time.Second), asg, time.Now().UTC())
+	if !exec.Infra {
+		t.Fatalf("expired context should be infra: %+v", exec)
+	}
+	if exec.Round.Sent != 0 {
+		t.Fatalf("expired context fabricated Sent=%d", exec.Round.Sent)
 	}
 }

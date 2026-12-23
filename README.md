@@ -66,10 +66,10 @@ kill -HUP "$(pidof smokeping)"
 探测预算由配置校验强制执行：
 
 ```text
-(samples - 1) * spacing + timeout <= interval
+(samples - 1) * spacing + timeout + timeout + min(interval / 10, 2s) <= interval
 ```
 
-DNS 在 RTT 计时窗口外解析，使用 60 秒缓存并在可用地址间轮换。解析失败记录为 100% 丢包和 `dns` 错误。权限不足、资源耗尽、内部错误和取消只记为采集器基础设施故障，不形成目标丢包数据点。
+公式中的第二个 `timeout` 是每轮解析主机名的超时上限，`min(interval / 10, 2s)` 是调度器确定性 jitter 的最大延迟。DNS 在 RTT 计时窗口外解析，使用 60 秒缓存并在可用地址间轮换。解析失败记录为 100% 丢包和 `dns` 错误。权限不足、资源耗尽、内部错误和取消只记为采集器基础设施故障，不形成目标丢包数据点。
 
 UDP 示例：
 
@@ -134,7 +134,7 @@ alerts:
 ```yaml
 agents:
   edge-1:
-    token: "${SMOKEPING_AGENT_TOKEN}"   # 至少 24 字符
+    token: "${SMOKEPING_AGENT_TOKEN}"   # 24–4096 字节，不含空白或控制字符
 
 targets:
   - id: branch-router
@@ -160,13 +160,13 @@ agent:
 ./bin/smokeping agent --config /etc/smokeping/agent.yaml
 ```
 
-agent 只接受分配给自己的目标，结果先在本地 SQLite spool 持久化，服务器返回有效同步响应后才删除；重复上传由服务端幂等处理。连续无法同步超过 `max_offline` 后暂停探测，恢复同步后继续。中心下发的分配不包含通知器密码或其他 agent 的 token。
+agent 只接受分配给自己的目标，结果先在本地 SQLite spool 持久化，服务器返回有效同步响应后才删除；重复上传由服务端幂等处理。agent 使用服务端接收/发送时间戳校准时钟，连续无法同步超过 `max_offline` 后暂停探测，恢复同步后继续。中心下发的分配不包含通知器密码或其他 agent 的 token。
 
 agent 同步接口：`POST /api/v1/agent/sync`，Bearer token 认证，协议版本 1。除回环连接外要求 HTTPS（直接 TLS 或由同机回环反向代理终止 TLS）；也可显式设置 `server.allow_insecure_agents: true`，但不建议暴露明文 token。
 
 ## Web、API 与指标
 
-界面为只读；不提供在浏览器中编辑配置、触发探测或管理用户的功能。默认只监听 `127.0.0.1:8080`。若需跨主机访问，请放在带认证和 TLS 的反向代理后。
+界面为只读；不提供在浏览器中编辑配置、触发探测或管理用户的功能。默认只监听 `127.0.0.1:8080`。若需跨主机访问，请放在带认证和 TLS 的反向代理后。同机回环代理应覆盖或追加 `X-Forwarded-For`（最右项为真实客户端），终止 TLS 时设置 `X-Forwarded-Proto: https`；这些头只在请求来自回环代理时被信任。
 
 | 路径 | 说明 |
 |---|---|

@@ -50,7 +50,7 @@ probes:
     samples: 1
     spacing: 100ms
     timeout: 800ms
-    interval: 1s
+    interval: 2s
 agents:
   edge1:
     token: %q

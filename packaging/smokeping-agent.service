@@ -9,6 +9,7 @@ Type=simple
 User=smokeping
 Group=smokeping
 StateDirectory=smokeping-agent
+WorkingDirectory=/var/lib/smokeping-agent
 ExecStart=/usr/local/bin/smokeping agent --config /etc/smokeping/agent.yaml
 Restart=on-failure
 RestartSec=5s

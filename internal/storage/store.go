@@ -28,6 +28,11 @@ type Store struct {
 	retention Retention
 	now       func() time.Time
 
+	// writeMu serializes ingest and retention maintenance so both compute
+	// their retention cutoffs and mutate raw/rollup data with one consistent
+	// view of the clock.
+	writeMu sync.Mutex
+
 	mu    sync.RWMutex
 	cache map[string]seriesRef
 }
@@ -138,6 +143,25 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 
 CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(delivered_at, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS alert_watermark (
+	rule_name TEXT NOT NULL,
+	series_key TEXT NOT NULL,
+	last_scheduled_at INTEGER NOT NULL,
+	PRIMARY KEY(rule_name, series_key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS alert_pending (
+	series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+	scheduled_at INTEGER NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	next_attempt_at INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	generation INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(series_id, scheduled_at)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS alert_pending_due_idx ON alert_pending(next_attempt_at, scheduled_at);
 `
 
 // Open creates the database, applies the schema, and loads the series cache.
@@ -153,7 +177,10 @@ func Open(path string, retention Retention) (*Store, error) {
 		return nil, fmt.Errorf("storage: resolve path: %w", err)
 	}
 	u := url.URL{Scheme: "file", Path: abs}
-	dsn := u.String() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	// _txlock=immediate acquires the write lock when a transaction starts, so
+	// read-modify-write invariants (alert watermarks, ingest cutoffs) cannot
+	// race with another writer between their read and write statements.
+	dsn := u.String() + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("storage: open: %w", err)
@@ -170,7 +197,11 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("storage: migrate: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','1') ON CONFLICT(key) DO NOTHING`); err != nil {
+	if err := ensureAlertPendingGeneration(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value='2'`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("storage: record schema version: %w", err)
 	}
@@ -205,6 +236,41 @@ func (s *Store) loadCache(ctx context.Context) error {
 		s.cache[key] = seriesRef{id: id, agentID: agent}
 	}
 	return rows.Err()
+}
+
+// ensureAlertPendingGeneration upgrades databases created before the queue
+// generation column existed. New databases already get the column from schema.
+func ensureAlertPendingGeneration(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(alert_pending)`)
+	if err != nil {
+		return fmt.Errorf("storage: inspect alert_pending schema: %w", err)
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("storage: scan alert_pending schema: %w", err)
+		}
+		if name == "generation" {
+			found = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("storage: close alert_pending schema: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: iterate alert_pending schema: %w", err)
+	}
+	if found {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alert_pending ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("storage: add alert_pending generation: %w", err)
+	}
+	return nil
 }
 
 // SetClock replaces the clock. It exists for deterministic tests.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +24,48 @@ import (
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+type flakyEvaluator struct {
+	inner alertEvaluator
+	fail  bool
+	calls int
+}
+
+func (f *flakyEvaluator) Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
+	f.calls++
+	if f.fail {
+		return errors.New("injected evaluation failure")
+	}
+	return f.inner.Evaluate(ctx, rt, meta, round)
+}
+
+type scheduledFailEvaluator struct {
+	inner  alertEvaluator
+	mu     sync.Mutex
+	failAt time.Time
+	failed bool
+	calls  int
+}
+
+func (f *scheduledFailEvaluator) Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
+	f.mu.Lock()
+	f.calls++
+	fail := !f.failed && round.ScheduledAt.Equal(f.failAt)
+	if fail {
+		f.failed = true
+	}
+	f.mu.Unlock()
+	if fail {
+		return errors.New("injected first-round failure")
+	}
+	return f.inner.Evaluate(ctx, rt, meta, round)
+}
+
+func (f *scheduledFailEvaluator) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
 }
 
 func testConfig(t *testing.T, dataDir, extra string) *config.Runtime {
@@ -483,6 +527,9 @@ targets:
 	if err == nil || !strings.Contains(err.Error(), "restart") {
 		t.Fatalf("expected restart-required error, got %v", err)
 	}
+	if errors.Is(err, ErrReloadPrunePending) {
+		t.Fatalf("restart-required error misclassified as applied prune pending: %v", err)
+	}
 	if app.currentRuntime().Server.Workers != 64 {
 		t.Fatal("failed reload changed worker count in active runtime")
 	}
@@ -622,6 +669,626 @@ alerts:
 	rcancel()
 	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", second.SeriesKey); st != nil {
 		t.Fatalf("removed alert rule state was not pruned: %+v", st)
+	}
+}
+
+func TestAlertEvaluationFailureRetriedAndDuplicateCompletes(t *testing.T) {
+	dataDir := t.TempDir()
+	rt := testConfig(t, dataDir, `
+targets:
+  - id: edge
+    title: Edge
+    group: Core/Routers
+    host: 192.0.2.1
+    probes: [icmp]
+notifiers:
+  hook:
+    type: webhook
+    url: http://127.0.0.1:1/hook
+alerts:
+  - name: loss-high
+    on:
+      groups: ["Core/*"]
+    conditions:
+      - {field: loss_pct, op: gte, value: 50}
+    for: 1
+    clear_for: 1
+    notify: [hook]
+`)
+	app, err := New("test.yaml", rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	flaky := &flakyEvaluator{inner: app.alerts, fail: true}
+	app.alerts = flaky
+	fixedNow := time.Now().UTC()
+	app.now = func() time.Time { return fixedNow }
+
+	a := rt.Assignments[0]
+	round := model.Round{
+		SeriesKey: a.SeriesKey, ScheduledAt: fixedNow.Truncate(time.Second),
+		Sent: 2, Received: 0, DurationMS: 5,
+	}
+	res, err := app.ingest(context.Background(), []model.Round{round})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Inserted) != 1 {
+		t.Fatalf("first ingest: %+v", res)
+	}
+	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey); st != nil {
+		t.Fatalf("failed evaluation unexpectedly persisted state: %+v", st)
+	}
+	pending, err := app.store.PendingAlertRounds(context.Background(), fixedNow.Add(10*time.Second), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Attempts != 1 {
+		t.Fatalf("failed evaluation not queued for retry: %+v", pending)
+	}
+
+	// The agent retries after receiving 200: the round is a duplicate and
+	// res.Inserted is empty, but the pending evaluation still exists.
+	dup, err := app.ingest(context.Background(), []model.Round{round})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dup.Inserted) != 0 || dup.Duplicates != 1 {
+		t.Fatalf("duplicate ingest: %+v", dup)
+	}
+	if flaky.calls != 2 {
+		t.Fatalf("duplicate ingest did not trigger evaluation retry: calls=%d", flaky.calls)
+	}
+
+	// After the backoff elapses the compensation pass evaluates the round.
+	fixedNow = fixedNow.Add(20 * time.Second)
+	flaky.fail = false
+	app.processPendingAlerts(context.Background())
+	if flaky.calls != 3 {
+		t.Fatalf("evaluation retry did not run: calls=%d", flaky.calls)
+	}
+	st, err := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey)
+	if err != nil || st == nil || st.State != "firing" {
+		t.Fatalf("retry did not complete evaluation: %+v err=%v", st, err)
+	}
+	if pending, err := app.store.PendingAlertRounds(context.Background(), fixedNow.Add(time.Hour), 10); err != nil || len(pending) != 0 {
+		t.Fatalf("completed evaluation left pending row: %+v err=%v", pending, err)
+	}
+	entries, err := app.store.PendingOutbox(context.Background(), fixedNow.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Event != "firing" {
+		t.Fatalf("missing firing notification: %+v", entries)
+	}
+}
+
+func TestReloadRestoreFailureIsReported(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	write := func(title string) {
+		doc := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  data_dir: %q
+  freshness: 10m
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: loop
+    title: %s
+    host: 127.0.0.1
+    probes: [icmp]
+`, dir, title)
+		if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Original")
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	app, err := New(cfgPath, rt, "test", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	app.scheduleUpdateFn = func(context.Context, []model.Assignment) error {
+		return errors.New("scheduler update injected failure")
+	}
+	realRegister := app.registerSeriesFn
+	calls := 0
+	app.registerSeriesFn = func(ctx context.Context, assignments []model.Assignment) error {
+		calls++
+		if calls == 2 {
+			return errors.New("restore injected failure")
+		}
+		return realRegister(ctx, assignments)
+	}
+	write("Renamed")
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	err = app.Reload(rctx)
+	cancel()
+	if err == nil {
+		t.Fatal("reload unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "scheduler update injected failure") ||
+		!strings.Contains(err.Error(), "restore injected failure") {
+		t.Fatalf("reload error did not report both failures: %v", err)
+	}
+	if got := app.currentRuntime().Targets[0].Title; got != "Original" {
+		t.Fatalf("failed restore changed active runtime: %q", got)
+	}
+	if calls != 2 {
+		t.Fatalf("register calls = %d, want 2 (new + restore)", calls)
+	}
+	if !strings.Contains(logBuf.String(), "reload rollback failed") {
+		t.Fatalf("rollback failure was not logged: %s", logBuf.String())
+	}
+}
+
+func TestReloadPruneFailureIsReportedAndRetried(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	write := func(targetID string) {
+		doc := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  data_dir: %q
+  freshness: 10m
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: %s
+    title: %s
+    host: 127.0.0.1
+    probes: [icmp]
+notifiers:
+  hook:
+    type: webhook
+    url: http://127.0.0.1:1/hook
+alerts:
+  - name: loss-high
+    conditions:
+      - {field: loss_pct, op: gte, value: 50}
+    for: 1
+    clear_for: 1
+    notify: [hook]
+`, dir, targetID, targetID)
+		if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("target-one")
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(cfgPath, rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	first := rt.Assignments[0]
+	app.Round(context.Background(), first, model.Round{
+		SeriesKey: first.SeriesKey, ScheduledAt: time.Now().UTC().Truncate(time.Second),
+		Sent: 2, Received: 0, DurationMS: 5,
+	})
+	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", first.SeriesKey); st == nil || st.State != "firing" {
+		t.Fatalf("expected initial firing state: %+v", st)
+	}
+	realPrune := app.pruneAlertStatesFn
+	pruneCalls := 0
+	app.pruneAlertStatesFn = func(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
+		pruneCalls++
+		if pruneCalls == 1 {
+			return 0, errors.New("prune injected failure")
+		}
+		return realPrune(ctx, keepRules, keepSeries)
+	}
+	write("target-two")
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	err = app.Reload(rctx)
+	cancel()
+	if err == nil || !strings.Contains(err.Error(), "prune injected failure") {
+		t.Fatalf("reload prune failure not reported: %v", err)
+	}
+	var prunePending *ReloadPruneError
+	if !errors.Is(err, ErrReloadPrunePending) || !errors.As(err, &prunePending) || prunePending.Err == nil {
+		t.Fatalf("reload prune failure not classified as applied with pending retry: %v", err)
+	}
+	if got := app.currentRuntime().Targets[0].ID; got != "target-two" {
+		t.Fatalf("reload was not applied: %q", got)
+	}
+	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", first.SeriesKey); st == nil {
+		t.Fatal("injected prune failure unexpectedly removed state")
+	}
+	app.retryAlertPrune(context.Background())
+	if pruneCalls != 2 {
+		t.Fatalf("prune retry calls = %d, want 2", pruneCalls)
+	}
+	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", first.SeriesKey); st != nil {
+		t.Fatalf("prune retry left obsolete state: %+v", st)
+	}
+	if app.pruneRetry.Load() {
+		t.Fatal("prune retry flag was not cleared")
+	}
+}
+
+func TestAlertOlderFailureBarrierPreservesAccumulation(t *testing.T) {
+	dataDir := t.TempDir()
+	rt := testConfig(t, dataDir, `
+targets:
+  - id: edge
+    title: Edge
+    group: Core/Routers
+    host: 192.0.2.1
+    probes: [icmp]
+notifiers:
+  hook:
+    type: webhook
+    url: http://127.0.0.1:1/hook
+alerts:
+  - name: loss-high
+    on:
+      groups: ["Core/*"]
+    conditions:
+      - {field: loss_pct, op: gte, value: 50}
+    for: 2
+    clear_for: 1
+    notify: [hook]
+`)
+	app, err := New("test.yaml", rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	app.now = func() time.Time { return fixedNow }
+
+	a := rt.Assignments[0]
+	r1At := fixedNow.Add(-20 * time.Second)
+	r2At := fixedNow.Add(-10 * time.Second)
+	evaluator := &scheduledFailEvaluator{inner: app.alerts, failAt: r1At}
+	app.alerts = evaluator
+	r1 := model.Round{SeriesKey: a.SeriesKey, ScheduledAt: r1At, Sent: 2, Received: 0, DurationMS: 5}
+	r2 := model.Round{SeriesKey: a.SeriesKey, ScheduledAt: r2At, Sent: 2, Received: 0, DurationMS: 5}
+	if _, err := app.ingest(context.Background(), []model.Round{r1, r2}); err != nil {
+		t.Fatal(err)
+	}
+	if got := evaluator.callCount(); got != 1 {
+		t.Fatalf("newer round evaluated despite older round failure: calls=%d", got)
+	}
+	if wm, err := app.store.GetAlertWatermark(context.Background(), "loss-high", a.SeriesKey); err != nil || wm != 0 {
+		t.Fatalf("watermark advanced past failed earliest round: wm=%d err=%v", wm, err)
+	}
+	if st, err := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey); err != nil || st != nil {
+		t.Fatalf("unexpected state before retry: %+v err=%v", st, err)
+	}
+	pending, err := app.store.PendingAlertRounds(context.Background(), fixedNow.Add(10*time.Second), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(r1At) || pending[0].Attempts != 1 {
+		t.Fatalf("pending barrier round not preserved for retry: %+v", pending)
+	}
+
+	fixedNow = fixedNow.Add(10 * time.Second)
+	app.processPendingAlerts(context.Background())
+	if got := evaluator.callCount(); got != 3 {
+		t.Fatalf("retry did not evaluate R1 and then R2: calls=%d", got)
+	}
+	st, err := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey)
+	if err != nil || st == nil || st.State != "firing" || st.FailCount != 2 {
+		t.Fatalf("R1 was not accumulated with R2: %+v err=%v", st, err)
+	}
+	if wm, err := app.store.GetAlertWatermark(context.Background(), "loss-high", a.SeriesKey); err != nil || wm != r2At.Unix() {
+		t.Fatalf("final watermark = %d err=%v, want %d", wm, err, r2At.Unix())
+	}
+	if pending, err := app.store.PendingAlertRounds(context.Background(), fixedNow.Add(time.Hour), 10); err != nil || len(pending) != 0 {
+		t.Fatalf("queue not drained: %+v err=%v", pending, err)
+	}
+	entries, err := app.store.PendingOutbox(context.Background(), fixedNow.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Event != "firing" {
+		t.Fatalf("expected one firing notification: %+v", entries)
+	}
+}
+
+func TestQueuedAlertRetryBypassesFreshness(t *testing.T) {
+	dataDir := t.TempDir()
+	rt := testConfig(t, dataDir, `
+targets:
+  - id: edge
+    title: Edge
+    group: Core/Routers
+    host: 192.0.2.1
+    probes: [icmp]
+notifiers:
+  hook:
+    type: webhook
+    url: http://127.0.0.1:1/hook
+alerts:
+  - name: loss-high
+    conditions:
+      - {field: loss_pct, op: gte, value: 50}
+    for: 1
+    clear_for: 1
+    notify: [hook]
+`)
+	rt.Server.Freshness = 30 * time.Second
+	app, err := New("test.yaml", rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	app.now = func() time.Time { return fixedNow }
+	flaky := &flakyEvaluator{inner: app.alerts, fail: true}
+	app.alerts = flaky
+
+	a := rt.Assignments[0]
+	round := model.Round{
+		SeriesKey: a.SeriesKey, ScheduledAt: fixedNow, Sent: 2, Received: 0, DurationMS: 5,
+	}
+	if _, err := app.ingest(context.Background(), []model.Round{round}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey); err != nil || st != nil {
+		t.Fatalf("unexpected state after failed first evaluation: %+v err=%v", st, err)
+	}
+
+	// Retry a minute later, well past the 30s freshness window. The round was
+	// admitted while fresh, so queue compensation must still evaluate it.
+	fixedNow = fixedNow.Add(time.Minute)
+	flaky.fail = false
+	app.processPendingAlerts(context.Background())
+	if flaky.calls != 2 {
+		t.Fatalf("queued retry calls = %d, want 2", flaky.calls)
+	}
+	st, err := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey)
+	if err != nil || st == nil || st.State != "firing" {
+		t.Fatalf("queued retry was dropped by freshness: %+v err=%v", st, err)
+	}
+	if pending, err := app.store.PendingAlertRounds(context.Background(), fixedNow.Add(time.Hour), 10); err != nil || len(pending) != 0 {
+		t.Fatalf("queue not drained after retry: %+v err=%v", pending, err)
+	}
+	entries, err := app.store.PendingOutbox(context.Background(), fixedNow.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Event != "firing" {
+		t.Fatalf("missing firing notification after retry: %+v", entries)
+	}
+}
+
+func TestServerIngestAdmitsOnlyFreshRoundsToAlertQueue(t *testing.T) {
+	dataDir := t.TempDir()
+	rt := testConfig(t, dataDir, `
+targets:
+  - id: edge
+    title: Edge
+    group: Core/Routers
+    host: 192.0.2.1
+    probes: [icmp]
+notifiers:
+  hook:
+    type: webhook
+    url: http://127.0.0.1:1/hook
+alerts:
+  - name: loss-high
+    conditions:
+      - {field: loss_pct, op: gte, value: 50}
+    for: 1
+    clear_for: 1
+    notify: [hook]
+`)
+	rt.Server.Freshness = 30 * time.Second
+	app, err := New("test.yaml", rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	app.now = func() time.Time { return fixedNow }
+	a := rt.Assignments[0]
+	stale := model.Round{
+		SeriesKey: a.SeriesKey, ScheduledAt: fixedNow.Add(-90 * time.Second),
+		Sent: 2, Received: 0, DurationMS: 5,
+	}
+	res, err := app.ingest(context.Background(), []model.Round{stale})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Inserted) != 1 {
+		t.Fatalf("stale round should still be stored as history: %+v", res)
+	}
+	if st, err := app.store.GetAlertState(context.Background(), "loss-high", a.SeriesKey); err != nil || st != nil {
+		t.Fatalf("stale submitted round created alert state: %+v err=%v", st, err)
+	}
+	if entries, err := app.store.PendingOutbox(context.Background(), fixedNow.Add(time.Hour), 10); err != nil || len(entries) != 0 {
+		t.Fatalf("stale submitted round created notification: %+v err=%v", entries, err)
+	}
+}
+
+func TestReloadAndPruneRetryShareLifecycleLock(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	write := func(targetID string) {
+		doc := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  data_dir: %q
+  freshness: 10m
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: %s
+    title: %s
+    host: 127.0.0.1
+    probes: [icmp]
+notifiers:
+  hook:
+    type: webhook
+    url: http://127.0.0.1:1/hook
+alerts:
+  - name: loss-high
+    conditions:
+      - {field: loss_pct, op: gte, value: 50}
+    for: 1
+    clear_for: 1
+    notify: [hook]
+`, dir, targetID, targetID)
+		if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("target-one")
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(cfgPath, rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	app.scheduleUpdateFn = func(context.Context, []model.Assignment) error { return nil }
+	first := rt.Assignments[0]
+	app.Round(context.Background(), first, model.Round{
+		SeriesKey: first.SeriesKey, ScheduledAt: time.Now().UTC().Truncate(time.Second),
+		Sent: 2, Received: 0, DurationMS: 5,
+	})
+	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", first.SeriesKey); st == nil || st.State != "firing" {
+		t.Fatalf("expected initial firing state: %+v", st)
+	}
+
+	realPrune := app.pruneAlertStatesFn
+	var mu sync.Mutex
+	var pruneCalls int
+	var keepCalls []map[string]bool
+	retryEntered := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRetry) }) }
+	defer release()
+	app.pruneAlertStatesFn = func(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
+		mu.Lock()
+		pruneCalls++
+		call := pruneCalls
+		cp := make(map[string]bool, len(keepSeries))
+		for k, v := range keepSeries {
+			cp[k] = v
+		}
+		keepCalls = append(keepCalls, cp)
+		mu.Unlock()
+		switch call {
+		case 1:
+			return 0, errors.New("initial reload prune failure")
+		case 2:
+			close(retryEntered)
+			<-releaseRetry
+			return realPrune(ctx, keepRules, keepSeries)
+		case 3:
+			return 0, errors.New("second reload prune failure")
+		default:
+			return realPrune(ctx, keepRules, keepSeries)
+		}
+	}
+
+	write("target-two")
+	rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	err = app.Reload(rctx)
+	cancel()
+	if err == nil || !errors.Is(err, ErrReloadPrunePending) {
+		t.Fatalf("reload prune failure not classified: %v", err)
+	}
+	var prunePending *ReloadPruneError
+	if !errors.As(err, &prunePending) || prunePending.Err == nil {
+		t.Fatalf("reload error is not ReloadPruneError: %v", err)
+	}
+	if got := app.currentRuntime().Targets[0].ID; got != "target-two" {
+		t.Fatalf("reload not applied before prune failure: %q", got)
+	}
+	if !app.pruneRetry.Load() {
+		t.Fatal("prune retry flag not set after reload prune failure")
+	}
+	twoKey := app.currentRuntime().Assignments[0].SeriesKey
+
+	retryDone := make(chan struct{})
+	go func() {
+		app.retryAlertPrune(context.Background())
+		close(retryDone)
+	}()
+	<-retryEntered
+
+	realSchedule := app.scheduleUpdateFn
+	reloadScheduled := make(chan struct{})
+	var scheduleOnce sync.Once
+	app.scheduleUpdateFn = func(ctx context.Context, assignments []model.Assignment) error {
+		scheduleOnce.Do(func() { close(reloadScheduled) })
+		return realSchedule(ctx, assignments)
+	}
+	write("target-three")
+	reloadDone := make(chan error, 1)
+	go func() {
+		reloadDone <- app.Reload(context.Background())
+	}()
+	select {
+	case <-reloadScheduled:
+		t.Fatal("reload applied while prune retry held the lifecycle lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := app.currentRuntime().Targets[0].ID; got != "target-two" {
+		t.Fatalf("runtime changed during in-flight prune retry: %q", got)
+	}
+	release()
+	<-retryDone
+	err = <-reloadDone
+	if err == nil || !errors.Is(err, ErrReloadPrunePending) {
+		t.Fatalf("second reload prune failure not classified: %v", err)
+	}
+	if got := app.currentRuntime().Targets[0].ID; got != "target-three" {
+		t.Fatalf("second reload not applied: %q", got)
+	}
+	if !app.pruneRetry.Load() {
+		t.Fatal("concurrent reload prune failure flag was lost")
+	}
+	threeKey := app.currentRuntime().Assignments[0].SeriesKey
+	mu.Lock()
+	calls := pruneCalls
+	copies := append([]map[string]bool(nil), keepCalls...)
+	mu.Unlock()
+	if calls != 3 {
+		t.Fatalf("prune calls = %d, want 3", calls)
+	}
+	if !copies[1][twoKey] || copies[1][threeKey] {
+		t.Fatalf("prune retry used wrong keep set: %+v", copies[1])
+	}
+	if !copies[2][threeKey] || copies[2][twoKey] {
+		t.Fatalf("second reload prune used wrong keep set: %+v", copies[2])
 	}
 }
 

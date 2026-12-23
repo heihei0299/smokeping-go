@@ -4,6 +4,7 @@ package resolve
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,6 +12,11 @@ import (
 	"sync"
 	"time"
 )
+
+// defaultLookupTimeout bounds a shared lookup that is detached from any
+// individual caller's context, so cancelling one waiter cannot fail the
+// others. Callers still stop waiting at their own context deadline.
+const defaultLookupTimeout = 5 * time.Second
 
 // Address is one resolved target address.
 type Address struct {
@@ -22,7 +28,7 @@ type Address struct {
 // String returns the address, including an IPv6 zone when present.
 func (a Address) String() string {
 	s := a.IP.String()
-	if a.Zone != "" {
+	if a.V6 && a.Zone != "" {
 		s += "%" + a.Zone
 	}
 	return s
@@ -34,14 +40,25 @@ type cacheEntry struct {
 	next    int
 }
 
+type inflight struct {
+	done chan struct{}
+	err  error
+	addr Address
+}
+
 // Resolver resolves hostnames with a small TTL cache. It never falls back to
 // stale addresses after a failed refresh, because that would hide DNS failures.
 type Resolver struct {
-	TTL    time.Duration
-	Lookup func(context.Context, string) ([]net.IPAddr, error)
+	TTL time.Duration
+	// LookupTimeout bounds the shared lookup for one coalesced flight. Zero
+	// uses defaultLookupTimeout. It is intentionally independent of caller
+	// contexts.
+	LookupTimeout time.Duration
+	Lookup        func(context.Context, string) ([]net.IPAddr, error)
 
-	mu    sync.Mutex
-	cache map[string]*cacheEntry
+	mu      sync.Mutex
+	cache   map[string]*cacheEntry
+	flights map[string]*inflight
 }
 
 // New creates a resolver with the given cache TTL.
@@ -50,9 +67,10 @@ func New(ttl time.Duration) *Resolver {
 		ttl = 60 * time.Second
 	}
 	return &Resolver{
-		TTL:    ttl,
-		cache:  make(map[string]*cacheEntry),
-		Lookup: net.DefaultResolver.LookupIPAddr,
+		TTL:     ttl,
+		cache:   make(map[string]*cacheEntry),
+		flights: make(map[string]*inflight),
+		Lookup:  net.DefaultResolver.LookupIPAddr,
 	}
 }
 
@@ -75,38 +93,113 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 		return addr, nil
 	}
 	key := host + "\x00" + family
-	now := time.Now()
-	r.mu.Lock()
-	if e, ok := r.cache[key]; ok && now.Before(e.expires) && len(e.addrs) > 0 {
-		addr := e.addrs[e.next%len(e.addrs)]
-		e.next = (e.next + 1) % len(e.addrs)
+
+	for {
+		now := time.Now()
+		r.mu.Lock()
+		if e, ok := r.cache[key]; ok && now.Before(e.expires) && len(e.addrs) > 0 {
+			addr := e.addrs[e.next%len(e.addrs)]
+			e.next = (e.next + 1) % len(e.addrs)
+			r.mu.Unlock()
+			return addr, nil
+		}
+		if f, ok := r.flights[key]; ok {
+			r.mu.Unlock()
+			select {
+			case <-f.done:
+			case <-ctx.Done():
+				return Address{}, ctx.Err()
+			}
+			if err := ctx.Err(); err != nil {
+				return Address{}, err
+			}
+			if f.err != nil {
+				// The shared lookup has its own timeout. A waiter whose own
+				// context is still alive must not inherit that timeout as a
+				// DNS failure; take a fresh flight instead.
+				if isContextError(f.err) {
+					continue
+				}
+				return Address{}, f.err
+			}
+			continue
+		}
+		if r.cache == nil {
+			r.cache = make(map[string]*cacheEntry)
+		}
+		if r.flights == nil {
+			r.flights = make(map[string]*inflight)
+		}
+		seen := r.cache[key]
+		f := &inflight{done: make(chan struct{})}
+		r.flights[key] = f
 		r.mu.Unlock()
-		return addr, nil
+
+		go r.lookupFlight(host, family, key, seen, f)
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return Address{}, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return Address{}, err
+		}
+		if f.err != nil {
+			if isContextError(f.err) {
+				continue
+			}
+			return Address{}, f.err
+		}
+		return f.addr, nil
+	}
+}
+
+// lookupFlight runs one shared lookup under a context independent of every
+// caller. Its result is published to all waiters and the cache.
+func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *inflight) {
+	timeout := r.LookupTimeout
+	if timeout <= 0 {
+		timeout = defaultLookupTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	addrs, err := r.lookup(ctx, host, family)
+	if err == nil && len(addrs) == 0 {
+		err = fmt.Errorf("target %q has no %s address", host, family)
+	}
+	r.mu.Lock()
+	if err == nil {
+		r.cache[key] = &cacheEntry{addrs: addrs, expires: time.Now().Add(r.TTL), next: 1 % len(addrs)}
+	} else if cur, ok := r.cache[key]; ok && cur == seen {
+		// Only evict the entry observed at miss time. A concurrent success
+		// may have replaced it with a fresh entry that must be kept.
+		delete(r.cache, key)
+	}
+	if r.flights[key] == f {
+		delete(r.flights, key)
 	}
 	r.mu.Unlock()
+	if err == nil {
+		f.addr = addrs[0]
+	}
+	f.err = err
+	close(f.done)
+}
 
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (r *Resolver) lookup(ctx context.Context, host, family string) ([]Address, error) {
 	lookup := r.Lookup
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
 	ips, err := lookup(ctx, host)
 	if err != nil {
-		r.mu.Lock()
-		delete(r.cache, key)
-		r.mu.Unlock()
-		return Address{}, err
+		return nil, err
 	}
-	addrs := filterAddresses(ips, family)
-	if len(addrs) == 0 {
-		return Address{}, fmt.Errorf("target %q has no %s address", host, family)
-	}
-	r.mu.Lock()
-	if r.cache == nil {
-		r.cache = make(map[string]*cacheEntry)
-	}
-	r.cache[key] = &cacheEntry{addrs: addrs, expires: now.Add(r.TTL), next: 1 % len(addrs)}
-	r.mu.Unlock()
-	return addrs[0], nil
+	return filterAddresses(ips, family), nil
 }
 
 func literal(host string) (Address, bool, error) {
@@ -121,10 +214,14 @@ func literal(host string) (Address, bool, error) {
 	if !addr.IsValid() {
 		return Address{}, true, fmt.Errorf("invalid target address %q", host)
 	}
-	zone := addr.Zone()
-	if zone == "" {
+	addr = addr.Unmap()
+	zone := ""
+	if addr.Is6() {
+		zone = addr.Zone()
 		if i := strings.IndexByte(host, '%'); i >= 0 {
-			zone = host[i+1:]
+			if zone == "" {
+				zone = host[i+1:]
+			}
 		}
 	}
 	return Address{
@@ -142,10 +239,13 @@ func filterAddresses(ips []net.IPAddr, family string) []Address {
 			continue
 		}
 		v6 := ip.IP.To4() == nil
+		zone := ""
 		// Normalize IPv4-mapped IPv6 results to IPv4, matching net.Dial
 		// behavior and avoiding a misleading IPv6 family.
 		if !v6 {
 			ip.IP = ip.IP.To4()
+		} else {
+			zone = ip.Zone
 		}
 		if family == "ipv4" && v6 {
 			continue
@@ -153,7 +253,7 @@ func filterAddresses(ips []net.IPAddr, family string) []Address {
 		if family == "ipv6" && !v6 {
 			continue
 		}
-		a := Address{IP: append(net.IP(nil), ip.IP...), Zone: ip.Zone, V6: v6}
+		a := Address{IP: append(net.IP(nil), ip.IP...), Zone: zone, V6: v6}
 		key := a.String()
 		if seen[key] {
 			continue

@@ -33,7 +33,13 @@ const (
 	defaultMaxAttempts = 5
 	defaultBackoff     = 5 * time.Second
 	maxBackoff         = 10 * time.Minute
+	stateCommitTimeout = 5 * time.Second
 )
+
+type pendingFailure struct {
+	attempts int
+	errMsg   string
+}
 
 // Dispatcher reads the outbox and delivers notifications sequentially. The
 // configuration provider is called for every delivery so reloads take effect.
@@ -45,8 +51,11 @@ type Dispatcher struct {
 	maxAttempts int
 	backoff     time.Duration
 
-	mu  sync.Mutex
-	now func() time.Time
+	mu               sync.Mutex
+	now              func() time.Time
+	deliveredPending map[int64]time.Time
+	failedPending    map[int64]pendingFailure
+	deliverFn        func(context.Context, config.Notifier, []byte, string) error
 
 	delivered atomic.Uint64
 	failed    atomic.Uint64
@@ -61,8 +70,10 @@ func New(store *storage.Store, conf func() map[string]config.Notifier, logger *s
 	return &Dispatcher{
 		store: store, config: conf, logger: logger,
 		wake: make(chan struct{}, 1), maxAttempts: defaultMaxAttempts,
-		backoff: defaultBackoff,
-		now:     func() time.Time { return time.Now().UTC() },
+		backoff:          defaultBackoff,
+		now:              func() time.Time { return time.Now().UTC() },
+		deliveredPending: make(map[int64]time.Time),
+		failedPending:    make(map[int64]pendingFailure),
 	}
 }
 
@@ -109,14 +120,35 @@ func (d *Dispatcher) currentTime() time.Time {
 func (d *Dispatcher) Run(ctx context.Context) {
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
+	retryDelay := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		processed, err := d.pass(ctx)
 		if err != nil && ctx.Err() == nil {
-			d.logger.Error("notification outbox pass failed", "err", err)
+			d.logger.Error("notification outbox pass failed", "err", err, "retry_in", retryDelay)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(retryDelay)
+			if retryDelay < 30*time.Second {
+				retryDelay *= 2
+				if retryDelay > 30*time.Second {
+					retryDelay = 30 * time.Second
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		retryDelay = time.Second
 		if processed > 0 && ctx.Err() == nil {
 			// There may be more due entries.
 			continue
@@ -147,29 +179,60 @@ func (d *Dispatcher) pass(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return processed, ctx.Err()
 		}
-		processed++
-		if err := d.deliverEntry(ctx, e); err != nil && ctx.Err() == nil {
-			d.logger.Error("notification delivery internal error", "id", e.ID, "err", err)
+		if err := d.deliverEntry(ctx, e); err != nil {
+			if ctx.Err() != nil {
+				return processed, ctx.Err()
+			}
+			return processed, fmt.Errorf("outbox entry %d: %w", e.ID, err)
 		}
+		processed++
 	}
 	return processed, nil
 }
 
 func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) error {
+	if at, ok := d.pendingDelivered(e.ID); ok {
+		// The previous delivery succeeded but recording it failed. Retry only
+		// the state transition; do not send the notification a second time.
+		if err := d.markDelivered(ctx, e.ID, at); err != nil {
+			return err
+		}
+		d.clearPendingDelivered(e.ID)
+		d.delivered.Add(1)
+		return nil
+	}
+	if pf, ok := d.pendingFailed(e.ID); ok {
+		// The previous permanent failure could not be recorded. Retry only the
+		// terminal state transition; never resend the notification.
+		if err := d.failOutbox(ctx, e.ID, pf.attempts, pf.errMsg); err != nil {
+			return err
+		}
+		d.clearPendingFailed(e.ID)
+		d.failed.Add(1)
+		return nil
+	}
 	notifier, ok := d.lookup(e.Notifier)
 	if !ok {
+		attempts, errMsg := e.Attempts+1, "notifier is not configured"
+		d.recordPendingFailed(e.ID, attempts, errMsg)
+		if err := d.failOutbox(ctx, e.ID, attempts, errMsg); err != nil {
+			return err
+		}
+		d.clearPendingFailed(e.ID)
 		d.failed.Add(1)
-		return d.store.FailOutbox(ctx, e.ID, e.Attempts+1, "notifier is not configured")
+		return nil
 	}
 	timeout := notifier.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
-	err := deliver(dctx, notifier, []byte(e.Payload))
+	err := d.deliverNotification(dctx, notifier, []byte(e.Payload), e.DedupeKey)
 	cancel()
 	if err == nil {
-		if err := d.store.MarkOutboxDelivered(ctx, e.ID, d.currentTime()); err != nil {
+		at := d.currentTime()
+		if err := d.markDelivered(ctx, e.ID, at); err != nil {
+			d.recordPendingDelivered(e.ID, at)
 			return err
 		}
 		d.delivered.Add(1)
@@ -182,8 +245,14 @@ func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) er
 	attempts := e.Attempts + 1
 	if attempts >= d.maxAttempts {
 		d.logger.Error("notification permanently failed", "id", e.ID, "notifier", e.Notifier, "attempts", attempts, "err", err)
+		errMsg := err.Error()
+		d.recordPendingFailed(e.ID, attempts, errMsg)
+		if ferr := d.failOutbox(ctx, e.ID, attempts, errMsg); ferr != nil {
+			return ferr
+		}
+		d.clearPendingFailed(e.ID)
 		d.failed.Add(1)
-		return d.store.FailOutbox(ctx, e.ID, attempts, err.Error())
+		return nil
 	}
 	delay := d.backoff << (attempts - 1)
 	if delay > maxBackoff || delay <= 0 {
@@ -191,7 +260,76 @@ func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) er
 	}
 	next := d.currentTime().Add(delay)
 	d.logger.Warn("notification attempt failed; will retry", "id", e.ID, "notifier", e.Notifier, "attempt", attempts, "next", next, "err", err)
-	return d.store.RetryOutbox(ctx, e.ID, attempts, next, err.Error())
+	return d.retryOutbox(ctx, e.ID, attempts, next, err.Error())
+}
+
+func (d *Dispatcher) deliverNotification(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+	if d.deliverFn != nil {
+		return d.deliverFn(ctx, n, payload, dedupeKey)
+	}
+	return deliverWithKeyLogger(ctx, n, payload, dedupeKey, d.logger)
+}
+
+// stateWriteContext detaches an already-decided delivery outcome from shutdown
+// cancellation and bounds how long the final outbox update may take.
+func stateWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), stateCommitTimeout)
+}
+
+func (d *Dispatcher) markDelivered(ctx context.Context, id int64, at time.Time) error {
+	wctx, cancel := stateWriteContext(ctx)
+	defer cancel()
+	return d.store.MarkOutboxDelivered(wctx, id, at)
+}
+
+func (d *Dispatcher) failOutbox(ctx context.Context, id int64, attempts int, errMsg string) error {
+	wctx, cancel := stateWriteContext(ctx)
+	defer cancel()
+	return d.store.FailOutbox(wctx, id, attempts, errMsg)
+}
+
+func (d *Dispatcher) retryOutbox(ctx context.Context, id int64, attempts int, next time.Time, errMsg string) error {
+	wctx, cancel := stateWriteContext(ctx)
+	defer cancel()
+	return d.store.RetryOutbox(wctx, id, attempts, next, errMsg)
+}
+
+func (d *Dispatcher) pendingDelivered(id int64) (time.Time, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	at, ok := d.deliveredPending[id]
+	return at, ok
+}
+
+func (d *Dispatcher) recordPendingDelivered(id int64, at time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deliveredPending[id] = at
+}
+
+func (d *Dispatcher) clearPendingDelivered(id int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.deliveredPending, id)
+}
+
+func (d *Dispatcher) pendingFailed(id int64) (pendingFailure, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pf, ok := d.failedPending[id]
+	return pf, ok
+}
+
+func (d *Dispatcher) recordPendingFailed(id int64, attempts int, errMsg string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failedPending[id] = pendingFailure{attempts: attempts, errMsg: errMsg}
+}
+
+func (d *Dispatcher) clearPendingFailed(id int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.failedPending, id)
 }
 
 func (d *Dispatcher) lookup(name string) (config.Notifier, bool) {
@@ -203,11 +341,22 @@ func (d *Dispatcher) lookup(name string) (config.Notifier, bool) {
 }
 
 func deliver(ctx context.Context, n config.Notifier, payload []byte) error {
+	return deliverWithKey(ctx, n, payload, "")
+}
+
+func deliverWithKey(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+	return deliverWithKeyLogger(ctx, n, payload, dedupeKey, slog.Default())
+}
+
+func deliverWithKeyLogger(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	switch n.Type {
 	case "webhook":
-		return deliverWebhook(ctx, n, payload)
+		return deliverWebhookWithKey(ctx, n, payload, dedupeKey)
 	case "smtp":
-		return deliverSMTP(ctx, n, payload)
+		return deliverSMTPWithKeyLogger(ctx, n, payload, dedupeKey, logger)
 	default:
 		return fmt.Errorf("unsupported notifier type %q", n.Type)
 	}
@@ -222,14 +371,23 @@ type webhookEnvelope struct {
 }
 
 func deliverWebhook(ctx context.Context, n config.Notifier, payload []byte) error {
+	return deliverWebhookWithKey(ctx, n, payload, "")
+}
+
+func deliverWebhookWithKey(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.URL, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build webhook request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "smokeping-go")
 	for k, v := range n.Headers {
 		req.Header.Set(k, v)
+	}
+	// System headers are applied last so custom notifier headers cannot
+	// override idempotency or signature semantics.
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "smokeping-go")
+	if dedupeKey != "" {
+		req.Header.Set("Idempotency-Key", dedupeKey)
 	}
 	if n.Secret != "" {
 		mac := hmac.New(sha256.New, []byte(n.Secret))
@@ -262,6 +420,17 @@ func deliverWebhook(ctx context.Context, n config.Notifier, payload []byte) erro
 }
 
 func deliverSMTP(ctx context.Context, n config.Notifier, payload []byte) error {
+	return deliverSMTPWithKey(ctx, n, payload, "")
+}
+
+func deliverSMTPWithKey(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+	return deliverSMTPWithKeyLogger(ctx, n, payload, dedupeKey, slog.Default())
+}
+
+func deliverSMTPWithKeyLogger(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	var ev alert.Payload
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return fmt.Errorf("decode alert payload: %w", err)
@@ -307,16 +476,30 @@ func deliverSMTP(ctx context.Context, n config.Notifier, payload []byte) error {
 	if err := c.Mail(n.From); err != nil {
 		return fmt.Errorf("smtp MAIL FROM: %w", err)
 	}
+	accepted := 0
+	var rcptErr error
 	for _, to := range n.To {
 		if err := c.Rcpt(to); err != nil {
-			return fmt.Errorf("smtp RCPT TO: %w", err)
+			if rcptErr == nil {
+				rcptErr = fmt.Errorf("smtp RCPT TO %s: %w", to, err)
+			}
+			logger.Warn("smtp recipient rejected", "event", "smtp_recipient_rejected",
+				"notifier", n.Name, "recipient", to, "accepted", accepted, "err", err)
+			continue
 		}
+		accepted++
+	}
+	if accepted == 0 {
+		if rcptErr != nil {
+			return rcptErr
+		}
+		return errors.New("smtp no recipients accepted")
 	}
 	w, err := c.Data()
 	if err != nil {
 		return fmt.Errorf("smtp DATA: %w", err)
 	}
-	msg := buildMail(n, ev)
+	msg := buildMailWithKey(n, ev, dedupeKey)
 	if _, err := w.Write(msg); err != nil {
 		w.Close()
 		return fmt.Errorf("smtp write message: %w", err)
@@ -325,7 +508,10 @@ func deliverSMTP(ctx context.Context, n config.Notifier, payload []byte) error {
 		return fmt.Errorf("smtp finish message: %w", err)
 	}
 	if err := c.Quit(); err != nil {
-		return fmt.Errorf("smtp quit: %w", err)
+		// DATA was already accepted with 250. A QUIT/connection error after
+		// that point must not trigger a duplicate delivery attempt.
+		logger.Warn("smtp quit failed after message acceptance", "event", "smtp_quit_failed",
+			"notifier", n.Name, "accepted", accepted, "err", err)
 	}
 	return nil
 }
@@ -351,6 +537,10 @@ func smtpAddress(raw, tlsMode string) (hostPort, host string, err error) {
 }
 
 func buildMail(n config.Notifier, ev alert.Payload) []byte {
+	return buildMailWithKey(n, ev, "")
+}
+
+func buildMailWithKey(n config.Notifier, ev alert.Payload, dedupeKey string) []byte {
 	subject := fmt.Sprintf("[SmokePing] %s: %s", strings.ToUpper(ev.Event), ev.Rule)
 	if ev.TargetTitle != "" {
 		subject += " - " + ev.TargetTitle
@@ -365,6 +555,10 @@ func buildMail(n config.Notifier, ev alert.Payload) []byte {
 	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(n.To, ", "))
 	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", subject))
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
+	if dedupeKey != "" {
+		sum := sha256.Sum256([]byte(dedupeKey))
+		fmt.Fprintf(&b, "Message-ID: <%s@smokeping-go>\r\n", hex.EncodeToString(sum[:]))
+	}
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
 	b.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")

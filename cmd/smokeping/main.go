@@ -5,12 +5,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agent"
@@ -135,29 +137,70 @@ func runServe(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	ctx, stopSignals := setupSignals()
+	baseCtx, stopSignals := setupSignals()
 	defer stopSignals()
-	reloads := setupReloadSignal()
+	reloads, stopReload := setupReloadSignal()
+	defer stopReload()
+
+	// app.Run owns final teardown. Keep shutdown gating so an in-flight
+	// SIGHUP reload is canceled and finished before app.Run is allowed to
+	// close storage, and derive reload contexts from the serve context.
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
+	reloadCtx, reloadCancel := context.WithCancel(serveCtx)
+	defer reloadCancel()
+
+	var reloadWG sync.WaitGroup
+	reloadWG.Add(1)
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
+		defer reloadWG.Done()
+		runReloadLoop(reloadCtx, reloads, logger, app.Reload)
+	}()
+
+	appDone := make(chan error, 1)
+	go func() { appDone <- app.Run(serveCtx) }()
+
+	var runErr error
+	select {
+	case <-baseCtx.Done():
+		reloadCancel()
+		reloadWG.Wait()
+		serveCancel()
+		runErr = <-appDone
+	case runErr = <-appDone:
+		reloadCancel()
+		reloadWG.Wait()
+		serveCancel()
+	}
+	if runErr != nil {
+		fmt.Fprintln(os.Stderr, runErr)
+		return 1
+	}
+	return 0
+}
+
+func runReloadLoop(ctx context.Context, reloads <-chan os.Signal, logger *slog.Logger, reload func(context.Context) error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-reloads:
+			if !ok {
 				return
-			case <-reloads:
-				rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				err := app.Reload(rctx)
-				cancel()
-				if err != nil {
+			}
+			rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			err := reload(rctx)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				var pruneErr *server.ReloadPruneError
+				if errors.Is(err, server.ErrReloadPrunePending) || errors.As(err, &pruneErr) {
+					logger.Error("configuration reload applied; alert state prune pending retry", "err", err)
+				} else {
 					logger.Error("configuration reload failed; keeping previous configuration", "err", err)
 				}
 			}
 		}
-	}()
-	if err := app.Run(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
 	}
-	return 0
 }
 
 func runAgent(args []string) int {

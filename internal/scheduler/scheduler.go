@@ -45,10 +45,16 @@ type doneEvent struct {
 	key string
 }
 
+type updateRequest struct {
+	assignments []model.Assignment
+	realign     bool
+}
+
 type entry struct {
 	asg       model.Assignment
 	scheduled time.Time
 	next      time.Time
+	reanchor  bool
 }
 
 type entryHeap []*entry
@@ -76,7 +82,7 @@ type Scheduler struct {
 	now      func() time.Time
 	newTimer func(time.Duration) *time.Timer
 
-	updates chan []model.Assignment
+	updates chan updateRequest
 	jobs    chan job
 	done    chan doneEvent
 
@@ -89,6 +95,11 @@ type Scheduler struct {
 	mu      sync.Mutex
 	started bool
 	cancel  context.CancelFunc
+
+	// lastScheduled is owned by the scheduler loop. It records the newest
+	// scheduled_at already dispatched for each series so a clock rollback
+	// cannot reissue a timestamp that the server would deduplicate.
+	lastScheduled map[string]time.Time
 }
 
 // New creates a scheduler. agentID is empty for the central process.
@@ -103,16 +114,17 @@ func New(workers int, agentID string, resolver *resolve.Resolver, handler Handle
 		logger = slog.Default()
 	}
 	return &Scheduler{
-		workers:  workers,
-		agentID:  agentID,
-		resolver: resolver,
-		handler:  handler,
-		logger:   logger,
-		now:      func() time.Time { return time.Now().UTC() },
-		newTimer: func(d time.Duration) *time.Timer { return time.NewTimer(d) },
-		updates:  make(chan []model.Assignment, 1),
-		jobs:     make(chan job, workers),
-		done:     make(chan doneEvent, workers),
+		workers:       workers,
+		agentID:       agentID,
+		resolver:      resolver,
+		handler:       handler,
+		logger:        logger,
+		now:           func() time.Time { return time.Now().UTC() },
+		newTimer:      func(d time.Duration) *time.Timer { return time.NewTimer(d) },
+		updates:       make(chan updateRequest, 1),
+		jobs:          make(chan job, workers),
+		done:          make(chan doneEvent, workers),
+		lastScheduled: make(map[string]time.Time),
 	}
 }
 
@@ -124,12 +136,25 @@ func (s *Scheduler) SetClock(now func() time.Time) {
 	}
 }
 
-// Update atomically replaces the scheduled assignment set. It wakes a running
-// scheduler without waiting for the next tick.
+// Update atomically replaces the scheduled assignment set. Entries whose
+// assignment is unchanged keep their original scheduled/next times, including
+// a due tick that is only waiting for its deterministic jitter delay. Only
+// added or changed entries are armed against the current clock.
 func (s *Scheduler) Update(ctx context.Context, assignments []model.Assignment) error {
-	copied := append([]model.Assignment(nil), assignments...)
+	return s.sendUpdate(ctx, updateRequest{assignments: assignments})
+}
+
+// Realign replaces the scheduled set and re-arms every entry against the
+// supplied clock. It is intended for explicit clock calibration where the
+// schedule phase itself has changed, not for ordinary assignment sync.
+func (s *Scheduler) Realign(ctx context.Context, assignments []model.Assignment) error {
+	return s.sendUpdate(ctx, updateRequest{assignments: assignments, realign: true})
+}
+
+func (s *Scheduler) sendUpdate(ctx context.Context, req updateRequest) error {
+	req.assignments = append([]model.Assignment(nil), req.assignments...)
 	select {
-	case s.updates <- copied:
+	case s.updates <- req:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -249,9 +274,11 @@ runLoop:
 			inFlight++
 			dispatched++
 			s.dispatched.Add(1)
+			if last, ok := s.lastScheduled[e.asg.SeriesKey]; !ok || e.scheduled.After(last) {
+				s.lastScheduled[e.asg.SeriesKey] = e.scheduled
+			}
 			s.jobs <- job{asg: e.asg, scheduled: e.scheduled}
-			e.scheduled = e.scheduled.Add(interval)
-			e.next = s.dispatchAt(e)
+			s.advanceAfterDispatch(e, now)
 			heap.Push(&h, e)
 		}
 		_ = dispatched
@@ -266,12 +293,7 @@ runLoop:
 				break runLoop
 			case upd := <-s.updates:
 				now = s.now()
-				for _, a := range upd {
-					if a.AgentID != s.agentID {
-						continue
-					}
-					heap.Push(&h, s.makeEntry(a, now))
-				}
+				s.applyUpdate(&h, upd, now)
 			case d := <-s.done:
 				delete(running, d.key)
 				inFlight--
@@ -296,14 +318,7 @@ runLoop:
 		case upd := <-s.updates:
 			stopTimer()
 			now = s.now()
-			h = h[:0]
-			for _, a := range upd {
-				if a.AgentID != s.agentID {
-					continue
-				}
-				heap.Push(&h, s.makeEntry(a, now))
-			}
-			heap.Init(&h)
+			s.applyUpdate(&h, upd, now)
 		case <-timerC:
 		case d := <-s.done:
 			delete(running, d.key)
@@ -349,6 +364,94 @@ func (s *Scheduler) makeEntry(a model.Assignment, now time.Time) *entry {
 	e := &entry{asg: a, scheduled: scheduled}
 	e.next = s.dispatchAt(e)
 	return e
+}
+
+// applyUpdate merges a new assignment set into the pending heap. It is only
+// called from the scheduler loop, so the heap is not accessed concurrently.
+// Unchanged assignments (including their parameters) keep the exact entry and
+// phase already scheduled; changed entries are re-created. Realign discards
+// future entries so an explicit clock correction re-anchors every series, but
+// keeps one already-due pending tick per unchanged series to avoid losing it
+// when the clock jumps forward. Already-running jobs are never restarted.
+func (s *Scheduler) applyUpdate(h *entryHeap, upd updateRequest, now time.Time) {
+	existing := make(map[string]*entry, h.Len())
+	for _, e := range *h {
+		existing[e.asg.SeriesKey] = e
+	}
+	merged := make(entryHeap, 0, len(upd.assignments))
+	seen := make(map[string]bool, len(upd.assignments))
+	for _, a := range upd.assignments {
+		if a.AgentID != s.agentID || seen[a.SeriesKey] {
+			continue
+		}
+		seen[a.SeriesKey] = true
+		old, hasOld := existing[a.SeriesKey]
+		if !upd.realign {
+			if hasOld && old.asg == a {
+				merged = append(merged, old)
+				continue
+			}
+		} else if hasOld && old.asg == a && s.pendingTickDue(old, now) {
+			// Preserve exactly the tick that the forward clock jump made due;
+			// advanceAfterDispatch re-anchors the following tick to the new
+			// clock so missed intervals are not replayed as a burst.
+			old.reanchor = true
+			merged = append(merged, old)
+			continue
+		}
+		e := s.makeEntry(a, now)
+		if last := s.lastScheduled[a.SeriesKey]; !last.IsZero() && !e.scheduled.After(last) {
+			e.scheduled = firstTickAfter(now, intervalFor(a), last)
+			e.next = s.dispatchAt(e)
+		}
+		merged = append(merged, e)
+	}
+	*h = merged
+	heap.Init(h)
+	for key := range s.lastScheduled {
+		if !seen[key] {
+			delete(s.lastScheduled, key)
+		}
+	}
+}
+
+func (s *Scheduler) pendingTickDue(e *entry, now time.Time) bool {
+	if e.scheduled.After(now) {
+		return false
+	}
+	if last, ok := s.lastScheduled[e.asg.SeriesKey]; ok && !e.scheduled.After(last) {
+		return false
+	}
+	return true
+}
+
+func (s *Scheduler) advanceAfterDispatch(e *entry, now time.Time) {
+	interval := intervalFor(e.asg)
+	if e.reanchor {
+		e.reanchor = false
+		e.scheduled = firstTickAfter(now, interval, s.lastScheduled[e.asg.SeriesKey])
+	} else {
+		e.scheduled = e.scheduled.Add(interval)
+	}
+	e.next = s.dispatchAt(e)
+}
+
+func intervalFor(a model.Assignment) time.Duration {
+	if a.Probe.Interval <= 0 {
+		return time.Minute
+	}
+	return a.Probe.Interval
+}
+
+func firstTickAfter(now time.Time, interval time.Duration, last time.Time) time.Time {
+	next := nextTick(now, interval)
+	if last.IsZero() {
+		return next
+	}
+	for !next.After(last) {
+		next = next.Add(interval)
+	}
+	return next
 }
 
 func (s *Scheduler) dispatchAt(e *entry) time.Time {
@@ -433,6 +536,10 @@ type Execution struct {
 // DNS resolution happens before RTT timing and DNS failures become loss, not
 // infrastructure errors.
 func ExecuteRound(ctx context.Context, res *resolve.Resolver, asg model.Assignment, scheduled time.Time) Execution {
+	return executeRoundWithProber(ctx, res, asg, scheduled, probe.New)
+}
+
+func executeRoundWithProber(ctx context.Context, res *resolve.Resolver, asg model.Assignment, scheduled time.Time, newProber func(string) (model.Prober, error)) Execution {
 	if res == nil {
 		res = resolve.New(60 * time.Second)
 	}
@@ -449,6 +556,7 @@ func ExecuteRound(ctx context.Context, res *resolve.Resolver, asg model.Assignme
 		Sent:        samples,
 	}
 	if ctx.Err() != nil {
+		base.Sent = 0
 		return Execution{Round: base, Infra: true, Detail: ctx.Err().Error()}
 	}
 
@@ -457,6 +565,7 @@ func ExecuteRound(ctx context.Context, res *resolve.Resolver, asg model.Assignme
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
+			base.Sent = 0
 			return Execution{Round: base, Infra: true, Detail: ctx.Err().Error()}
 		}
 		base.ReceivedAt = nowFn()
@@ -465,8 +574,9 @@ func ExecuteRound(ctx context.Context, res *resolve.Resolver, asg model.Assignme
 		return Execution{Round: base}
 	}
 
-	prober, err := probe.New(p.Type)
+	prober, err := newProber(p.Type)
 	if err != nil {
+		base.Sent = 0
 		return Execution{Round: base, Infra: true, Detail: err.Error()}
 	}
 	req := model.ProbeRequest{
@@ -485,9 +595,21 @@ func ExecuteRound(ctx context.Context, res *resolve.Resolver, asg model.Assignme
 	}
 	out := prober.Measure(ctx, req)
 	if ctx.Err() != nil || out.Infra {
+		base.Sent = out.Sent
 		detail := out.ErrorDetail
 		if detail == "" {
 			detail = "collector infrastructure failure"
+		}
+		return Execution{Round: base, Infra: true, Detail: detail}
+	}
+	if out.Sent <= 0 {
+		// No sample entered its probe function (for example because the round
+		// deadline expired first). Writing Sent=samples here would fabricate
+		// packet loss, so explicitly report the zero-attempt round as infra.
+		base.Sent = 0
+		detail := "no probe attempts"
+		if out.Error != "" {
+			detail += ": " + out.Error
 		}
 		return Execution{Round: base, Infra: true, Detail: detail}
 	}
@@ -496,9 +618,6 @@ func ExecuteRound(ctx context.Context, res *resolve.Resolver, asg model.Assignme
 	base.DurationMS = time.Since(started).Milliseconds()
 	base.Resolved = addr.String()
 	base.Sent = out.Sent
-	if base.Sent <= 0 {
-		base.Sent = samples
-	}
 	base.Received = out.Received
 	if base.Received < 0 {
 		base.Received = 0

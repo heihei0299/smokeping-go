@@ -37,13 +37,22 @@ type App struct {
 	store       *storage.Store
 	resolver    *resolve.Resolver
 	scheduler   *scheduler.Scheduler
-	alerts      *alert.Engine
+	alerts      alertEvaluator
 	dispatcher  *notify.Dispatcher
 	ingestMu    sync.Mutex
+	evalMu      sync.Mutex
+	reloadMu    sync.Mutex
 	startedAt   time.Time
 	storeClosed atomic.Bool
+	pruneRetry  atomic.Bool
+	now         func() time.Time
 
 	rt atomic.Pointer[config.Runtime]
+
+	// Test seams; nil falls back to the concrete dependency.
+	scheduleUpdateFn   func(context.Context, []model.Assignment) error
+	registerSeriesFn   func(context.Context, []model.Assignment) error
+	pruneAlertStatesFn func(context.Context, map[string]bool, map[string]bool) (int64, error)
 
 	roundsInserted       atomic.Uint64
 	roundsDuplicate      atomic.Uint64
@@ -52,6 +61,33 @@ type App struct {
 	agentSyncRequests    atomic.Uint64
 	agentResultsRejected atomic.Uint64
 }
+
+// alertEvaluator is the alert engine surface used by the server. It is an
+// interface so tests can inject evaluation failures.
+type alertEvaluator interface {
+	Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error
+}
+
+// ErrReloadPrunePending classifies a reload that took effect but could not
+// prune obsolete alert state. The prune is retried in the background with the
+// then-current configuration, so callers must not report the previous
+// configuration as still active.
+var ErrReloadPrunePending = errors.New("reload applied but alert state prune pending retry")
+
+// ReloadPruneError wraps a failed post-reload prune while preserving the
+// underlying error and reporting the applied-but-pending classification via
+// errors.Is(err, ErrReloadPrunePending) and errors.As.
+type ReloadPruneError struct {
+	Err error
+}
+
+func (e *ReloadPruneError) Error() string {
+	return fmt.Sprintf("%s: %v", ErrReloadPrunePending, e.Err)
+}
+
+func (e *ReloadPruneError) Unwrap() error { return e.Err }
+
+func (e *ReloadPruneError) Is(target error) bool { return target == ErrReloadPrunePending }
 
 // ValidateRuntime checks probe requirements that depend on the type and the
 // current operating system. If localOnly is true, probes assigned to remote
@@ -126,10 +162,14 @@ func New(cfgPath string, rt *config.Runtime, version string, logger *slog.Logger
 		store:     store,
 		resolver:  resolver,
 		startedAt: time.Now().UTC(),
+		now:       func() time.Time { return time.Now().UTC() },
 	}
 	app.rt.Store(rt)
 	app.alerts = alert.New(store, logger)
 	app.scheduler = scheduler.New(rt.Server.Workers, "", resolver, app, logger)
+	app.scheduleUpdateFn = app.scheduler.Update
+	app.registerSeriesFn = store.RegisterAssignments
+	app.pruneAlertStatesFn = store.PruneAlertStates
 	app.dispatcher = notify.New(store, func() map[string]config.Notifier {
 		return app.currentRuntime().Notifiers
 	}, logger)
@@ -232,7 +272,7 @@ func (a *App) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		a.scheduler.Run(runCtx, rt.ActiveAssignments(""))
@@ -244,6 +284,10 @@ func (a *App) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		a.maintenanceLoop(runCtx)
+	}()
+	go func() {
+		defer wg.Done()
+		a.alertLoop(runCtx)
 	}()
 
 	serveErr := make(chan error, 1)
@@ -325,6 +369,44 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 	}
 }
 
+// alertLoop drains the durable alert evaluation queue and retries a deferred
+// alert-state prune. It runs once at startup and then periodically, so
+// evaluations lost to a crash or a transient storage error are compensated.
+func (a *App) alertLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		evalCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		a.processPendingAlerts(evalCtx)
+		cancel()
+		a.retryAlertPrune(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *App) clock() time.Time {
+	if a.now != nil {
+		return a.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// alertRetryDelay returns the backoff before the next evaluation attempt.
+func alertRetryDelay(attempts int) time.Duration {
+	d := 5 * time.Second
+	for i := 1; i < attempts && d < 5*time.Minute; i++ {
+		d *= 2
+	}
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	return d
+}
+
 // Round implements scheduler.Handler for local measurement rounds.
 func (a *App) Round(ctx context.Context, asg model.Assignment, round model.Round) {
 	if round.SeriesKey == "" {
@@ -349,36 +431,146 @@ func (a *App) Infra(ctx context.Context, asg model.Assignment, at time.Time, det
 func (a *App) ingest(ctx context.Context, rounds []model.Round) (storage.IngestResult, error) {
 	a.ingestMu.Lock()
 	defer a.ingestMu.Unlock()
-	res, err := a.store.IngestRounds(ctx, rounds)
+	opts := storage.IngestOptions{}
+	if rt := a.currentRuntime(); rt != nil {
+		opts.AlertFreshness = rt.Server.Freshness
+	}
+	res, err := a.store.IngestRoundsWithOptions(ctx, rounds, opts)
 	if err != nil {
 		return res, err
 	}
 	a.roundsInserted.Add(uint64(len(res.Inserted)))
 	a.roundsDuplicate.Add(uint64(res.Duplicates))
 	a.roundsRejected.Add(uint64(len(res.Rejected)))
-	if len(res.Inserted) == 0 {
-		return res, nil
-	}
-	rt := a.currentRuntime()
-	for _, r := range res.Inserted {
-		meta, err := a.store.LookupSeries(ctx, r.SeriesKey)
-		if err != nil {
-			a.logger.Error("lookup ingested series", "series", r.SeriesKey, "err", err)
-			continue
-		}
-		if !meta.RetiredAt.IsZero() {
-			// Late results for a removed series remain queryable history but
-			// must not recreate alert state after retirement.
-			continue
-		}
-		if err := a.alerts.Evaluate(ctx, rt, meta, r); err != nil {
-			if ctx.Err() == nil {
-				a.logger.Error("evaluate alerts", "series", r.SeriesKey, "err", err)
-			}
-		}
-	}
+	// Alert evaluation is driven by the durable pending queue written in the
+	// ingest transaction, not only by res.Inserted. Duplicates therefore still
+	// complete an evaluation that previously failed, and the request context
+	// cannot cancel it halfway.
+	evalCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	a.processPendingAlerts(evalCtx)
+	cancel()
 	a.dispatcher.Wake()
 	return res, nil
+}
+
+// processPendingAlerts drains queued alert evaluations in scheduled_at order.
+// All callers serialize on evalMu, so state advances chronologically even when
+// ingestion and the compensation loop run concurrently.
+func (a *App) processPendingAlerts(ctx context.Context) {
+	a.evalMu.Lock()
+	defer a.evalMu.Unlock()
+	const batch = 200
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		rt := a.currentRuntime()
+		pending, err := a.store.PendingAlertRounds(ctx, a.clock(), batch)
+		if err != nil {
+			if ctx.Err() == nil {
+				a.logger.Error("list pending alert rounds", "err", err)
+			}
+			return
+		}
+		if len(pending) == 0 {
+			return
+		}
+		for _, pr := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			if !a.evaluatePendingAlertRound(ctx, rt, pr) {
+				// A persistence error left the queue in place; stop this pass
+				// and let the next tick retry instead of spinning.
+				return
+			}
+		}
+		// Every returned row was either completed, dropped for a retired
+		// series, or deferred into the future. Re-querying picks up the next
+		// round of each series now that its barrier round has advanced.
+	}
+}
+
+// evaluatePendingAlertRound evaluates and dequeues one round. It reports false
+// only when the queue could not be advanced, so the caller should stop.
+func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime, pr storage.PendingAlertRound) bool {
+	meta, err := a.store.LookupSeries(ctx, pr.Round.SeriesKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrSeriesNotFound) {
+			if derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt); derr != nil {
+				a.logger.Error("drop alert evaluation for removed series", "series", pr.Round.SeriesKey, "err", derr)
+				return false
+			}
+			return true
+		}
+		a.logger.Error("lookup pending alert series", "series", pr.Round.SeriesKey, "err", err)
+		return false
+	}
+	if !meta.RetiredAt.IsZero() {
+		// Late results for a removed series remain queryable history but must
+		// not recreate alert state after retirement.
+		if derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt); derr != nil {
+			a.logger.Error("complete retired-series alert round", "series", pr.Round.SeriesKey, "err", derr)
+			return false
+		}
+		return true
+	}
+	if err := a.alerts.Evaluate(alert.WithQueuedEvaluation(ctx), rt, meta, pr.Round); err != nil {
+		if ctx.Err() != nil {
+			// Shutdown or timeout; the pending row stays durable for retry.
+			return false
+		}
+		return a.deferPendingAlertRound(ctx, pr, err)
+	}
+	if err := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt); err != nil {
+		// Evaluation may have committed state; the retry will advance the
+		// watermark/state idempotently and complete the queue row.
+		a.logger.Error("complete alert evaluation", "series", pr.Round.SeriesKey, "err", err)
+		return false
+	}
+	return true
+}
+
+func (a *App) deferPendingAlertRound(ctx context.Context, pr storage.PendingAlertRound, evalErr error) bool {
+	attempts := pr.Attempts + 1
+	next := a.clock().Add(alertRetryDelay(attempts))
+	applied, err := a.store.DeferAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation, attempts, next, evalErr.Error())
+	if err != nil {
+		a.logger.Error("defer failed alert evaluation", "series", pr.Round.SeriesKey,
+			"err", err, "eval_err", evalErr)
+		return false
+	}
+	if !applied {
+		a.logger.Info("alert evaluation retry superseded by newer enqueue",
+			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
+			"attempts", pr.Attempts, "err", evalErr)
+		return true
+	}
+	a.logger.Error("evaluate alerts failed; will retry", "series", pr.Round.SeriesKey,
+		"scheduled_at", pr.Round.ScheduledAt, "attempts", attempts,
+		"next_attempt_at", next, "err", evalErr)
+	return true
+}
+
+func (a *App) updateSchedule(ctx context.Context, assignments []model.Assignment) error {
+	if a.scheduleUpdateFn != nil {
+		return a.scheduleUpdateFn(ctx, assignments)
+	}
+	return a.scheduler.Update(ctx, assignments)
+}
+
+func (a *App) registerSeries(ctx context.Context, assignments []model.Assignment) error {
+	if a.registerSeriesFn != nil {
+		return a.registerSeriesFn(ctx, assignments)
+	}
+	return a.store.RegisterAssignments(ctx, assignments)
+}
+
+func (a *App) pruneAlertStates(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
+	if a.pruneAlertStatesFn != nil {
+		return a.pruneAlertStatesFn(ctx, keepRules, keepSeries)
+	}
+	return a.store.PruneAlertStates(ctx, keepRules, keepSeries)
 }
 
 // SyncAgent implements the central side of the outbound polling protocol.
@@ -415,10 +607,49 @@ func (a *App) SyncAgent(ctx context.Context, agentID string, req agentproto.Sync
 	return resp, nil
 }
 
+// retryAlertPrune repeats a prune that failed after an otherwise successful
+// reload. The prune is idempotent, so retrying with the current runtime is safe.
+func (a *App) retryAlertPrune(ctx context.Context) {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+	if !a.pruneRetry.Load() {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	n, err := a.pruneAlertStateCurrent(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger.Error("retry prune obsolete alert state", "err", err)
+		}
+		return
+	}
+	a.pruneRetry.Store(false)
+	if n > 0 {
+		a.logger.Info("pruned obsolete alert state", "removed", n)
+	}
+}
+
+// pruneAlertStateCurrent prunes obsolete alert state against the currently
+// active runtime while the caller holds reloadMu, so a concurrent reload
+// cannot change the keep set or pruneRetry flag underneath it.
+func (a *App) pruneAlertStateCurrent(ctx context.Context) (int64, error) {
+	keepRules, keepSeries := alertKeepSets(a.currentRuntime())
+	a.ingestMu.Lock()
+	a.evalMu.Lock()
+	n, err := a.pruneAlertStates(ctx, keepRules, keepSeries)
+	a.evalMu.Unlock()
+	a.ingestMu.Unlock()
+	return n, err
+}
+
 // Reload parses a new configuration atomically. Listener, data directory,
 // worker count, TLS, and retention changes are rejected because they require
 // a process restart.
 func (a *App) Reload(ctx context.Context) error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
 	old := a.currentRuntime()
 	rt, err := config.LoadFile(a.cfgPath, config.ModeServer)
 	if err != nil {
@@ -433,26 +664,36 @@ func (a *App) Reload(ctx context.Context) error {
 	if err := ValidateRuntime(rt, true); err != nil {
 		return err
 	}
-	if err := a.store.RegisterAssignments(ctx, rt.Assignments); err != nil {
+	if err := a.registerSeries(ctx, rt.Assignments); err != nil {
 		return fmt.Errorf("register reloaded series: %w", err)
 	}
-	if err := a.scheduler.Update(ctx, rt.ActiveAssignments("")); err != nil {
+	if err := a.updateSchedule(ctx, rt.ActiveAssignments("")); err != nil {
 		// Restore database registration that reflects the still-active
 		// runtime. The failed update did not change the scheduler set.
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = a.store.RegisterAssignments(restoreCtx, old.Assignments)
+		restoreErr := a.registerSeries(restoreCtx, old.Assignments)
 		cancel()
+		if restoreErr != nil {
+			a.logger.Error("reload rollback failed; series registration is inconsistent",
+				"scheduler_err", err, "restore_err", restoreErr)
+			return errors.Join(
+				fmt.Errorf("apply reloaded schedule: %w", err),
+				fmt.Errorf("restore series registration after failed reload: %w", restoreErr),
+			)
+		}
 		return fmt.Errorf("apply reloaded schedule: %w", err)
 	}
 	a.rt.Store(rt)
-	keepRules, keepSeries := alertKeepSets(rt)
-	a.ingestMu.Lock()
-	if n, err := a.store.PruneAlertStates(ctx, keepRules, keepSeries); err != nil {
-		a.logger.Error("prune obsolete alert state after reload", "err", err)
-	} else if n > 0 {
+	n, pruneErr := a.pruneAlertStateCurrent(ctx)
+	if pruneErr != nil {
+		a.pruneRetry.Store(true)
+		a.logger.Error("prune obsolete alert state after reload", "err", pruneErr)
+		return &ReloadPruneError{Err: pruneErr}
+	}
+	a.pruneRetry.Store(false)
+	if n > 0 {
 		a.logger.Info("pruned obsolete alert state", "removed", n)
 	}
-	a.ingestMu.Unlock()
 	a.logger.Info("configuration reloaded", "config_version", rt.Version,
 		"targets", len(rt.Targets), "series", len(rt.Assignments), "alerts", len(rt.Alerts))
 	return nil

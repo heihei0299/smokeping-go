@@ -125,7 +125,10 @@ type SeriesStatus struct {
 	Latest *model.Round
 }
 
-// ListSeriesStatuses returns active (or all) series with their latest round.
+// ListSeriesStatuses returns active (or all) series with their latest
+// observation. When raw rounds have expired but rollups remain, the newest
+// rollup bucket is converted into an aggregate round so the UI keeps showing
+// the last known status instead of no data.
 func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]SeriesStatus, error) {
 	query := `
 		SELECT s.id, s.series_key, s.target_id, s.probe_name, s.agent_id, s.host,
@@ -133,10 +136,20 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 			s.created_at, s.retired_at,
 			r.scheduled_at, r.received_at, r.sent, r.recv, r.rtt_min_us,
 			r.rtt_median_us, r.rtt_avg_us, r.rtt_max_us, r.rtt_stddev_us,
-			r.error, r.duration_ms, r.resolved
+			r.error, r.duration_ms, r.resolved,
+			r5.bucket, r5.sent_sum, r5.recv_sum, r5.min_us, r5.max_us,
+			r5.weighted_avg_sum_us, r5.median_sum_us, r5.valid_rounds,
+			r1.bucket, r1.sent_sum, r1.recv_sum, r1.min_us, r1.max_us,
+			r1.weighted_avg_sum_us, r1.median_sum_us, r1.valid_rounds
 		FROM series s
 		LEFT JOIN rounds r ON r.series_id=s.id AND r.scheduled_at=(
 			SELECT MAX(scheduled_at) FROM rounds WHERE series_id=s.id
+		)
+		LEFT JOIN rollup_5m r5 ON r5.series_id=s.id AND r5.bucket=(
+			SELECT MAX(bucket) FROM rollup_5m WHERE series_id=s.id
+		)
+		LEFT JOIN rollup_1h r1 ON r1.series_id=s.id AND r1.bucket=(
+			SELECT MAX(bucket) FROM rollup_1h WHERE series_id=s.id
 		)`
 	if !includeRetired {
 		query += ` WHERE s.retired_at=0`
@@ -156,6 +169,7 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 		var minUS, medianUS, avgUS, maxUS, stddevUS sql.NullFloat64
 		var roundErr, resolved sql.NullString
 		var duration sql.NullInt64
+		var r5, r1 rollupRow
 		err := rows.Scan(
 			&st.Meta.ID, &st.Meta.Key, &st.Meta.TargetID, &st.Meta.ProbeName,
 			&st.Meta.AgentID, &st.Meta.Host, &st.Meta.ProbeType, &st.Meta.Port,
@@ -163,6 +177,10 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 			&created, &retired, &scheduled, &received, &sent, &recv,
 			&minUS, &medianUS, &avgUS, &maxUS, &stddevUS, &roundErr,
 			&duration, &resolved,
+			&r5.bucket, &r5.sent, &r5.recv, &r5.minUS, &r5.maxUS,
+			&r5.wAvg, &r5.medSum, &r5.valid,
+			&r1.bucket, &r1.sent, &r1.recv, &r1.minUS, &r1.maxUS,
+			&r1.wAvg, &r1.medSum, &r1.valid,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("storage: scan series status: %w", err)
@@ -171,6 +189,7 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 		if retired > 0 {
 			st.Meta.RetiredAt = time.Unix(retired, 0).UTC()
 		}
+		latestTS := int64(-1 << 62)
 		if scheduled.Valid {
 			st.Latest = &model.Round{
 				SeriesKey:   st.Meta.Key,
@@ -187,6 +206,15 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 				DurationMS:  duration.Int64,
 				Resolved:    resolved.String,
 			}
+			latestTS = scheduled.Int64
+		}
+		// Prefer exact raw rounds on equal timestamps, then the finer rollup.
+		if r5.bucket.Valid && r5.bucket.Int64 > latestTS {
+			st.Latest = rollupLatestRound(st.Meta.Key, r5)
+			latestTS = r5.bucket.Int64
+		}
+		if r1.bucket.Valid && r1.bucket.Int64 > latestTS {
+			st.Latest = rollupLatestRound(st.Meta.Key, r1)
 		}
 		out = append(out, st)
 	}
@@ -194,6 +222,39 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 		return nil, fmt.Errorf("storage: list series: %w", err)
 	}
 	return out, nil
+}
+
+type rollupRow struct {
+	bucket sql.NullInt64
+	sent   sql.NullInt64
+	recv   sql.NullInt64
+	minUS  sql.NullFloat64
+	maxUS  sql.NullFloat64
+	wAvg   sql.NullFloat64
+	medSum sql.NullFloat64
+	valid  sql.NullInt64
+}
+
+// rollupLatestRound synthesizes the aggregate observation of one rollup bucket.
+// The bucket start is the best available timestamp for that aggregate.
+func rollupLatestRound(seriesKey string, r rollupRow) *model.Round {
+	bucket := time.Unix(r.bucket.Int64, 0).UTC()
+	round := &model.Round{
+		SeriesKey:   seriesKey,
+		ScheduledAt: bucket,
+		ReceivedAt:  bucket,
+		Sent:        int(r.sent.Int64),
+		Received:    int(r.recv.Int64),
+		RTTMinUS:    r.minUS.Float64,
+		RTTMaxUS:    r.maxUS.Float64,
+	}
+	if r.recv.Int64 > 0 && r.wAvg.Valid {
+		round.RTTAvgUS = r.wAvg.Float64 / float64(r.recv.Int64)
+	}
+	if r.valid.Int64 > 0 && r.medSum.Valid {
+		round.RTTMedianUS = r.medSum.Float64 / float64(r.valid.Int64)
+	}
+	return round
 }
 
 // resolveTargets maps series keys to IDs and agent ownership.

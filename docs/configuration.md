@@ -28,7 +28,7 @@ smokeping check --config /etc/smokeping/config.yaml
 | `listen` | `127.0.0.1:8080` | HTTP/HTTPS 监听地址。界面只读且没有内置登录，默认仅绑定回环地址。 |
 | `data_dir` | `./data` | SQLite 数据库目录，文件名为 `smokeping.db`。相对路径按进程工作目录解析。 |
 | `workers` | `64` | 并发探测轮次上限，1–4096。 |
-| `freshness` | `10m` | 30s–24h。超过该窗口的轮次会被界面标为过期，告警评估也会忽略它们。 |
+| `freshness` | `10m` | 30s–24h。超过该窗口的轮次会被界面标为过期，且不会新入队告警评估；已入队轮次的失败重试和启动补偿不受后续变旧影响。 |
 | `tls_cert`, `tls_key` | 空 | 同时设置时直接为 HTTP 服务启用 TLS（最低 TLS 1.2），必须成对出现。 |
 | `base_url` | 空 | 告警通知中详情链接的前缀，末尾 `/` 会被去掉。 |
 | `allow_insecure_agents` | `false` | 是否允许非回环连接通过明文 HTTP 调用 agent 同步接口。通常应保持关闭并由 HTTPS 或同机反向代理保护。 |
@@ -62,8 +62,10 @@ smokeping check --config /etc/smokeping/config.yaml
 采样预算必须满足：
 
 ```text
-(samples - 1) * spacing + timeout <= interval
+(samples - 1) * spacing + timeout + timeout + min(interval / 10, 2s) <= interval
 ```
+
+其中第二个 `timeout` 是每轮解析主机名的超时上限，`min(interval / 10, 2s)` 是调度器确定性 jitter 的最大延迟。两项都计入预算，避免解析或延迟后的轮次与下一轮重叠。
 
 各类型语义：
 
@@ -72,14 +74,14 @@ smokeping check --config /etc/smokeping/config.yaml
 - **`udping`，`mode: echo`**：发送带随机 nonce 的 UDP 载荷，只接受来源正确且载荷匹配 nonce 的回复。目标必须运行会回显数据的 UDP 服务；不回应数据的 UDP 服务不能用该模式测量延迟。
 - **`udping`，`mode: closed`**：发送 UDP 数据报，把 ICMP Port Unreachable 作为目标可达的测量结果。端口开放或 ICMP 被过滤时会超时；该模式目前只在 Linux 上通过校验。它测量的是路径/主机响应，不是开放服务延迟。
 
-主机名每轮在执行 RTT 计时前解析，缓存 TTL 为 60 秒，并按轮次轮换该族的所有地址。解析失败会记录为 100% 丢包、错误码 `dns`。权限不足、内部错误和关闭取消不会形成目标丢包数据点。
+主机名每轮在执行 RTT 计时前解析，缓存 TTL 为 60 秒（从解析成功时开始计时，同一 key 的并发未命中会合并为一次解析），并按轮次轮换该族的所有地址。IPv4-mapped IPv6 地址按 IPv4 处理。解析失败会记录为 100% 丢包、错误码 `dns`。权限不足、内部错误和关闭取消不会形成目标丢包数据点。
 
 ## targets
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `id` | 必填 | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`，目标唯一标识，也用于 URL。 |
-| `host` | 必填 | IPv4、IPv6（不写方括号）或主机名。主机名仅允许 ASCII 字母、数字、`-`、`_` 标签。 |
+| `host` | 必填 | IPv4、IPv6（不写方括号，链路本地地址可带 `%zone`）或主机名。主机名仅允许 ASCII 字母、数字、`-`、`_` 标签。 |
 | `group` | `Root` | 展示分组路径，如 `Internet/Web`。配置中会去掉首尾 `/`，每段最多 64 字符，总长最多 256。 |
 | `title` | 等于 `id` | 展示名称，最多 256 字符。 |
 | `probes` | 必填 | 非空、不重复的探测名列表。 |
@@ -157,10 +159,10 @@ alerts:
 ```yaml
 agents:
   edge-1:
-    token: "${SMOKEPING_AGENT_TOKEN}"   # 至少 24 字符
+    token: "${SMOKEPING_AGENT_TOKEN}"   # 24–4096 字节，不含空白或控制字符
 ```
 
-服务器只在内存运行时保存 token 的 SHA-256 摘要。目标通过 `agent: edge-1` 分配给该节点。agent 同步接口使用 `Authorization: Bearer <token>`；除回环连接外要求 HTTPS，除非 `server.allow_insecure_agents: true`。
+token 必须为 24–4096 字节，且不能包含空白或控制字符（包括 CR、LF）。服务器只在内存运行时保存 token 的 SHA-256 摘要。目标通过 `agent: edge-1` 分配给该节点。agent 同步接口使用 `Authorization: Bearer <token>`；除回环连接外要求 HTTPS，除非 `server.allow_insecure_agents: true`。
 
 agent 使用独立配置：
 
@@ -178,13 +180,15 @@ agent:
 |---|---|---|
 | `id` | 必填 | 必须与中心注册 ID 一致。 |
 | `server_url` | 必填 | 中心 URL；非回环明文 HTTP 必须显式 `allow_insecure: true`。 |
-| `token` | 必填 | 至少 24 字符。 |
+| `token` | 必填 | 24–4096 字节，不含空白或控制字符。 |
 | `state_dir` | 必填 | 创建 `agent-spool.db`，持久保存尚未被中心确认的结果。 |
 | `poll_interval` | `30s` | 1s–10m。 |
 | `max_offline` | `24h` | 1m–720h。连续无法同步超过该时间后暂停探测，直到重新同步成功。 |
 | `allow_insecure` | `false` | 允许非回环明文 HTTP，并关闭 TLS 证书校验。 |
 
-agent 只主动连接中心，不需要开放入站端口。本地 spool 最多保留最新 10000 条已完成轮次；结果在服务器返回有效同步响应后才删除，重复上传由服务器按 `(series_key, scheduled_at)` 去重。agent 根据响应中的服务器时间校准调度时间线。中心下发的只有探测配置，不包含通知器密码或其他 agent 的 token。
+agent 只主动连接中心，不需要开放入站端口。本地 spool 最多保留最新 10000 条已完成轮次；结果在服务器返回有效同步响应后才删除，重复上传由服务器按 `(series_key, scheduled_at)` 去重。agent 使用同步响应中的服务端接收/发送时间戳（NTP 四时间戳风格）校准调度时间线，旧服务端缺少新字段时回退旧算法。中心下发的只有探测配置，不包含通知器密码或其他 agent 的 token。
+
+同机回环反向代理部署时，代理应覆盖或追加 `X-Forwarded-For`，使最右项为真实客户端地址；终止 TLS 的代理还应设置 `X-Forwarded-Proto: https`。服务端仅在请求来自回环代理时使用这些头，并将它们用于按 IP 限流和 HSTS 判断。
 
 ## 重载
 

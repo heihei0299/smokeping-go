@@ -123,31 +123,57 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 }
 
 func autoStep(storageCfg config.StorageConfig, from, to, now time.Time) time.Duration {
+	from = from.UTC()
+	now = now.UTC()
 	raw, r5 := storageCfg.Raw, storageCfg.Rollup5m
-	minRes := time.Second
-	if from.Before(now.Add(-raw).Add(5 * time.Minute)) {
-		minRes = 5 * time.Minute
-	}
-	if from.Before(now.Add(-r5).Add(5 * time.Minute)) {
-		minRes = time.Hour
-	}
+	// Match the storage source boundaries with the same safety margin the
+	// resolver historically used, but evaluate the aligned bucket start
+	// (floor(from, step)) because storage chooses its source from that.
+	rawCut := now.Add(-raw).Add(5 * time.Minute).Unix()
+	r5Cut := now.Add(-r5).Add(5 * time.Minute).Unix()
 	rangeSec := int64(to.Sub(from) / time.Second)
 	if rangeSec < 1 {
 		rangeSec = 1
 	}
 	const targetPoints = int64(600)
-	stepSec := (rangeSec + targetPoints - 1) / targetPoints
-	if stepSec < 1 {
-		stepSec = 1
-	}
-	minSec := int64(minRes / time.Second)
-	if stepSec < minSec {
-		stepSec = minSec
-	}
-	if rem := stepSec % minSec; rem != 0 {
-		stepSec += minSec - rem
+	stepSec := int64(1)
+	minSec := int64(1)
+	for i := 0; i < 5; i++ {
+		aligned := floorUnixSec(from.Unix(), stepSec)
+		want := int64(1)
+		if aligned < r5Cut {
+			want = int64(time.Hour / time.Second)
+		} else if aligned < rawCut {
+			want = int64(5 * time.Minute / time.Second)
+		}
+		base := (rangeSec + targetPoints - 1) / targetPoints
+		if base < 1 {
+			base = 1
+		}
+		next := base
+		if next < want {
+			next = want
+		}
+		if rem := next % want; rem != 0 {
+			next += want - rem
+		}
+		if next == stepSec && want == minSec {
+			return time.Duration(next) * time.Second
+		}
+		stepSec, minSec = next, want
 	}
 	return time.Duration(stepSec) * time.Second
+}
+
+func floorUnixSec(v, width int64) int64 {
+	if width <= 0 {
+		width = 1
+	}
+	q := v / width
+	if v < 0 && v%width != 0 {
+		q--
+	}
+	return q * width
 }
 
 func (s *Server) handleAPIAlerts(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -325,5 +326,356 @@ func TestWebhookTimeoutAndRedirectNotFollowed(t *testing.T) {
 	defer cancel()
 	if err := deliver(ctx, n, []byte("{}")); err == nil {
 		t.Fatal("slow webhook should fail on deadline")
+	}
+}
+
+func TestPassCountsOnlyAdvancedStateAndRetriesWithoutResending(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := notifyStore(t)
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
+	enqueue(t, s, base.Add(time.Second), "hook", `{"event":"firing","rule":"loss","text":"second"}`)
+
+	var calls atomic.Int32
+	var idemMu sync.Mutex
+	var idem string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		idemMu.Lock()
+		idem = r.Header.Get("Idempotency-Key")
+		idemMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	conf := map[string]config.Notifier{
+		"hook": {Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second},
+	}
+	now := base.Add(2 * time.Second)
+	entries := pendingAt(t, s, now)
+	if len(entries) != 2 {
+		t.Fatalf("want two pending entries, got %d", len(entries))
+	}
+	secondID := entries[1].ID
+	if _, err := s.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER fail_second_outbox_update BEFORE UPDATE ON outbox
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'update failed'); END;`, secondID)); err != nil {
+		t.Fatal(err)
+	}
+	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d.SetClock(func() time.Time { return now })
+
+	processed, err := d.pass(context.Background())
+	if err == nil || processed != 1 {
+		t.Fatalf("pass = (%d, %v), want (1, storage error)", processed, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("delivery calls = %d, want 2", calls.Load())
+	}
+	idemMu.Lock()
+	gotIdem := idem
+	idemMu.Unlock()
+	if gotIdem == "" {
+		t.Fatal("webhook delivery did not include an Idempotency-Key")
+	}
+	if _, err := s.DB().Exec(`DROP TRIGGER fail_second_outbox_update`); err != nil {
+		t.Fatal(err)
+	}
+	processed, err = d.pass(context.Background())
+	if err != nil || processed != 1 {
+		t.Fatalf("retry pass = (%d, %v), want (1, nil)", processed, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("state retry resent notification: calls = %d", calls.Load())
+	}
+	if remaining := pendingAt(t, s, now.Add(time.Hour)); len(remaining) != 0 {
+		t.Fatalf("entry still pending: %+v", remaining)
+	}
+	delivered, failed := d.Stats()
+	if delivered != 2 || failed != 0 {
+		t.Fatalf("stats delivered=%d failed=%d", delivered, failed)
+	}
+}
+
+func TestSMTPQuitFailureAfterAcceptedDataIsSuccess(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	messageCh := make(chan string, 1)
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		r := bufio.NewReader(conn)
+		w := bufio.NewWriter(conn)
+		write := func(s string) {
+			_, _ = w.WriteString(s)
+			_ = w.Flush()
+		}
+		write("220 localhost ESMTP\r\n")
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			upper := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+			switch {
+			case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+				write("250 localhost\r\n")
+			case strings.HasPrefix(upper, "MAIL FROM"), strings.HasPrefix(upper, "RCPT TO"):
+				write("250 OK\r\n")
+			case upper == "DATA":
+				write("354 End data\r\n")
+				var b strings.Builder
+				for {
+					dl, err := r.ReadString('\n')
+					if err != nil {
+						serverErr <- err
+						return
+					}
+					if strings.TrimRight(dl, "\r\n") == "." {
+						break
+					}
+					b.WriteString(dl)
+				}
+				messageCh <- b.String()
+				write("250 queued\r\n")
+				// Drop the connection instead of replying to QUIT. DATA was
+				// already accepted, so delivery must still count as success.
+				serverErr <- nil
+				return
+			default:
+				write("250 OK\r\n")
+			}
+		}
+	}()
+	payload, _ := json.Marshal(alert.Payload{Event: "firing", Rule: "loss", Text: "down"})
+	n := config.Notifier{
+		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
+		From: "monitor@example.test", To: []string{"ops@example.test"},
+		TLS: "none", Timeout: 3 * time.Second,
+	}
+	if err := deliver(context.Background(), n, payload); err != nil {
+		t.Fatalf("delivery should succeed after 250 DATA: %v", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("fake smtp server: %v", err)
+	}
+	select {
+	case msg := <-messageCh:
+		if !strings.Contains(msg, "Subject:") {
+			t.Fatalf("unexpected message: %s", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("message was not captured")
+	}
+}
+
+func TestSMTPPartialRecipientFailureStillDelivers(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	messageCh := make(chan string, 1)
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		r := bufio.NewReader(conn)
+		w := bufio.NewWriter(conn)
+		write := func(s string) {
+			_, _ = w.WriteString(s)
+			_ = w.Flush()
+		}
+		write("220 localhost ESMTP\r\n")
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			upper := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+			switch {
+			case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+				write("250 localhost\r\n")
+			case strings.HasPrefix(upper, "RCPT TO"):
+				if strings.Contains(strings.ToLower(upper), "bad@example.test") {
+					write("550 mailbox unavailable\r\n")
+				} else {
+					write("250 OK\r\n")
+				}
+			case strings.HasPrefix(upper, "MAIL FROM"):
+				write("250 OK\r\n")
+			case upper == "DATA":
+				write("354 End data\r\n")
+				var b strings.Builder
+				for {
+					dl, err := r.ReadString('\n')
+					if err != nil {
+						serverErr <- err
+						return
+					}
+					if strings.TrimRight(dl, "\r\n") == "." {
+						break
+					}
+					b.WriteString(dl)
+				}
+				messageCh <- b.String()
+				write("250 queued\r\n")
+			case upper == "QUIT":
+				write("221 Bye\r\n")
+				serverErr <- nil
+				return
+			default:
+				write("250 OK\r\n")
+			}
+		}
+	}()
+	payload, _ := json.Marshal(alert.Payload{Event: "firing", Rule: "loss", Text: "down"})
+	n := config.Notifier{
+		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
+		From: "monitor@example.test", To: []string{"bad@example.test", "good@example.test"},
+		TLS: "none", Timeout: 3 * time.Second,
+	}
+	if err := deliverWithKey(context.Background(), n, payload, "dedupe-key-1"); err != nil {
+		t.Fatalf("partial recipient failure should not fail delivery: %v", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("fake smtp server: %v", err)
+	}
+	msg := <-messageCh
+	if !strings.Contains(msg, "To: bad@example.test, good@example.test") ||
+		!strings.Contains(msg, "Message-ID:") {
+		t.Fatalf("unexpected message headers:\n%s", msg)
+	}
+}
+
+func TestWebhookCannotOverrideSystemIdempotencyHeader(t *testing.T) {
+	var gotKey, gotCustom string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		gotCustom = r.Header.Get("X-Custom")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	n := config.Notifier{
+		Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second,
+		Headers: map[string]string{
+			"Idempotency-Key": "forged-by-config",
+			"idempotency-key": "forged-lowercase",
+			"X-Custom":        "preserved",
+		},
+	}
+	if err := deliverWithKey(context.Background(), n, []byte(`{}`), "system-dedupe-key"); err != nil {
+		t.Fatal(err)
+	}
+	if gotKey != "system-dedupe-key" {
+		t.Fatalf("Idempotency-Key = %q, want system value", gotKey)
+	}
+	if gotCustom != "preserved" {
+		t.Fatalf("custom header = %q", gotCustom)
+	}
+}
+
+func TestDeliveredStateCommitSurvivesContextCancellation(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := notifyStore(t)
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := New(s, func() map[string]config.Notifier {
+		return map[string]config.Notifier{
+			"hook": {Name: "hook", Type: "webhook", URL: "http://invalid.test", Timeout: time.Second},
+		}
+	}, nil)
+	d.SetClock(func() time.Time { return base })
+	calls := 0
+	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+		calls++
+		cancel() // shutdown cancels the parent immediately after delivery succeeds
+		return nil
+	}
+
+	entries := pendingAt(t, s, base)
+	if len(entries) != 1 {
+		t.Fatalf("want one pending entry, got %d", len(entries))
+	}
+	if err := d.deliverEntry(ctx, entries[0]); err != nil {
+		t.Fatalf("delivery state commit failed after cancellation: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("delivery calls = %d, want 1", calls)
+	}
+	if remaining := pendingAt(t, s, base.Add(time.Hour)); len(remaining) != 0 {
+		t.Fatalf("delivered entry still pending after shutdown cancellation: %+v", remaining)
+	}
+	if delivered, failed := d.Stats(); delivered != 1 || failed != 0 {
+		t.Fatalf("stats delivered=%d failed=%d", delivered, failed)
+	}
+}
+
+func TestTerminalFailureStateMemoryPreventsResendAfterDBError(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := notifyStore(t)
+	enqueue(t, s, base, "bad", `{"event":"firing","rule":"loss","text":"down"}`)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "nope", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	conf := map[string]config.Notifier{
+		"bad": {Name: "bad", Type: "webhook", URL: srv.URL, Timeout: time.Second},
+	}
+	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d.SetClock(func() time.Time { return base })
+	d.SetRetryPolicy(1, time.Millisecond)
+
+	entries := pendingAt(t, s, base)
+	if len(entries) != 1 {
+		t.Fatalf("want one pending entry, got %d", len(entries))
+	}
+	if _, err := s.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER fail_terminal_outbox_update BEFORE UPDATE ON outbox
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'update failed'); END;`, entries[0].ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.deliverEntry(context.Background(), entries[0]); err == nil {
+		t.Fatal("expected terminal state write failure")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("delivery calls after failed state write = %d, want 1", calls.Load())
+	}
+	if remaining := pendingAt(t, s, base); len(remaining) != 1 {
+		t.Fatalf("failed state write should leave entry pending: %+v", remaining)
+	}
+
+	if _, err := s.DB().Exec(`DROP TRIGGER fail_terminal_outbox_update`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.deliverEntry(context.Background(), entries[0]); err != nil {
+		t.Fatalf("terminal state retry: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("terminal state retry resent notification: calls = %d", calls.Load())
+	}
+	if remaining := pendingAt(t, s, base.Add(time.Hour)); len(remaining) != 0 {
+		t.Fatalf("entry still pending after terminal state retry: %+v", remaining)
+	}
+	if delivered, failed := d.Stats(); delivered != 0 || failed != 1 {
+		t.Fatalf("stats delivered=%d failed=%d", delivered, failed)
 	}
 }
