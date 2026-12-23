@@ -1,0 +1,28 @@
+{{define "layout"}}<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · SmokePing Go</title>
+  <link rel="stylesheet" href="{{asset "uPlot.min.css"}}">
+  <link rel="stylesheet" href="{{asset "app.css"}}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">SmokePing <span>Go</span></a>
+    <nav aria-label="主导航">
+      <a href="/">监控总览</a>
+      <a href="/api/v1/status">运行状态</a>
+    </nav>
+    <span class="version">{{.Version}}</span>
+  </header>
+  <main class="page">
+    {{template "content" .}}
+  </main>
+  <footer class="footer">
+    <span>只读监控界面 · 时间以浏览器本地时区显示</span>
+  </footer>
+  <script src="{{asset "uPlot.iife.min.js"}}" defer></script>
+  <script src="{{asset "app.js"}}" defer></script>
+</body>
+</html>{{end}}

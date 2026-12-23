@@ -1,0 +1,96 @@
+{{define "content"}}
+<nav class="breadcrumb" aria-label="面包屑">
+  <a href="/">监控总览</a><span>/</span><span>{{if .Target.Group}}{{.Target.Group}}{{else}}未分组{{end}}</span>
+</nav>
+
+<section class="page-head target-title">
+  <div>
+    <h1>{{.Target.Title}} <span class="status status-{{.Target.StatusClass}}">{{.Target.StatusLabel}}</span></h1>
+    <p class="muted"><code>{{.Target.Host}}</code>{{if .Target.AgentID}} · 执行节点 {{.Target.AgentID}}{{else}} · 中心节点探测{{end}}</p>
+  </div>
+</section>
+
+<nav class="probe-tabs" aria-label="探测类型">
+  {{range .Target.Series}}
+  <a href="/target/{{$.Target.ID}}?probe={{.ProbeName}}" class="{{if eq .ProbeName $.Selected.ProbeName}}active{{end}}">
+    {{.ProbeName}} <span class="status-dot status-{{.StatusClass}}" aria-hidden="true"></span>
+  </a>
+  {{end}}
+</nav>
+
+<section class="summary-grid" aria-label="最新测量">
+  <div class="metric">
+    <span class="metric-label">中位延迟</span>
+    <strong>{{if .Selected.RTTDisplay}}{{.Selected.RTTDisplay}}{{else}}—{{end}}</strong>
+  </div>
+  <div class="metric">
+    <span class="metric-label">丢包率</span>
+    <strong>{{if .Selected.LossDisplay}}{{.Selected.LossDisplay}}{{else}}—{{end}}</strong>
+  </div>
+  <div class="metric">
+    <span class="metric-label">最近采样</span>
+    <strong>{{if .Selected.LastScheduledAt}}{{.Selected.LastScheduledAt.Format "2006-01-02 15:04:05"}} UTC{{else}}从未采集{{end}}</strong>
+    {{if .Selected.HasData}}<small>{{.Selected.LastSeenAgo}}{{if .Selected.Stale}} · 数据过期{{end}}</small>{{end}}
+  </div>
+  <div class="metric">
+    <span class="metric-label">状态 / 样本</span>
+    <strong>{{.Selected.StatusLabel}}</strong>
+    {{if .Selected.HasData}}<small>{{.Selected.Received}}/{{.Selected.Sent}} 成功{{if .Selected.Error}} · {{.Selected.Error}}{{end}}</small>{{end}}
+  </div>
+</section>
+
+<section class="panel chart-panel" id="chart-panel"
+  data-series-key="{{.Selected.Key}}" data-probe="{{.Selected.ProbeName}}">
+  <div class="chart-toolbar">
+    <div>
+      <h2>{{.Selected.ProbeName}} 延迟与丢包</h2>
+      <p class="muted">悬停查看数据点；没有数据的时段留空。</p>
+    </div>
+    <div class="range-buttons" role="group" aria-label="时间范围">
+      <button type="button" data-range="1h">1 小时</button>
+      <button type="button" data-range="3h">3 小时</button>
+      <button type="button" data-range="24h" class="active">24 小时</button>
+      <button type="button" data-range="7d">7 天</button>
+      <button type="button" data-range="30d">30 天</button>
+      <button type="button" data-range="1y">1 年</button>
+    </div>
+  </div>
+  <div id="chart-message" class="chart-message" role="status" aria-live="polite"></div>
+  <div id="chart" class="chart"></div>
+  <div id="loss-chart" class="chart chart-loss" aria-label="丢包率图表"></div>
+  <details class="data-table-wrap">
+    <summary>查看数据表</summary>
+    <div class="table-scroll">
+      <table class="data-table" id="series-table">
+        <thead><tr><th>时间</th><th>中位 ms</th><th>平均 ms</th><th>最小 ms</th><th>最大 ms</th><th>丢包 %</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="muted" id="table-note"></p>
+  </details>
+</section>
+
+<section class="panel">
+  <h2>当前告警</h2>
+  {{if .Alerts}}
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead><tr><th>规则</th><th>状态</th><th>失败/恢复计数</th><th>最近值</th><th>更新时间</th></tr></thead>
+      <tbody>
+        {{range .Alerts}}
+        <tr>
+          <td>{{.Rule}}</td>
+          <td><span class="status status-{{.State}}">{{if eq .State "firing"}}告警中{{else}}正常{{end}}</span></td>
+          <td>{{.FailCount}} / {{.OKCount}}</td>
+          <td>{{range $k, $v := .Values}}{{$k}}={{printf "%.2f" $v}} {{end}}</td>
+          <td>{{.UpdatedAt.Format "2006-01-02 15:04:05"}} UTC</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <p class="muted">该探测系列当前没有告警记录。</p>
+  {{end}}
+</section>
+{{end}}

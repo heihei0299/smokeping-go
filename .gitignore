@@ -1,0 +1,14 @@
+# Binaries
+*.exe
+*.out
+/bin/
+# Runtime data
+/data/
+*.db
+*.db-wal
+*.db-shm
+# Test
+*.test
+coverage.out
+# Env
+.env

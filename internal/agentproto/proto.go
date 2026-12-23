@@ -1,0 +1,80 @@
+// Package agentproto defines the versioned JSON protocol between the central
+// server and outbound polling agents.
+package agentproto
+
+import (
+	"time"
+
+	"github.com/heihei0299/smokeping-go/internal/model"
+)
+
+const (
+	ProtocolVersion  = 1
+	MaxRoundsPerSync = 500
+	MaxBodyBytes     = 2 << 20
+)
+
+// Round is the wire representation of a completed measurement round.
+type Round struct {
+	SeriesKey   string    `json:"series_key"`
+	ScheduledAt time.Time `json:"scheduled_at"`
+	Sent        int       `json:"sent"`
+	Received    int       `json:"received"`
+	RTTMinUS    float64   `json:"rtt_min_us,omitempty"`
+	RTTMedianUS float64   `json:"rtt_median_us,omitempty"`
+	RTTAvgUS    float64   `json:"rtt_avg_us,omitempty"`
+	RTTMaxUS    float64   `json:"rtt_max_us,omitempty"`
+	RTTStddevUS float64   `json:"rtt_stddev_us,omitempty"`
+	Error       string    `json:"error,omitempty"`
+	DurationMS  int64     `json:"duration_ms"`
+	Resolved    string    `json:"resolved_addr,omitempty"`
+}
+
+// FromModel converts a local result into its wire form.
+func FromModel(r model.Round) Round {
+	return Round{
+		SeriesKey: r.SeriesKey, ScheduledAt: r.ScheduledAt.UTC(), Sent: r.Sent,
+		Received: r.Received, RTTMinUS: r.RTTMinUS, RTTMedianUS: r.RTTMedianUS,
+		RTTAvgUS: r.RTTAvgUS, RTTMaxUS: r.RTTMaxUS, RTTStddevUS: r.RTTStddevUS,
+		Error: r.Error, DurationMS: r.DurationMS, Resolved: r.Resolved,
+	}
+}
+
+// ToModel converts a wire result for ingestion. ReceivedAt is always set by
+// the server, never trusted from the agent.
+func (r Round) ToModel() model.Round {
+	return model.Round{
+		SeriesKey: r.SeriesKey, ScheduledAt: r.ScheduledAt.UTC(), Sent: r.Sent,
+		Received: r.Received, RTTMinUS: r.RTTMinUS, RTTMedianUS: r.RTTMedianUS,
+		RTTAvgUS: r.RTTAvgUS, RTTMaxUS: r.RTTMaxUS, RTTStddevUS: r.RTTStddevUS,
+		Error: r.Error, DurationMS: r.DurationMS, Resolved: r.Resolved,
+	}
+}
+
+// SyncRequest is both the agent poll and its batched result upload.
+type SyncRequest struct {
+	Protocol int     `json:"protocol"`
+	AgentID  string  `json:"agent_id"`
+	Version  string  `json:"version,omitempty"`
+	Results  []Round `json:"results,omitempty"`
+}
+
+// Rejection identifies a round that was not stored.
+type Rejection struct {
+	SeriesKey   string    `json:"series_key"`
+	ScheduledAt time.Time `json:"scheduled_at"`
+	Reason      string    `json:"reason"`
+}
+
+// SyncResponse returns the agent's current immutable assignments and the
+// per-upload accounting. Assignments only include measurements owned by the
+// authenticated agent.
+type SyncResponse struct {
+	Protocol      int                `json:"protocol"`
+	ServerTime    time.Time          `json:"server_time"`
+	ConfigVersion string             `json:"config_version"`
+	Config        []model.Assignment `json:"assignments"`
+	Accepted      int                `json:"accepted"`
+	Duplicates    int                `json:"duplicates"`
+	Rejected      []Rejection        `json:"rejected,omitempty"`
+}

@@ -1,0 +1,222 @@
+// Package storage implements the embedded SQLite time-series store.
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Retention controls how long raw and downsampled data is kept.
+type Retention struct {
+	Raw      time.Duration
+	Rollup5m time.Duration
+	Rollup1h time.Duration
+}
+
+// Store owns the SQLite database and the immutable series lookup cache.
+type Store struct {
+	db        *sql.DB
+	retention Retention
+	now       func() time.Time
+
+	mu    sync.RWMutex
+	cache map[string]seriesRef
+}
+
+type seriesRef struct {
+	id      int64
+	agentID string
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS series (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	series_key TEXT NOT NULL UNIQUE,
+	target_id TEXT NOT NULL,
+	target_title TEXT NOT NULL,
+	group_name TEXT NOT NULL,
+	probe_name TEXT NOT NULL,
+	agent_id TEXT NOT NULL DEFAULT '',
+	host TEXT NOT NULL,
+	probe_type TEXT NOT NULL,
+	port INTEGER NOT NULL DEFAULT 0,
+	mode TEXT NOT NULL DEFAULT '',
+	family TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	retired_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS series_active_idx ON series(retired_at, target_id, probe_name);
+
+CREATE TABLE IF NOT EXISTS rounds (
+	series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+	scheduled_at INTEGER NOT NULL,
+	received_at INTEGER NOT NULL,
+	sent INTEGER NOT NULL CHECK(sent > 0),
+	recv INTEGER NOT NULL CHECK(recv >= 0 AND recv <= sent),
+	rtt_min_us REAL NOT NULL DEFAULT 0,
+	rtt_median_us REAL NOT NULL DEFAULT 0,
+	rtt_avg_us REAL NOT NULL DEFAULT 0,
+	rtt_max_us REAL NOT NULL DEFAULT 0,
+	rtt_stddev_us REAL NOT NULL DEFAULT 0,
+	error TEXT NOT NULL DEFAULT '',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	resolved TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY(series_id, scheduled_at)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS rounds_scheduled_idx ON rounds(scheduled_at);
+
+CREATE TABLE IF NOT EXISTS rollup_5m (
+	series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+	bucket INTEGER NOT NULL,
+	sent_sum INTEGER NOT NULL,
+	recv_sum INTEGER NOT NULL,
+	min_us REAL,
+	max_us REAL,
+	weighted_avg_sum_us REAL NOT NULL,
+	median_sum_us REAL NOT NULL,
+	valid_rounds INTEGER NOT NULL,
+	PRIMARY KEY(series_id, bucket)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS rollup_5m_bucket_idx ON rollup_5m(bucket);
+
+CREATE TABLE IF NOT EXISTS rollup_1h (
+	series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+	bucket INTEGER NOT NULL,
+	sent_sum INTEGER NOT NULL,
+	recv_sum INTEGER NOT NULL,
+	min_us REAL,
+	max_us REAL,
+	weighted_avg_sum_us REAL NOT NULL,
+	median_sum_us REAL NOT NULL,
+	valid_rounds INTEGER NOT NULL,
+	PRIMARY KEY(series_id, bucket)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS rollup_1h_bucket_idx ON rollup_1h(bucket);
+
+CREATE TABLE IF NOT EXISTS alert_state (
+	rule_name TEXT NOT NULL,
+	series_key TEXT NOT NULL,
+	state TEXT NOT NULL,
+	fail_count INTEGER NOT NULL DEFAULT 0,
+	ok_count INTEGER NOT NULL DEFAULT 0,
+	since INTEGER NOT NULL,
+	last_notified INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL,
+	value_json TEXT NOT NULL DEFAULT '{}',
+	PRIMARY KEY(rule_name, series_key)
+);
+
+CREATE TABLE IF NOT EXISTS outbox (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	dedupe_key TEXT NOT NULL UNIQUE,
+	notifier TEXT NOT NULL,
+	event TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	next_attempt_at INTEGER NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	delivered_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(delivered_at, next_attempt_at);
+`
+
+// Open creates the database, applies the schema, and loads the series cache.
+func Open(path string, retention Retention) (*Store, error) {
+	if retention.Raw <= 0 || retention.Rollup5m < retention.Raw || retention.Rollup1h < retention.Rollup5m {
+		return nil, errors.New("storage: invalid retention order")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("storage: create data directory: %w", err)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("storage: resolve path: %w", err)
+	}
+	u := url.URL{Scheme: "file", Path: abs}
+	dsn := u.String() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("storage: open: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("storage: ping: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("storage: migrate: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','1') ON CONFLICT(key) DO NOTHING`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("storage: record schema version: %w", err)
+	}
+	// Best effort: keep the main database file private.
+	_ = os.Chmod(abs, 0o600)
+
+	s := &Store{
+		db:        db,
+		retention: retention,
+		now:       time.Now,
+		cache:     make(map[string]seriesRef),
+	}
+	if err := s.loadCache(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) loadCache(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, series_key, agent_id FROM series`)
+	if err != nil {
+		return fmt.Errorf("storage: load series: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var key, agent string
+		if err := rows.Scan(&id, &key, &agent); err != nil {
+			return fmt.Errorf("storage: scan series: %w", err)
+		}
+		s.cache[key] = seriesRef{id: id, agentID: agent}
+	}
+	return rows.Err()
+}
+
+// SetClock replaces the clock. It exists for deterministic tests.
+func (s *Store) SetClock(now func() time.Time) {
+	s.now = now
+}
+
+// Close closes the database.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// DB exposes the underlying handle to sibling packages that implement
+// transactional alert delivery. Callers must not run schema changes.
+func (s *Store) DB() *sql.DB { return s.db }

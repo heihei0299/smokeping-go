@@ -1,0 +1,21 @@
+[Unit]
+Description=SmokePing Go network latency monitor
+Documentation=https://github.com/heihei0299/smokeping-go
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smokeping
+Group=smokeping
+StateDirectory=smokeping
+ExecStart=/usr/local/bin/smokeping serve --config /etc/smokeping/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+# Allows raw ICMP sockets when unprivileged ping sockets are unavailable.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

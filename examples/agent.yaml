@@ -1,0 +1,9 @@
+# Outbound remote probe agent. The matching agent id and token must also be
+# configured on the central server under "agents:".
+agent:
+  id: edge-1
+  server_url: "https://monitor.example.com"
+  token: "${SMOKEPING_AGENT_TOKEN}"
+  state_dir: "/var/lib/smokeping-agent"
+  poll_interval: 30s
+  max_offline: 24h

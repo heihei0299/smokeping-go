@@ -1,0 +1,53 @@
+# SmokePing Go example configuration.
+# Validate before starting:
+#   ./bin/smokeping check --config examples/config.yaml
+server:
+  # Keep the dashboard on loopback unless a TLS/authenticated reverse proxy is in front.
+  listen: "127.0.0.1:8080"
+  # Relative paths are resolved from the process working directory.
+  data_dir: "./data"
+  workers: 64
+  freshness: 10m
+
+storage:
+  raw: 48h
+  rollup_5m: 720h
+  rollup_1h: 17520h
+
+probes:
+  icmp:
+    type: ping
+    family: auto
+    samples: 5
+    spacing: 200ms
+    timeout: 2s
+    interval: 60s
+  https:
+    type: tcping
+    port: 443
+    samples: 3
+    spacing: 200ms
+    timeout: 2s
+    interval: 60s
+  # A UDP echo probe measures an application that echoes datagrams back.
+  # Replace the example port (7) with a service that actually implements echo.
+  udp-echo:
+    type: udping
+    mode: echo
+    port: 7
+    samples: 3
+    spacing: 200ms
+    timeout: 1s
+    interval: 60s
+
+targets:
+  - id: loopback
+    title: Loopback (ICMP)
+    group: Lab
+    host: 127.0.0.1
+    probes: [icmp]
+  - id: example-https
+    title: Example HTTPS
+    group: Internet
+    host: example.com
+    probes: [icmp, https]

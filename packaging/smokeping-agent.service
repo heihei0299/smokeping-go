@@ -1,0 +1,20 @@
+[Unit]
+Description=SmokePing Go outbound probe agent
+Documentation=https://github.com/heihei0299/smokeping-go
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smokeping
+Group=smokeping
+StateDirectory=smokeping-agent
+ExecStart=/usr/local/bin/smokeping agent --config /etc/smokeping/agent.yaml
+Restart=on-failure
+RestartSec=5s
+# Allows raw ICMP sockets when unprivileged ping sockets are unavailable.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

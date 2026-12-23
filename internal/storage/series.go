@@ -1,0 +1,233 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/heihei0299/smokeping-go/internal/model"
+)
+
+var (
+	// ErrSeriesNotFound means a series key is not registered.
+	ErrSeriesNotFound = errors.New("series not found")
+)
+
+// RegisterAssignments installs the active configuration's series. Previously
+// active series that are absent are retired but kept for their history.
+func (s *Store) RegisterAssignments(ctx context.Context, assignments []model.Assignment) error {
+	if len(assignments) == 0 {
+		return errors.New("storage: no assignments to register")
+	}
+	seen := make(map[string]model.Assignment, len(assignments))
+	ordered := make([]model.Assignment, 0, len(assignments))
+	for _, a := range assignments {
+		if a.SeriesKey == "" || a.TargetID == "" || a.ProbeName == "" || a.Host == "" {
+			return errors.New("storage: assignment has incomplete identity")
+		}
+		if _, ok := seen[a.SeriesKey]; ok {
+			continue
+		}
+		seen[a.SeriesKey] = a
+		ordered = append(ordered, a)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].SeriesKey < ordered[j].SeriesKey })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: begin series registration: %w", err)
+	}
+	defer tx.Rollback()
+	now := s.now().UTC().Unix()
+	if _, err := tx.ExecContext(ctx, `UPDATE series SET retired_at=? WHERE retired_at=0`, now); err != nil {
+		return fmt.Errorf("storage: retire series: %w", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO series(series_key,target_id,target_title,group_name,probe_name,agent_id,host,
+			probe_type,port,mode,family,created_at,retired_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)
+		ON CONFLICT(series_key) DO UPDATE SET
+			target_title=excluded.target_title,
+			group_name=excluded.group_name,
+			retired_at=0
+		RETURNING id`)
+	if err != nil {
+		return fmt.Errorf("storage: prepare series upsert: %w", err)
+	}
+	defer stmt.Close()
+	newCache := make(map[string]seriesRef, len(s.cache)+len(ordered))
+	for k, v := range s.cache {
+		newCache[k] = v
+	}
+	for _, a := range ordered {
+		mode := a.Probe.Mode
+		if mode == "" {
+			mode = ""
+		}
+		var id int64
+		err := stmt.QueryRowContext(ctx,
+			a.SeriesKey, a.TargetID, a.TargetTitle, a.Group, a.ProbeName, a.AgentID,
+			a.Host, a.Probe.Type, a.Probe.Port, mode, a.Probe.Family, now,
+		).Scan(&id)
+		if err != nil {
+			return fmt.Errorf("storage: register series %q: %w", a.TargetID+"/"+a.ProbeName, err)
+		}
+		newCache[a.SeriesKey] = seriesRef{id: id, agentID: a.AgentID}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: commit series registration: %w", err)
+	}
+	s.cache = newCache
+	return nil
+}
+
+// LookupSeries returns the metadata of any registered series, including
+// retired series retained for recent historical uploads.
+func (s *Store) LookupSeries(ctx context.Context, key string) (model.SeriesMeta, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, series_key, target_id, probe_name, agent_id, host, probe_type,
+			port, mode, family, target_title, group_name, created_at, retired_at
+		FROM series WHERE series_key=?`, key)
+	return scanSeries(row.Scan)
+}
+
+type scanner func(dest ...any) error
+
+func scanSeries(scan scanner) (model.SeriesMeta, error) {
+	var m model.SeriesMeta
+	var created, retired int64
+	err := scan(&m.ID, &m.Key, &m.TargetID, &m.ProbeName, &m.AgentID, &m.Host,
+		&m.ProbeType, &m.Port, &m.Mode, &m.Family, &m.TargetTitle, &m.Group,
+		&created, &retired)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, ErrSeriesNotFound
+	}
+	if err != nil {
+		return m, fmt.Errorf("storage: scan series: %w", err)
+	}
+	m.CreatedAt = time.Unix(created, 0).UTC()
+	if retired > 0 {
+		m.RetiredAt = time.Unix(retired, 0).UTC()
+	}
+	return m, nil
+}
+
+// SeriesStatus is a series and its most recent stored round.
+type SeriesStatus struct {
+	Meta   model.SeriesMeta
+	Latest *model.Round
+}
+
+// ListSeriesStatuses returns active (or all) series with their latest round.
+func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]SeriesStatus, error) {
+	query := `
+		SELECT s.id, s.series_key, s.target_id, s.probe_name, s.agent_id, s.host,
+			s.probe_type, s.port, s.mode, s.family, s.target_title, s.group_name,
+			s.created_at, s.retired_at,
+			r.scheduled_at, r.received_at, r.sent, r.recv, r.rtt_min_us,
+			r.rtt_median_us, r.rtt_avg_us, r.rtt_max_us, r.rtt_stddev_us,
+			r.error, r.duration_ms, r.resolved
+		FROM series s
+		LEFT JOIN rounds r ON r.series_id=s.id AND r.scheduled_at=(
+			SELECT MAX(scheduled_at) FROM rounds WHERE series_id=s.id
+		)`
+	if !includeRetired {
+		query += ` WHERE s.retired_at=0`
+	}
+	query += ` ORDER BY s.group_name, s.target_id, s.probe_name, s.series_key`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("storage: list series: %w", err)
+	}
+	defer rows.Close()
+	out := make([]SeriesStatus, 0)
+	for rows.Next() {
+		var st SeriesStatus
+		var created, retired int64
+		var scheduled, received sql.NullInt64
+		var sent, recv sql.NullInt64
+		var minUS, medianUS, avgUS, maxUS, stddevUS sql.NullFloat64
+		var roundErr, resolved sql.NullString
+		var duration sql.NullInt64
+		err := rows.Scan(
+			&st.Meta.ID, &st.Meta.Key, &st.Meta.TargetID, &st.Meta.ProbeName,
+			&st.Meta.AgentID, &st.Meta.Host, &st.Meta.ProbeType, &st.Meta.Port,
+			&st.Meta.Mode, &st.Meta.Family, &st.Meta.TargetTitle, &st.Meta.Group,
+			&created, &retired, &scheduled, &received, &sent, &recv,
+			&minUS, &medianUS, &avgUS, &maxUS, &stddevUS, &roundErr,
+			&duration, &resolved,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("storage: scan series status: %w", err)
+		}
+		st.Meta.CreatedAt = time.Unix(created, 0).UTC()
+		if retired > 0 {
+			st.Meta.RetiredAt = time.Unix(retired, 0).UTC()
+		}
+		if scheduled.Valid {
+			st.Latest = &model.Round{
+				SeriesKey:   st.Meta.Key,
+				ScheduledAt: time.Unix(scheduled.Int64, 0).UTC(),
+				ReceivedAt:  time.Unix(received.Int64, 0).UTC(),
+				Sent:        int(sent.Int64),
+				Received:    int(recv.Int64),
+				RTTMinUS:    minUS.Float64,
+				RTTMedianUS: medianUS.Float64,
+				RTTAvgUS:    avgUS.Float64,
+				RTTMaxUS:    maxUS.Float64,
+				RTTStddevUS: stddevUS.Float64,
+				Error:       roundErr.String,
+				DurationMS:  duration.Int64,
+				Resolved:    resolved.String,
+			}
+		}
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: list series: %w", err)
+	}
+	return out, nil
+}
+
+// resolveTargets maps series keys to IDs and agent ownership.
+func (s *Store) resolveSeries(keys []string) (map[string]seriesRef, []string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	refs := make(map[string]seriesRef, len(keys))
+	var missing []string
+	for _, k := range keys {
+		ref, ok := s.cache[k]
+		if !ok {
+			missing = append(missing, k)
+			continue
+		}
+		refs[k] = ref
+	}
+	return refs, missing
+}
+
+// AgentOwnsSeries reports whether the series belongs to the given agent.
+func (s *Store) AgentOwnsSeries(key, agentID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ref, ok := s.cache[key]
+	return ok && ref.agentID == agentID && agentID != ""
+}
+
+func normalizeGroup(group string) string {
+	parts := strings.Split(group, "/")
+	out := parts[:0]
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "/")
+}
