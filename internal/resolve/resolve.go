@@ -25,6 +25,11 @@ const defaultLookupTimeout = 5 * time.Second
 // forever.
 const maxLookupRetries = 2
 
+// ErrSharedLookupTimeout identifies a shared lookup that exhausted its own
+// timeout and retries. It deliberately does not wrap context.DeadlineExceeded
+// so callers do not confuse it with their own context expiring.
+var ErrSharedLookupTimeout = errors.New("shared lookup timed out")
+
 // Address is one resolved target address.
 type Address struct {
 	IP   net.IP
@@ -52,6 +57,8 @@ type inflight struct {
 	err           error
 	addr          Address
 	sharedExpired bool // the shared lookup context itself expired or was canceled
+	waiters       int
+	cancel        context.CancelFunc
 }
 
 // Resolver resolves hostnames with a small TTL cache. It never falls back to
@@ -102,6 +109,7 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 	}
 	key := host + "\x00" + family
 	retries := 0
+	attempts := 0
 
 	for {
 		now := time.Now()
@@ -113,12 +121,16 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 			return addr, nil
 		}
 		if f, ok := r.flights[key]; ok {
+			f.waiters++
+			attempts++
 			r.mu.Unlock()
 			select {
 			case <-f.done:
 			case <-ctx.Done():
+				r.leaveFlight(key, f)
 				return Address{}, ctx.Err()
 			}
+			r.leaveFlight(key, f)
 			if err := ctx.Err(); err != nil {
 				return Address{}, err
 			}
@@ -129,6 +141,9 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 				if f.sharedExpired && retries < maxLookupRetries {
 					retries++
 					continue
+				}
+				if f.sharedExpired {
+					return Address{}, sharedLookupTimeoutError(host, attempts, f.err)
 				}
 				return Address{}, f.err
 			}
@@ -141,16 +156,24 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 			r.flights = make(map[string]*inflight)
 		}
 		seen := r.cache[key]
-		f := &inflight{done: make(chan struct{})}
+		timeout := r.LookupTimeout
+		if timeout <= 0 {
+			timeout = defaultLookupTimeout
+		}
+		lookupCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		f := &inflight{done: make(chan struct{}), waiters: 1, cancel: cancel}
 		r.flights[key] = f
+		attempts++
 		r.mu.Unlock()
 
-		go r.lookupFlight(host, family, key, seen, f)
+		go r.lookupFlight(host, family, key, seen, f, lookupCtx, cancel)
 		select {
 		case <-f.done:
 		case <-ctx.Done():
+			r.leaveFlight(key, f)
 			return Address{}, ctx.Err()
 		}
+		r.leaveFlight(key, f)
 		if err := ctx.Err(); err != nil {
 			return Address{}, err
 		}
@@ -159,20 +182,38 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 				retries++
 				continue
 			}
+			if f.sharedExpired {
+				return Address{}, sharedLookupTimeoutError(host, attempts, f.err)
+			}
 			return Address{}, f.err
 		}
 		return f.addr, nil
 	}
 }
 
+func sharedLookupTimeoutError(host string, attempts int, err error) error {
+	return fmt.Errorf("resolve %q: %w after %d attempts: %v", host, ErrSharedLookupTimeout, attempts, err)
+}
+
+// leaveFlight unregisters one waiter. When the last waiter leaves, the shared
+// lookup is canceled and removed so later callers can start a fresh flight.
+func (r *Resolver) leaveFlight(key string, f *inflight) {
+	var cancel context.CancelFunc
+	r.mu.Lock()
+	f.waiters--
+	if f.waiters <= 0 && r.flights[key] == f {
+		delete(r.flights, key)
+		cancel = f.cancel
+	}
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // lookupFlight runs one shared lookup under a context independent of every
 // caller. Its result is published to all waiters and the cache.
-func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *inflight) {
-	timeout := r.LookupTimeout
-	if timeout <= 0 {
-		timeout = defaultLookupTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *inflight, ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 	addrs, err := r.lookup(ctx, host, family)
 	sharedExpired := err != nil && isContextError(err) && ctx.Err() != nil
@@ -180,14 +221,21 @@ func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *i
 		err = fmt.Errorf("target %q has no %s address", host, family)
 	}
 	r.mu.Lock()
+	// A flight that was unregistered after its last waiter left may still be
+	// running a lookup that ignores cancellation. Only publish its success if
+	// it is still the registered flight for this key; otherwise a newer flight
+	// may already have cached a fresher result that must not be overwritten.
+	current := r.flights[key] == f
 	if err == nil {
-		r.cache[key] = &cacheEntry{addrs: addrs, expires: time.Now().Add(r.TTL), next: 1 % len(addrs)}
+		if current {
+			r.cache[key] = &cacheEntry{addrs: addrs, expires: time.Now().Add(r.TTL), next: 1 % len(addrs)}
+		}
 	} else if cur, ok := r.cache[key]; ok && cur == seen {
 		// Only evict the entry observed at miss time. A concurrent success
 		// may have replaced it with a fresh entry that must be kept.
 		delete(r.cache, key)
 	}
-	if r.flights[key] == f {
+	if current {
 		delete(r.flights, key)
 	}
 	r.mu.Unlock()

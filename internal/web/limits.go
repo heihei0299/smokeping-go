@@ -44,16 +44,19 @@ func clientIdentityFor(r *http.Request) clientIdentity {
 	return clientIdentity{key: fallback, sharedLoopback: true}
 }
 
-// clientIdentity wraps clientIdentityFor and warns once when a loopback proxy
-// forwards no usable client address, which makes every client share one
-// loopback rate-limit and authentication-backoff bucket.
-func (s *Server) clientIdentity(r *http.Request) clientIdentity {
-	id := clientIdentityFor(r)
-	if id.sharedLoopback && s.loopbackWarn.CompareAndSwap(false, true) {
+// noteLoopbackProxy warns once when an agent sync request arrives through a
+// loopback proxy without a usable client address, which makes every agent
+// share the loopback rate-limit and authentication-backoff bucket. Only the
+// agent sync path calls this, so ordinary local UI reads neither trigger nor
+// consume the one-time warning.
+func (s *Server) noteLoopbackProxy(r *http.Request, id clientIdentity) {
+	if !id.sharedLoopback {
+		return
+	}
+	if s.loopbackWarn.CompareAndSwap(false, true) {
 		s.deps.Logger.Warn("loopback proxy request has no usable X-Forwarded-For; configure the proxy to overwrite or append X-Forwarded-For with the client address so rate limits and authentication backoff do not share the loopback bucket",
 			"remote", r.RemoteAddr)
 	}
-	return id
 }
 
 func clientKey(r *http.Request) string {

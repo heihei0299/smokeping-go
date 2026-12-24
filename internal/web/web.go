@@ -181,7 +181,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		strings.HasPrefix(r.URL.Path, "/api/v1/") {
-		if ok, wait := s.readLimiter.allow(s.clientIdentity(r).key); !ok {
+		if ok, wait := s.readLimiter.allow(clientIdentityFor(r).key); !ok {
 			h.Set("Retry-After", retryAfterSeconds(wait))
 			writeAPIError(w, http.StatusTooManyRequests, "too many requests")
 			return
@@ -306,11 +306,14 @@ func requestIsHTTPS(r *http.Request) bool {
 	if !remoteIsLoopback(r.RemoteAddr) {
 		return false
 	}
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
+	values := r.Header.Values("X-Forwarded-Proto")
+	if len(values) == 0 {
 		return false
 	}
-	parts := strings.Split(proto, ",")
+	// Merge all header lines and use the rightmost entry, matching
+	// X-Forwarded-For: the nearest trusted proxy appends the actual scheme
+	// there, while client-supplied values are to its left.
+	parts := strings.Split(strings.Join(values, ","), ",")
 	return strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "https")
 }
 

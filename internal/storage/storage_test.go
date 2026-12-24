@@ -1115,3 +1115,352 @@ func TestCompleteAlertRoundConcurrentDuplicateResetKeepsPending(t *testing.T) {
 		}
 	}
 }
+
+func TestCompleteAlertRoundOutcomeClassification(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	round := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	if _, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("initial pending = %+v err=%v", pending, err)
+	}
+	generation := pending[0].Generation
+	// A duplicate upload resets the queue row and bumps its generation while
+	// the older evaluation still holds the previous generation.
+	if dup, err := s.IngestRounds(ctx, []model.Round{round}); err != nil || dup.Duplicates != 1 {
+		t.Fatalf("duplicate ingest: %+v err=%v", dup, err)
+	}
+	outcome, err := s.CompleteAlertRoundOutcome(ctx, a.SeriesKey, base, generation)
+	if err != nil || outcome != AlertRoundSuperseded {
+		t.Fatalf("stale outcome = %v err=%v, want superseded", outcome, err)
+	}
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, generation); err != nil || applied {
+		t.Fatalf("stale boolean completion = %v err=%v, want false", applied, err)
+	}
+	pending, err = s.PendingAlertRounds(ctx, base.Add(time.Hour), 10)
+	if err != nil || len(pending) != 1 || pending[0].Generation != generation+1 {
+		t.Fatalf("reset row was not preserved: %+v err=%v", pending, err)
+	}
+	outcome, err = s.CompleteAlertRoundOutcome(ctx, a.SeriesKey, base, pending[0].Generation)
+	if err != nil || outcome != AlertRoundCompleted {
+		t.Fatalf("current outcome = %v err=%v, want completed", outcome, err)
+	}
+	outcome, err = s.CompleteAlertRoundOutcome(ctx, a.SeriesKey, base, pending[0].Generation)
+	if err != nil || outcome != AlertRoundMissing {
+		t.Fatalf("repeat outcome = %v err=%v, want missing", outcome, err)
+	}
+	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, pending[0].Generation); err != nil || applied {
+		t.Fatalf("missing boolean completion = %v err=%v, want false", applied, err)
+	}
+}
+
+func TestOpenCleansOrphanPendingAndPreservesBarrier(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	path := t.TempDir() + "/test.db"
+	s, err := Open(path, ret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return base })
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	older := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	newer := roundAt(a, base.Add(time.Minute), 2, 2, 1000, 1000, 1000, 1000, 0)
+	if res, err := s.IngestRounds(ctx, []model.Round{older, newer}); err != nil || len(res.Inserted) != 2 {
+		t.Fatalf("ingest: %+v err=%v", res, err)
+	}
+	// Simulate an interrupted retention pass: raw round gone, pending remains.
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM rounds
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND scheduled_at=?`,
+		a.SeriesKey, older.ScheduledAt.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(path, ret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	var rows int
+	if err := reopened.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?)`, a.SeriesKey).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("startup cleanup left %d pending rows, want 1 valid row", rows)
+	}
+	pending, err := reopened.PendingAlertRounds(ctx, base.Add(time.Hour), 10)
+	if err != nil || len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(newer.ScheduledAt) {
+		t.Fatalf("barrier after reopen = %+v err=%v", pending, err)
+	}
+	if applied, err := reopened.CompleteAlertRound(ctx, a.SeriesKey, newer.ScheduledAt, pending[0].Generation); err != nil || !applied {
+		t.Fatalf("complete newer after reopen: applied=%v err=%v", applied, err)
+	}
+	if pending, err := reopened.PendingAlertRounds(ctx, base.Add(time.Hour), 10); err != nil || len(pending) != 0 {
+		t.Fatalf("queue after completing reopened barrier = %+v err=%v", pending, err)
+	}
+}
+
+func TestDeleteExpiredRoundsCleansOnlyBatchRange(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	refs, _ := s.resolveSeries([]string{a.SeriesKey})
+	ref, ok := refs[a.SeriesKey]
+	if !ok {
+		t.Fatal("registered series missing from cache")
+	}
+	// More than one retention batch of expired raw rounds plus one retained
+	// round. Queue rows cover both batches, an orphan outside the batches, and
+	// a valid pending row for the retained round.
+	const expired = retentionBatchSize + 1
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertRound, err := tx.PrepareContext(ctx, `
+		INSERT INTO rounds(series_id,scheduled_at,received_at,sent,recv)
+		VALUES(?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := 10 * time.Second
+	for i := 0; i < expired; i++ {
+		at := base.Add(time.Duration(i) * step).Unix()
+		if _, err := insertRound.ExecContext(ctx, ref.id, at, at, 2, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lastExpiredAt := base.Add(time.Duration(expired-1) * step)
+	retainedAt := base.Add(time.Duration(expired+100) * step).Unix()
+	if _, err := insertRound.ExecContext(ctx, ref.id, retainedAt, retainedAt, 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertRound.Close(); err != nil {
+		t.Fatal(err)
+	}
+	firstBatchAt := base.Add(10 * step).Unix()
+	secondBatchAt := lastExpiredAt.Unix()
+	// Between the last scheduled_at deleted by batch one and the single row
+	// deleted by batch two: a widened/global cleanup in batch one would remove
+	// this orphan early.
+	outsideAt := lastExpiredAt.Add(-5 * time.Second).Unix()
+	insertPending, err := tx.PrepareContext(ctx, `
+		INSERT INTO alert_pending(series_id,scheduled_at) VALUES(?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []int64{firstBatchAt, secondBatchAt, outsideAt, retainedAt} {
+		if _, err := insertPending.ExecContext(ctx, ref.id, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := insertPending.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	cutoff := lastExpiredAt.Add(time.Second).Unix()
+	deleted, err := s.deleteExpiredRounds(ctx, cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != expired {
+		t.Fatalf("deleted raw rounds = %d, want %d", deleted, expired)
+	}
+	// Both batch-local queue rows were removed with their raw rounds, but the
+	// orphan outside the touched scheduled_at intervals was not scanned yet.
+	var pendingRows int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending
+		WHERE series_id=?`, ref.id).Scan(&pendingRows); err != nil {
+		t.Fatal(err)
+	}
+	if pendingRows != 2 {
+		t.Fatalf("pending after batch deletion = %d, want orphan-outside + valid", pendingRows)
+	}
+	for _, at := range []int64{firstBatchAt, secondBatchAt} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM alert_pending WHERE series_id=? AND scheduled_at=?`,
+			ref.id, at).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("batch-local orphan at %d remained queued", at)
+		}
+	}
+	for _, at := range []int64{outsideAt, retainedAt} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM alert_pending WHERE series_id=? AND scheduled_at=?`,
+			ref.id, at).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("pending row at %d count = %d, want 1", at, n)
+		}
+	}
+
+	// Cancellation during the fallback leaves state recoverable and valid rows
+	// intact; the next pass removes the remaining orphan.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.cleanupOrphanAlertPending(canceled); err == nil {
+		t.Fatal("canceled orphan cleanup unexpectedly succeeded")
+	}
+	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending WHERE series_id=?`, ref.id).Scan(&pendingRows); err != nil {
+		t.Fatal(err)
+	}
+	if pendingRows != 1 {
+		t.Fatalf("fallback cleanup left %d pending rows, want only valid", pendingRows)
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM rounds WHERE series_id=? AND scheduled_at=?`,
+		ref.id, retainedAt).Scan(&pendingRows); err != nil {
+		t.Fatal(err)
+	}
+	if pendingRows != 1 {
+		t.Fatal("retained round was deleted")
+	}
+	var validPending int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending WHERE series_id=? AND scheduled_at=?`,
+		ref.id, retainedAt).Scan(&validPending); err != nil {
+		t.Fatal(err)
+	}
+	if validPending != 1 {
+		t.Fatal("valid pending row was deleted by fallback cleanup")
+	}
+	// Idempotent: a second fallback pass changes nothing.
+	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending WHERE series_id=?`, ref.id).Scan(&pendingRows); err != nil {
+		t.Fatal(err)
+	}
+	if pendingRows != 1 {
+		t.Fatalf("second cleanup pass changed pending rows: %d", pendingRows)
+	}
+}
+
+func TestCleanupOrphanAlertPendingBatchesPages(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target-a", "https", "127.0.0.1")
+	b := testAssignment("target-b", "https", "127.0.0.2")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	refs, _ := s.resolveSeries([]string{a.SeriesKey, b.SeriesKey})
+	ra, rb := refs[a.SeriesKey], refs[b.SeriesKey]
+	const orphans = orphanAlertPendingBatch + 5
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertPending, err := tx.PrepareContext(ctx, `
+		INSERT INTO alert_pending(series_id,scheduled_at) VALUES(?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < orphans; i++ {
+		ref := ra
+		if i%2 == 1 {
+			ref = rb
+		}
+		at := base.Add(time.Duration(i/2) * time.Second).Unix()
+		if _, err := insertPending.ExecContext(ctx, ref.id, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := insertPending.Close(); err != nil {
+		t.Fatal(err)
+	}
+	validAt := base.Add(time.Hour).Unix()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO rounds(series_id,scheduled_at,received_at,sent,recv) VALUES(?,?,?,?,?)`,
+		ra.id, validAt, validAt, 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO alert_pending(series_id,scheduled_at) VALUES(?,?)`,
+		ra.id, validAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// A canceled pass makes no progress but preserves all rows for retry.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.cleanupOrphanAlertPending(canceled); err == nil {
+		t.Fatal("canceled batch cleanup unexpectedly succeeded")
+	}
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_pending`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != orphans+1 {
+		t.Fatalf("canceled cleanup changed pending rows: %d", total)
+	}
+	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_pending`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("batched cleanup left %d pending rows, want only valid row", total)
+	}
+	var valid int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM alert_pending WHERE series_id=? AND scheduled_at=?`,
+		ra.id, validAt).Scan(&valid); err != nil {
+		t.Fatal(err)
+	}
+	if valid != 1 {
+		t.Fatal("batched cleanup deleted valid pending row")
+	}
+	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_pending`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("idempotent cleanup changed valid pending rows: %d", total)
+	}
+}

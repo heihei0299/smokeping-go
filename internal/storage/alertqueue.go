@@ -129,25 +129,78 @@ func (s *Store) PendingAlertRounds(ctx context.Context, now time.Time, limit int
 	return out, nil
 }
 
-// CompleteAlertRound removes a round from the pending alert evaluation queue.
-// The delete is conditional on the queue row generation observed by the
-// caller, matching DeferAlertRound: a duplicate ingest that reset the row while
-// evaluation was in flight increments its generation, so the stale completion
-// leaves the reset row queued for re-evaluation. It reports whether the delete
-// was applied.
+// AlertRoundOutcome classifies the effect of CompleteAlertRoundOutcome on the
+// durable alert evaluation queue.
+type AlertRoundOutcome int
+
+const (
+	// AlertRoundMissing means no queue row exists for the round anymore; it
+	// was removed by retention maintenance, series cleanup, or another
+	// completion before this call.
+	AlertRoundMissing AlertRoundOutcome = iota
+	// AlertRoundCompleted means the matching queue row was deleted.
+	AlertRoundCompleted
+	// AlertRoundSuperseded means a queue row for the round still exists, but
+	// with a newer generation because a duplicate ingest reset it.
+	AlertRoundSuperseded
+)
+
+func (o AlertRoundOutcome) String() string {
+	switch o {
+	case AlertRoundMissing:
+		return "missing"
+	case AlertRoundCompleted:
+		return "completed"
+	case AlertRoundSuperseded:
+		return "superseded"
+	default:
+		return "unknown"
+	}
+}
+
+// CompleteAlertRound removes a round from the pending alert evaluation queue
+// and reports whether the conditional delete was applied.
 func (s *Store) CompleteAlertRound(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64) (bool, error) {
+	outcome, err := s.CompleteAlertRoundOutcome(ctx, seriesKey, scheduledAt, generation)
+	return outcome == AlertRoundCompleted, err
+}
+
+// CompleteAlertRoundOutcome removes a round from the pending alert evaluation
+// queue and classifies a miss. The delete is conditional on the queue row
+// generation observed by the caller, matching DeferAlertRound: a duplicate
+// ingest that reset the row while evaluation was in flight increments its
+// generation, so the stale completion leaves the reset row queued for
+// re-evaluation. When the conditional delete affects no row, a follow-up
+// lookup distinguishes a row superseded by a newer enqueue from one already
+// removed by maintenance or cleanup.
+func (s *Store) CompleteAlertRoundOutcome(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64) (AlertRoundOutcome, error) {
+	at := scheduledAt.UTC().Unix()
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM alert_pending
 		WHERE series_id=(SELECT id FROM series WHERE series_key=?)
-		  AND scheduled_at=? AND generation=?`, seriesKey, scheduledAt.UTC().Unix(), generation)
+		  AND scheduled_at=? AND generation=?`, seriesKey, at, generation)
 	if err != nil {
-		return false, fmt.Errorf("storage: complete alert round: %w", err)
+		return AlertRoundMissing, fmt.Errorf("storage: complete alert round: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("storage: complete alert round result: %w", err)
+		return AlertRoundMissing, fmt.Errorf("storage: complete alert round result: %w", err)
 	}
-	return n > 0, nil
+	if n > 0 {
+		return AlertRoundCompleted, nil
+	}
+	var exists int
+	err = s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM alert_pending p
+		JOIN series s ON s.id=p.series_id
+		WHERE s.series_key=? AND p.scheduled_at=?`, seriesKey, at).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AlertRoundMissing, nil
+	}
+	if err != nil {
+		return AlertRoundMissing, fmt.Errorf("storage: classify incomplete alert round: %w", err)
+	}
+	return AlertRoundSuperseded, nil
 }
 
 // DeferAlertRound reschedules a failed evaluation with retry metadata. The

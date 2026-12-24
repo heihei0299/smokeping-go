@@ -196,11 +196,12 @@ func alertKeepSets(rt *config.Runtime) (rules, series map[string]bool) {
 	return rules, series
 }
 
-// SetBeforeClose registers a hook that runs once immediately before the store
-// is closed, after Run has stopped its workers. It lets the process lifecycle
-// cancel and wait for operations that still use the store (such as an in-flight
-// configuration reload) before storage is torn down. It must be set before Run
-// starts; later calls are ignored for a hook that already ran.
+// SetBeforeClose registers a hook that runs once during shutdown before Run
+// waits for workers and before the store is closed. It lets the process
+// lifecycle cancel and wait for operations that still use the store (such as an
+// in-flight configuration reload), including operations workers may be waiting
+// on, before storage is torn down. It must be set before Run starts; later
+// calls are ignored for a hook that already ran.
 func (a *App) SetBeforeClose(fn func()) {
 	a.beforeCloseMu.Lock()
 	a.beforeClose = fn
@@ -351,6 +352,10 @@ func (a *App) Run(ctx context.Context) error {
 		a.logger.Error("HTTP server stopped", "err", runErr)
 	}
 	cancel()
+	// Run the close hook before waiting for workers: a worker may itself be
+	// blocked waiting for the lifecycle lock held by an in-flight reload that
+	// the hook cancels and drains. The store is still open until Close below.
+	a.runBeforeClose()
 	wg.Wait()
 	if runErr == nil && ctx.Err() == nil {
 		// Serve returned nil unexpectedly without context cancellation.
@@ -524,16 +529,12 @@ func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime,
 	meta, err := a.store.LookupSeries(ctx, pr.Round.SeriesKey)
 	if err != nil {
 		if errors.Is(err, storage.ErrSeriesNotFound) {
-			applied, derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
+			outcome, derr := a.store.CompleteAlertRoundOutcome(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
 			if derr != nil {
 				a.logger.Error("drop alert evaluation for removed series", "series", pr.Round.SeriesKey, "err", derr)
 				return false
 			}
-			if !applied {
-				a.logger.Info("alert evaluation completion superseded by newer enqueue",
-					"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
-					"generation", pr.Generation)
-			}
+			a.logAlertRoundCompletion(pr, outcome)
 			return true
 		}
 		a.logger.Error("lookup pending alert series", "series", pr.Round.SeriesKey, "err", err)
@@ -542,16 +543,12 @@ func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime,
 	if !meta.RetiredAt.IsZero() {
 		// Late results for a removed series remain queryable history but must
 		// not recreate alert state after retirement.
-		applied, derr := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
+		outcome, derr := a.store.CompleteAlertRoundOutcome(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
 		if derr != nil {
 			a.logger.Error("complete retired-series alert round", "series", pr.Round.SeriesKey, "err", derr)
 			return false
 		}
-		if !applied {
-			a.logger.Info("alert evaluation completion superseded by newer enqueue",
-				"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
-				"generation", pr.Generation)
-		}
+		a.logAlertRoundCompletion(pr, outcome)
 		return true
 	}
 	if err := a.alerts.Evaluate(alert.WithQueuedEvaluation(ctx), rt, meta, pr.Round); err != nil {
@@ -561,21 +558,34 @@ func (a *App) evaluatePendingAlertRound(ctx context.Context, rt *config.Runtime,
 		}
 		return a.deferPendingAlertRound(ctx, pr, err)
 	}
-	applied, err := a.store.CompleteAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
+	outcome, err := a.store.CompleteAlertRoundOutcome(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation)
 	if err != nil {
 		// Evaluation may have committed state; the retry will advance the
 		// watermark/state idempotently and complete the queue row.
 		a.logger.Error("complete alert evaluation", "series", pr.Round.SeriesKey, "err", err)
 		return false
 	}
-	if !applied {
-		// A duplicate ingest reset the queue row while evaluation was in
-		// flight. Keep the reset row so it is evaluated again.
+	// A non-completed outcome does not fail the pass: a superseded row stays
+	// queued for its newer generation, and a removed row was already handled
+	// by maintenance or cleanup.
+	a.logAlertRoundCompletion(pr, outcome)
+	return true
+}
+
+// logAlertRoundCompletion records why CompleteAlertRoundOutcome did not
+// delete a queue row, distinguishing a row already removed from one reset by
+// a newer duplicate enqueue.
+func (a *App) logAlertRoundCompletion(pr storage.PendingAlertRound, outcome storage.AlertRoundOutcome) {
+	switch outcome {
+	case storage.AlertRoundMissing:
+		a.logger.Info("alert evaluation completion skipped: pending row removed",
+			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
+			"generation", pr.Generation, "outcome", outcome.String())
+	case storage.AlertRoundSuperseded:
 		a.logger.Info("alert evaluation completion superseded by newer enqueue",
 			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
-			"generation", pr.Generation)
+			"generation", pr.Generation, "outcome", outcome.String())
 	}
-	return true
 }
 
 func (a *App) deferPendingAlertRound(ctx context.Context, pr storage.PendingAlertRound, evalErr error) bool {
@@ -588,7 +598,7 @@ func (a *App) deferPendingAlertRound(ctx context.Context, pr storage.PendingAler
 		return false
 	}
 	if !applied {
-		a.logger.Info("alert evaluation retry superseded by newer enqueue",
+		a.logger.Info("alert evaluation retry skipped: pending row removed or superseded by newer enqueue",
 			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
 			"attempts", pr.Attempts, "err", evalErr)
 		return true

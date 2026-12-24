@@ -735,3 +735,101 @@ func TestTransientRetryStateWriteFailurePreventsResend(t *testing.T) {
 		t.Fatalf("stats delivered=%d failed=%d", delivered, failed)
 	}
 }
+
+func TestConsecutiveRetryStateWriteFailuresDoNotResendOrBlockOtherEntries(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := base.Add(3 * time.Second)
+	s := notifyStore(t)
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"first"}`)
+	enqueue(t, s, base.Add(time.Second), "hook", `{"event":"firing","rule":"loss","text":"second"}`)
+	enqueue(t, s, base.Add(2*time.Second), "hook", `{"event":"firing","rule":"loss","text":"third"}`)
+	conf := map[string]config.Notifier{
+		"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
+	}
+	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d.SetClock(func() time.Time { return now })
+	d.SetRetryPolicy(5, 10*time.Minute)
+	var calls atomic.Int32
+	d.deliverFn = func(_ context.Context, _ config.Notifier, payload []byte, _ string) error {
+		calls.Add(1)
+		if strings.Contains(string(payload), `"text":"first"`) {
+			return fmt.Errorf("temporary delivery failure")
+		}
+		return nil
+	}
+
+	entries := pendingAt(t, s, now)
+	if len(entries) != 3 {
+		t.Fatalf("want three pending entries, got %d", len(entries))
+	}
+	firstID := entries[0].ID
+	if _, err := s.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER fail_retry_outbox_update BEFORE UPDATE ON outbox
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'retry update failed'); END;`, firstID)); err != nil {
+		t.Fatal(err)
+	}
+
+	processed, err := d.pass(context.Background())
+	if err == nil || processed != 2 {
+		t.Fatalf("first pass = (%d, %v), want (2, storage error)", processed, err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("delivery calls after first pass = %d, want 3", calls.Load())
+	}
+	if delivered, failed := d.Stats(); delivered != 2 || failed != 0 {
+		t.Fatalf("stats delivered=%d failed=%d, want 2/0", delivered, failed)
+	}
+	remaining := pendingAt(t, s, now)
+	if len(remaining) != 1 || remaining[0].ID != firstID || remaining[0].Attempts != 0 {
+		t.Fatalf("pending after first pass = %+v, want only first entry at attempts=0", remaining)
+	}
+	if pr, ok := d.pendingRetry(firstID); !ok || pr.attempts != 1 {
+		t.Fatalf("pendingRetry = %+v, %v, want attempts=1", pr, ok)
+	}
+
+	// Repeated state-write failures must keep retrying only the state update,
+	// never resending the already-failed notification.
+	for i := 0; i < 3; i++ {
+		processed, err := d.pass(context.Background())
+		if err == nil || processed != 0 {
+			t.Fatalf("failing pass %d = (%d, %v), want (0, storage error)", i, processed, err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("failing pass %d resent notification: calls=%d", i, calls.Load())
+		}
+	}
+
+	// Another due notification still makes progress while the bad row fails.
+	enqueue(t, s, now, "hook", `{"event":"firing","rule":"loss","text":"fourth"}`)
+	processed, err = d.pass(context.Background())
+	if err == nil || processed != 1 {
+		t.Fatalf("pass with new entry = (%d, %v), want (1, storage error)", processed, err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("delivery calls after new entry = %d, want 4", calls.Load())
+	}
+
+	if _, err := s.DB().Exec(`DROP TRIGGER fail_retry_outbox_update`); err != nil {
+		t.Fatal(err)
+	}
+	processed, err = d.pass(context.Background())
+	if err != nil || processed != 1 {
+		t.Fatalf("recovery pass = (%d, %v), want (1, nil)", processed, err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("recovery pass resent notification: calls=%d", calls.Load())
+	}
+	if _, ok := d.pendingRetry(firstID); ok {
+		t.Fatal("pendingRetry was not cleared after successful state write")
+	}
+	var attempts int
+	var nextUnix int64
+	if err := s.DB().QueryRow(`SELECT attempts, next_attempt_at FROM outbox WHERE id=?`, firstID).Scan(&attempts, &nextUnix); err != nil {
+		t.Fatal(err)
+	}
+	wantNext := now.Add(10 * time.Minute)
+	if attempts != 1 || nextUnix != wantNext.Unix() {
+		t.Fatalf("recovered outbox attempts=%d next=%v, want attempts=1 next=%v",
+			attempts, time.Unix(nextUnix, 0).UTC(), wantNext)
+	}
+}

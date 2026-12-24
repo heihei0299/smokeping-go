@@ -162,6 +162,9 @@ CREATE TABLE IF NOT EXISTS alert_pending (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS alert_pending_due_idx ON alert_pending(next_attempt_at, scheduled_at);
+
+-- Supports bounded orphan cleanup and range-scoped deletion by scheduled_at.
+CREATE INDEX IF NOT EXISTS alert_pending_scheduled_idx ON alert_pending(scheduled_at, series_id);
 `
 
 // Open creates the database, applies the schema, and loads the series cache.
@@ -201,11 +204,29 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	s := &Store{
+		db:        db,
+		retention: retention,
+		now:       time.Now,
+		cache:     make(map[string]seriesRef),
+	}
 	// Startup compensation for an earlier interrupted retention pass that left
-	// alert queue rows whose raw rounds no longer exist.
-	if _, err := db.ExecContext(ctx, deleteOrphanAlertPendingSQL); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("storage: cleanup alert pending: %w", err)
+	// alert queue rows whose raw rounds no longer exist. The cleanup runs in
+	// bounded transactions and gets its own time budget so a large backlog
+	// cannot consume the whole startup context or hold one long write lock.
+	// Any remainder is handled by the Maintain fallback.
+	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, startupAlertCleanupBudget)
+	cleanupErr := s.cleanupOrphanAlertPending(cleanupCtx)
+	cleanupBudgetExhausted := cleanupCtx.Err() != nil && ctx.Err() == nil
+	cleanupCancel()
+	if cleanupErr != nil {
+		if cleanupBudgetExhausted {
+			// Best effort: stale queue rows do not block pending evaluation
+			// because PendingAlertRounds joins rounds, and Maintain retries.
+		} else {
+			db.Close()
+			return nil, cleanupErr
+		}
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value='2'`); err != nil {
 		db.Close()
@@ -214,12 +235,6 @@ func Open(path string, retention Retention) (*Store, error) {
 	// Best effort: keep the main database file private.
 	_ = os.Chmod(abs, 0o600)
 
-	s := &Store{
-		db:        db,
-		retention: retention,
-		now:       time.Now,
-		cache:     make(map[string]seriesRef),
-	}
 	if err := s.loadCache(ctx); err != nil {
 		db.Close()
 		return nil, err

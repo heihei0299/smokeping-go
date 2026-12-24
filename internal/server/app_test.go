@@ -1328,8 +1328,11 @@ targets:
 
 	pruneEntered := make(chan struct{})
 	releasePrune := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releasePrune) }) }
+	var pruneEnteredOnce sync.Once
 	app.pruneAlertStatesFn = func(ctx context.Context, _ map[string]bool, _ map[string]bool) (int64, error) {
-		close(pruneEntered)
+		pruneEnteredOnce.Do(func() { close(pruneEntered) })
 		<-ctx.Done()
 		<-releasePrune
 		return 0, ctx.Err()
@@ -1337,6 +1340,13 @@ targets:
 
 	reloadCtx, reloadCancel := context.WithCancel(context.Background())
 	var reloadWG sync.WaitGroup
+	// Never let a failed assertion leave the blocked reload or the app cleanup
+	// waiting on the hook forever.
+	defer func() {
+		reloadCancel()
+		release()
+		reloadWG.Wait()
+	}()
 	reloadWG.Add(1)
 	reloadDone := make(chan error, 1)
 	go func() {
@@ -1378,7 +1388,7 @@ targets:
 		t.Fatalf("reload finished before prune release: %v", err)
 	default:
 	}
-	close(releasePrune)
+	release()
 	if err := <-reloadDone; err == nil {
 		t.Fatal("reload should observe its canceled context")
 	}
@@ -1422,5 +1432,311 @@ func getJSON(t *testing.T, url string, wantStatus int, dst any) {
 	body := getBody(t, url, wantStatus)
 	if err := json.Unmarshal([]byte(body), dst); err != nil {
 		t.Fatalf("decode %s: %v; body=%s", url, err, body)
+	}
+}
+
+type blockedReload struct {
+	pruneEntered chan struct{}
+	releaseCh    chan struct{}
+	releaseOnce  sync.Once
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	done         chan error
+}
+
+func (b *blockedReload) release() {
+	b.releaseOnce.Do(func() { close(b.releaseCh) })
+}
+
+func (b *blockedReload) stop() {
+	b.cancel()
+	b.release()
+	b.wg.Wait()
+}
+
+// startBlockedReload parks a Reload call in the series-registration seam
+// before it takes the alert lifecycle locks, holding no store transaction but
+// keeping the lifecycle lock until the context is canceled and the release
+// channel is closed. It is always cleaned up before app.Close.
+func startBlockedReload(t *testing.T, app *App) *blockedReload {
+	t.Helper()
+	b := &blockedReload{
+		pruneEntered: make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+		done:         make(chan error, 1),
+	}
+	var enteredOnce sync.Once
+	app.registerSeriesFn = func(ctx context.Context, _ []model.Assignment) error {
+		enteredOnce.Do(func() { close(b.pruneEntered) })
+		<-ctx.Done()
+		<-b.releaseCh
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.cancel = cancel
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.done <- app.Reload(ctx)
+	}()
+	select {
+	case <-b.pruneEntered:
+	case <-time.After(3 * time.Second):
+		b.stop()
+		t.Fatal("reload did not reach series registration")
+	}
+	t.Cleanup(b.stop)
+	return b
+}
+
+func TestAppRunTLSFailureWaitsForReloadBeforeClosingStore(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	doc := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  data_dir: %q
+  freshness: 10m
+  tls_cert: %q
+  tls_key: %q
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: loop
+    title: loop
+    host: 127.0.0.1
+    probes: [icmp]
+`, dir, filepath.Join(dir, "missing-cert.pem"), filepath.Join(dir, "missing-key.pem"))
+	if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(cfgPath, rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	reload := startBlockedReload(t, app)
+
+	hookEntered := make(chan struct{})
+	hookStoreOpen := make(chan error, 1)
+	app.SetBeforeClose(func() {
+		close(hookEntered)
+		reload.cancel()
+		reload.wg.Wait()
+		hookStoreOpen <- app.store.DB().PingContext(context.Background())
+	})
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- app.Run(context.Background()) }()
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not invoke the before-close hook on TLS failure")
+	}
+	select {
+	case err := <-runDone:
+		t.Fatalf("App.Run returned while reload still held the store: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := app.store.DB().PingContext(context.Background()); err != nil {
+		t.Fatalf("store closed before reload finished: %v", err)
+	}
+	reload.release()
+	select {
+	case err := <-runDone:
+		if err == nil || !strings.Contains(err.Error(), "load TLS certificate") {
+			t.Fatalf("Run error = %v, want TLS load failure", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not return after TLS failure")
+	}
+	select {
+	case err := <-hookStoreOpen:
+		if err != nil {
+			t.Fatalf("store was already closed inside before-close hook: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("before-close hook did not finish")
+	}
+	if err := app.store.DB().PingContext(context.Background()); err == nil {
+		t.Fatal("store remained open after TLS startup failure")
+	}
+}
+
+func TestAppRunContextCancelWaitsForReloadBeforeClosingStore(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	doc := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  data_dir: %q
+  freshness: 10m
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: loop
+    title: loop
+    host: 127.0.0.1
+    probes: [icmp]
+`, dir)
+	if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(cfgPath, rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	reload := startBlockedReload(t, app)
+
+	hookEntered := make(chan struct{})
+	hookStoreOpen := make(chan error, 1)
+	app.SetBeforeClose(func() {
+		close(hookEntered)
+		reload.cancel()
+		reload.wg.Wait()
+		hookStoreOpen <- app.store.DB().PingContext(context.Background())
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- app.Run(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case <-hookEntered:
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("App.Run returned before hook with error: %v", err)
+		}
+		t.Fatal("App.Run returned before before-close hook")
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not invoke the before-close hook on context cancellation")
+	}
+	select {
+	case err := <-runDone:
+		t.Fatalf("App.Run returned while reload still held the store: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := app.store.DB().PingContext(context.Background()); err != nil {
+		t.Fatalf("store closed before reload finished: %v", err)
+	}
+	reload.release()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not return after context cancellation")
+	}
+	select {
+	case err := <-hookStoreOpen:
+		if err != nil {
+			t.Fatalf("store was already closed inside before-close hook: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("before-close hook did not finish")
+	}
+	if err := app.store.DB().PingContext(context.Background()); err == nil {
+		t.Fatal("store remained open after graceful shutdown")
+	}
+}
+
+func TestAlertCompletionLogDistinguishesMissingFromSuperseded(t *testing.T) {
+	dataDir := t.TempDir()
+	rt := testConfig(t, dataDir, `
+targets:
+  - id: edge
+    title: Edge
+    group: Core/Routers
+    host: 192.0.2.1
+    probes: [icmp]
+`)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	app, err := New("test.yaml", rt, "test", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	ctx := context.Background()
+	a := rt.Assignments[0]
+	at := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	round := model.Round{
+		SeriesKey: a.SeriesKey, ScheduledAt: at,
+		Sent: 2, Received: 0, DurationMS: 5,
+	}
+	if res, err := app.store.IngestRounds(ctx, []model.Round{round}); err != nil || len(res.Inserted) != 1 {
+		t.Fatalf("ingest: %+v err=%v", res, err)
+	}
+	pending, err := app.store.PendingAlertRounds(ctx, time.Now().UTC().Add(time.Hour), 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v err=%v", pending, err)
+	}
+	missingPr := pending[0]
+	// Simulate maintenance removing the queue row before completion.
+	if applied, err := app.store.CompleteAlertRound(ctx, a.SeriesKey, at, missingPr.Generation); err != nil || !applied {
+		t.Fatalf("remove pending row: applied=%v err=%v", applied, err)
+	}
+	logBuf.Reset()
+	if !app.evaluatePendingAlertRound(ctx, app.currentRuntime(), missingPr) {
+		t.Fatal("missing queue row must not stall alert evaluation")
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "alert evaluation completion skipped: pending row removed") {
+		t.Fatalf("missing completion not logged accurately: %s", logs)
+	}
+	if strings.Contains(logs, "superseded by newer enqueue") {
+		t.Fatalf("missing completion mislabeled as superseded: %s", logs)
+	}
+
+	supersededAt := at.Add(time.Minute)
+	supersededRound := round
+	supersededRound.ScheduledAt = supersededAt
+	if _, err := app.store.IngestRounds(ctx, []model.Round{supersededRound}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = app.store.PendingAlertRounds(ctx, time.Now().UTC().Add(time.Hour), 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("superseded pending = %+v err=%v", pending, err)
+	}
+	supersededPr := pending[0]
+	// A duplicate ingest resets the row with a new generation while the older
+	// evaluation still holds the generation it loaded.
+	if dup, err := app.store.IngestRounds(ctx, []model.Round{supersededRound}); err != nil || dup.Duplicates != 1 {
+		t.Fatalf("duplicate ingest: %+v err=%v", dup, err)
+	}
+	logBuf.Reset()
+	if !app.evaluatePendingAlertRound(ctx, app.currentRuntime(), supersededPr) {
+		t.Fatal("superseded queue row must not stall alert evaluation")
+	}
+	logs = logBuf.String()
+	if !strings.Contains(logs, "alert evaluation completion superseded by newer enqueue") {
+		t.Fatalf("superseded completion not logged accurately: %s", logs)
+	}
+	if strings.Contains(logs, "pending row removed") {
+		t.Fatalf("superseded completion mislabeled as removed: %s", logs)
+	}
+	if pending, err := app.store.PendingAlertRounds(ctx, time.Now().UTC().Add(time.Hour), 10); err != nil || len(pending) != 1 || pending[0].Generation != supersededPr.Generation+1 {
+		t.Fatalf("reset queue row was not preserved: %+v err=%v", pending, err)
 	}
 }

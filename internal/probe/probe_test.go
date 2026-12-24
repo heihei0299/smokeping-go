@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"strings"
@@ -235,6 +236,109 @@ func TestAttemptedSampleTimeoutRemainsAttempted(t *testing.T) {
 	}
 	if out.Error != model.ErrorTimeout {
 		t.Fatalf("attempted timeout error = %q, want %q", out.Error, model.ErrorTimeout)
+	}
+}
+
+func TestPartialAttemptIncompleteRoundIsInfra(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	results, infra := runSamples(ctx, 3, 80*time.Millisecond, time.Second, func(context.Context) sampleResult {
+		return sampleResult{attempted: true, ok: true, rtt: 5 * time.Millisecond}
+	})
+	if infra {
+		t.Fatalf("partial deadline should not already be infrastructure: %+v", results)
+	}
+	attempted := 0
+	for _, r := range results {
+		if r.attempted {
+			attempted++
+		}
+	}
+	if attempted == 0 || attempted == len(results) {
+		t.Fatalf("expected a partial round, got attempted=%d results=%+v", attempted, results)
+	}
+	out := collectOutcome(results, infra, "")
+	if !out.Infra {
+		t.Fatalf("partial round must be infrastructure: %+v", out)
+	}
+	if out.Sent != attempted || out.Received != attempted || len(out.RTTs) != attempted {
+		t.Fatalf("partial round counts = sent %d received %d rtts %d, want %d", out.Sent, out.Received, len(out.RTTs), attempted)
+	}
+	if out.Error == "" {
+		t.Fatalf("partial round must carry a non-empty error: %+v", out)
+	}
+	if !strings.Contains(out.ErrorDetail, "incomplete round") ||
+		!strings.Contains(out.ErrorDetail, fmt.Sprintf("%d of %d", len(results)-attempted, len(results))) {
+		t.Fatalf("partial round detail = %q, want incomplete round count", out.ErrorDetail)
+	}
+}
+
+func TestPartialCanceledRoundIsIncompleteInfra(t *testing.T) {
+	out := collectOutcome([]sampleResult{
+		{attempted: true, ok: true, rtt: time.Millisecond},
+		{attempted: false, errCode: "canceled", detail: context.Canceled.Error()},
+	}, true, "")
+	if !out.Infra || out.Sent != 1 || out.Received != 1 || len(out.RTTs) != 1 {
+		t.Fatalf("partial canceled round counts = %+v, want Infra with actual attempt counts", out)
+	}
+	if out.Error == "" || !strings.Contains(out.ErrorDetail, "incomplete round") ||
+		!strings.Contains(out.ErrorDetail, "1 of 2") {
+		t.Fatalf("partial canceled round must explain incompleteness: %+v", out)
+	}
+}
+
+func TestTCPPartialRoundParentDeadlineIsInfra(t *testing.T) {
+	ln, port := tcpListener(t)
+	defer ln.Close()
+	p, err := New(model.ProbeTCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	req := baseRequest("127.0.0.1", port, "", time.Second)
+	req.Samples = 2
+	req.Spacing = 200 * time.Millisecond
+	out := p.Measure(ctx, req)
+	if !out.Infra {
+		t.Fatalf("partial TCP round must be infrastructure: %+v", out)
+	}
+	if out.Sent == 0 || out.Sent >= req.Samples {
+		t.Fatalf("partial TCP round Sent = %d, want actual attempts below %d", out.Sent, req.Samples)
+	}
+	if out.Received > out.Sent || len(out.RTTs) != out.Received {
+		t.Fatalf("partial TCP round fabricated loss: %+v", out)
+	}
+	if out.Error == "" || !strings.Contains(out.ErrorDetail, "incomplete round") {
+		t.Fatalf("partial TCP round missing explicit incomplete details: %+v", out)
+	}
+}
+
+func TestPingPartialRoundParentDeadlineIsInfra(t *testing.T) {
+	p, err := New(model.ProbePing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	req := baseRequest("127.0.0.1", 0, "", time.Second)
+	req.Samples = 2
+	req.Spacing = 200 * time.Millisecond
+	out := p.Measure(ctx, req)
+	if out.Sent == 0 {
+		if strings.Contains(out.ErrorDetail, "ICMP") || strings.Contains(out.ErrorDetail, "socket") {
+			t.Skipf("ICMP unavailable in this environment: %s", out.ErrorDetail)
+		}
+		t.Fatalf("expected first ping attempt before parent deadline: %+v", out)
+	}
+	if !out.Infra {
+		t.Fatalf("partial ping round must be infrastructure: %+v", out)
+	}
+	if out.Sent >= req.Samples || out.Received > out.Sent || len(out.RTTs) != out.Received {
+		t.Fatalf("partial ping round counts inconsistent: %+v", out)
+	}
+	if out.Error == "" || !strings.Contains(out.ErrorDetail, "incomplete round") {
+		t.Fatalf("partial ping round missing explicit incomplete details: %+v", out)
 	}
 }
 

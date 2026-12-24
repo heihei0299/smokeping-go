@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -457,14 +458,160 @@ func TestResolverBackgroundCallerBoundsRepeatedSharedLookupTimeout(t *testing.T)
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Resolve error = %v, want context.DeadlineExceeded", err)
+		if err == nil {
+			t.Fatal("Resolve succeeded after repeated shared lookup timeouts")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shared lookup timeout leaked context.DeadlineExceeded: %v", err)
+		}
+		if !errors.Is(err, ErrSharedLookupTimeout) {
+			t.Fatalf("Resolve error = %v, want ErrSharedLookupTimeout", err)
+		}
+		if !strings.Contains(err.Error(), "shared lookup timed out") ||
+			!strings.Contains(err.Error(), "attempts") {
+			t.Fatalf("Resolve error lacks explicit shared timeout context: %v", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Resolve did not stop after repeated shared lookup timeouts")
 	}
 	if got := calls.Load(); got < 1 || got > maxLookupRetries+1 {
 		t.Fatalf("lookup calls = %d, want between 1 and %d", got, maxLookupRetries+1)
+	}
+}
+
+func TestResolverCanceledSoleLeaderStartsFreshFlight(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	r := &Resolver{
+		TTL:           time.Minute,
+		LookupTimeout: 5 * time.Second,
+		Lookup: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.2")}}, nil
+		},
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(leaderCtx, "example.test", "ipv4")
+		leaderErr <- err
+	}()
+	<-entered
+	cancelLeader()
+	select {
+	case err := <-leaderErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled sole leader error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled sole leader did not return promptly")
+	}
+
+	key := "example.test\x00ipv4"
+	r.mu.Lock()
+	_, stale := r.flights[key]
+	r.mu.Unlock()
+	if stale {
+		t.Fatal("canceled sole leader left its flight in the map")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := r.Resolve(ctx, "example.test", "ipv4")
+	if err != nil || got.IP.String() != "192.0.2.2" {
+		t.Fatalf("fresh resolve after sole leader cancellation = %+v err=%v", got, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("lookup calls = %d, want 2 (fresh flight after cancellation)", calls.Load())
+	}
+}
+
+func TestResolverStaleSuccessDoesNotOverwriteFreshCache(t *testing.T) {
+	var calls atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			if calls.Add(1) == 1 {
+				close(firstEntered)
+				// Deliberately ignore cancellation so the abandoned flight
+				// can finish successfully after a newer flight is cached.
+				<-releaseFirst
+				return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, nil
+			}
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.2")}}, nil
+		},
+	}
+	key := "example.test\x00ipv4"
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(leaderCtx, "example.test", "ipv4")
+		leaderErr <- err
+	}()
+	<-firstEntered
+	r.mu.Lock()
+	oldFlight := r.flights[key]
+	r.mu.Unlock()
+	if oldFlight == nil {
+		t.Fatal("initial flight was not registered")
+	}
+	cancelLeader()
+	select {
+	case err := <-leaderErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled sole leader error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled sole leader did not return")
+	}
+	r.mu.Lock()
+	_, stillRegistered := r.flights[key]
+	r.mu.Unlock()
+	if stillRegistered {
+		t.Fatal("canceled sole leader left its flight registered")
+	}
+
+	fresh, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || fresh.IP.String() != "192.0.2.2" {
+		t.Fatalf("fresh resolve = %+v err=%v, want 192.0.2.2", fresh, err)
+	}
+	r.mu.Lock()
+	freshEntry := r.cache[key]
+	r.mu.Unlock()
+	if freshEntry == nil {
+		t.Fatal("fresh flight did not cache its result")
+	}
+	freshExpires := freshEntry.expires
+
+	close(releaseFirst)
+	select {
+	case <-oldFlight.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abandoned lookup did not finish")
+	}
+
+	r.mu.Lock()
+	cached := r.cache[key]
+	r.mu.Unlock()
+	if cached != freshEntry {
+		t.Fatal("stale success replaced the fresh cache entry")
+	}
+	if !cached.expires.Equal(freshExpires) {
+		t.Fatalf("stale success reset cache TTL: expires %s, want %s", cached.expires, freshExpires)
+	}
+	again, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || again.IP.String() != "192.0.2.2" {
+		t.Fatalf("resolve after stale success = %+v err=%v, want 192.0.2.2", again, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("lookup calls = %d, want 2", got)
 	}
 }
 

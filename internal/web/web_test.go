@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -398,6 +399,83 @@ func TestLoopbackWithoutForwardedHeaderWarnsOnce(t *testing.T) {
 	}
 }
 
+func TestOrdinaryLocalReadDoesNotConsumeLoopbackWarning(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	s := New(Deps{
+		Config: func() *config.Runtime { return rt },
+		SyncAgent: func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+			return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+		},
+		Version: "test",
+		Logger:  logger,
+	})
+
+	// A normal local read of the API is not an agent proxy request: it must
+	// neither warn nor consume the one-time warning flag.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/missing", nil)
+	req.RemoteAddr = "127.0.0.1:4000"
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("local read status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(logs.String(), "loopback proxy request has no usable X-Forwarded-For") {
+		t.Fatalf("ordinary local read logged a loopback proxy warning: %s", logs.String())
+	}
+	if s.loopbackWarn.Load() {
+		t.Fatal("ordinary local read consumed the loopback warning flag")
+	}
+
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+	for i := 0; i < 2; i++ {
+		if rec := doAgentRequest(s, "127.0.0.1:4000", "", "", "Bearer "+token, body); rec.Code != http.StatusOK {
+			t.Fatalf("agent sync %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := strings.Count(logs.String(), "loopback proxy request has no usable X-Forwarded-For"); got != 1 {
+		t.Fatalf("agent sync warnings = %d, want 1, logs=%s", got, logs.String())
+	}
+}
+
+func TestLoopbackAgentSyncWithValidXFFDoesNotWarn(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	rt := agentRuntime(token)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	s := New(Deps{
+		Config: func() *config.Runtime { return rt },
+		SyncAgent: func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+			return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+		},
+		Version: "test",
+		Logger:  logger,
+	})
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+	if rec := doAgentRequest(s, "127.0.0.1:4000", "203.0.113.7", "203.0.113.8", "Bearer "+token, body); rec.Code != http.StatusOK {
+		t.Fatalf("agent sync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agent/sync", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:4000"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Add("X-Forwarded-For", "203.0.113.7")
+	req.Header.Add("X-Forwarded-For", "198.51.100.9")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi-header agent sync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(logs.String(), "loopback proxy request has no usable X-Forwarded-For") {
+		t.Fatalf("valid XFF logged a loopback proxy warning: %s", logs.String())
+	}
+	if s.loopbackWarn.Load() {
+		t.Fatal("valid XFF set the loopback warning flag")
+	}
+}
+
 func TestLegacyAgentFormulaGetsServerCompletionTime(t *testing.T) {
 	const token = "edge1-token-1234567890-abcdef"
 	rt := agentRuntime(token)
@@ -481,13 +559,73 @@ func TestAgentSyncLargeConfigStampsAfterEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	sentAt := time.Date(2026, 1, 1, 12, 0, 0, 987654321, time.UTC)
-	body = stampAgentSyncTimes(body, sentAt)
+	body, err = stampAgentSyncTimes(body, sentAt)
+	if err != nil {
+		t.Fatalf("stampAgentSyncTimes: %v", err)
+	}
 	var stamped agentproto.SyncResponse
 	if err := json.Unmarshal(body, &stamped); err != nil {
 		t.Fatalf("stamped response is invalid JSON: %v", err)
 	}
 	if !stamped.ServerTime.Equal(sentAt) || !stamped.ServerSentAt.Equal(sentAt) {
 		t.Fatalf("stamped times = %v / %v, want %v", stamped.ServerTime, stamped.ServerSentAt, sentAt)
+	}
+}
+
+func TestStampAgentSyncTimesRejectsMissingOrDuplicatePlaceholders(t *testing.T) {
+	sentAt := time.Date(2026, 1, 1, 12, 0, 0, 987654321, time.UTC)
+	sentinel, err := json.Marshal(syncTimeSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder := func(field string) string {
+		return `"` + field + `":` + string(sentinel)
+	}
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"missing both timestamp fields", []byte(`{"protocol":1}`)},
+		{"missing server_time field", []byte(`{"protocol":1,` + placeholder("server_sent_at") + `}`)},
+		{"missing server_sent_at field", []byte(`{"protocol":1,` + placeholder("server_time") + `}`)},
+		{"server_time is not a placeholder", []byte(`{"protocol":1,"server_time":"2026-01-01T00:00:00.000000000Z",` + placeholder("server_sent_at") + `}`)},
+		{"duplicate server_time placeholder", []byte(`{` + placeholder("server_time") + `,` + placeholder("server_time") + `,` + placeholder("server_sent_at") + `}`)},
+		{"duplicate server_sent_at placeholder", []byte(`{` + placeholder("server_time") + `,` + placeholder("server_sent_at") + `,` + placeholder("server_sent_at") + `}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := stampAgentSyncTimes(tc.body, sentAt)
+			if err == nil {
+				t.Fatalf("stampAgentSyncTimes succeeded for invalid body: %s", out)
+			}
+			if !errors.Is(err, errSyncTimePlaceholders) {
+				t.Fatalf("error = %v, want errSyncTimePlaceholders", err)
+			}
+			if out != nil {
+				t.Fatalf("output = %q, want nil on error", out)
+			}
+		})
+	}
+
+	body, err := encodeAgentSyncResponse(agentproto.SyncResponse{
+		Protocol: agentproto.ProtocolVersion, ConfigVersion: "cfg-v1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamped, err := stampAgentSyncTimes(body, sentAt)
+	if err != nil {
+		t.Fatalf("stampAgentSyncTimes: %v", err)
+	}
+	var resp agentproto.SyncResponse
+	if err := json.Unmarshal(stamped, &resp); err != nil {
+		t.Fatalf("stamped response is invalid JSON: %v", err)
+	}
+	if !resp.ServerTime.Equal(sentAt) || !resp.ServerSentAt.Equal(sentAt) {
+		t.Fatalf("stamped times = %v / %v, want %v", resp.ServerTime, resp.ServerSentAt, sentAt)
+	}
+	if bytes.Contains(stamped, []byte(syncTimeSentinel.Format(syncTimeLayout))) {
+		t.Fatal("stamped response still contains the sentinel")
 	}
 }
 
@@ -548,6 +686,41 @@ func TestHSTSOnlyFromLoopbackHTTPSProxy(t *testing.T) {
 			req.RemoteAddr = tc.remote
 			if tc.proto != "" {
 				req.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			got := rec.Header().Get("Strict-Transport-Security")
+			if tc.want && got != "max-age=31536000; includeSubDomains" {
+				t.Fatalf("HSTS = %q, want set", got)
+			}
+			if !tc.want && got != "" {
+				t.Fatalf("HSTS = %q, want empty", got)
+			}
+		})
+	}
+}
+
+func TestHSTSForwardedProtoMultipleHeaders(t *testing.T) {
+	s := newTestServer(testRuntime(), nil)
+	cases := []struct {
+		name    string
+		remote  string
+		headers []string
+		want    bool
+	}{
+		{name: "client http then proxy appends https", remote: "127.0.0.1:4000", headers: []string{"http", "https"}, want: true},
+		{name: "client https then proxy appends http", remote: "127.0.0.1:4000", headers: []string{"https", "http"}, want: false},
+		{name: "combined lines rightmost https", remote: "127.0.0.1:4000", headers: []string{"https", "http, https"}, want: true},
+		{name: "invalid rightmost entry", remote: "127.0.0.1:4000", headers: []string{"https", "bogus"}, want: false},
+		{name: "empty rightmost entry", remote: "127.0.0.1:4000", headers: []string{"https", ""}, want: false},
+		{name: "remote spoof with multiple headers", remote: "198.51.100.20:5555", headers: []string{"http", "https"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			req.RemoteAddr = tc.remote
+			for _, h := range tc.headers {
+				req.Header.Add("X-Forwarded-Proto", h)
 			}
 			rec := httptest.NewRecorder()
 			s.ServeHTTP(rec, req)

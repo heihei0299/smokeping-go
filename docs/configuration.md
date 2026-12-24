@@ -74,7 +74,7 @@ smokeping check --config /etc/smokeping/config.yaml
 - **`udping`，`mode: echo`**：发送带随机 nonce 的 UDP 载荷，只接受来源正确且载荷匹配 nonce 的回复。目标必须运行会回显数据的 UDP 服务；不回应数据的 UDP 服务不能用该模式测量延迟。
 - **`udping`，`mode: closed`**：发送 UDP 数据报，把 ICMP Port Unreachable 作为目标可达的测量结果。端口开放或 ICMP 被过滤时会超时；该模式目前只在 Linux 上通过校验。它测量的是路径/主机响应，不是开放服务延迟。
 
-主机名每轮在执行 RTT 计时前解析，缓存 TTL 为 60 秒（从解析成功时开始计时，同一 key 的并发未命中会合并为一次解析），并按轮次轮换该族的所有地址。IPv4-mapped IPv6 地址按 IPv4 处理。解析失败会记录为 100% 丢包、错误码 `dns`。权限不足、内部错误和关闭取消不会形成目标丢包数据点。
+主机名每轮在执行 RTT 计时前解析，缓存 TTL 为 60 秒（从解析成功时开始计时，同一 key 的并发未命中会合并为一次解析），并按轮次轮换该族的所有地址。IPv4-mapped IPv6 地址按 IPv4 处理。解析失败会记录为 100% 丢包、错误码 `dns`。权限不足、内部错误、关闭取消以及存在未尝试样本的不完整轮次不会形成目标丢包数据点。
 
 ## targets
 
@@ -116,7 +116,7 @@ Webhook 只接受 2xx 响应，不跟随重定向。请求体是告警事件 JSO
 | `username`, `password` | 可选；设置用户名时使用 SMTP PLAIN 认证。 |
 | `tls` | `starttls`（默认）、`tls`（隐式 TLS）或 `none`。使用 `starttls` 时服务器必须声明支持 STARTTLS。 |
 
-邮件为 UTF-8、`text/plain`、base64 正文。Webhook 与 SMTP 投递共享持久 outbox：首次失败后最多再尝试，累计最多 5 次，指数退避从 5 秒开始；达到上限后记录为永久失败并保留最近错误。进度和错误可在首页“最近通知投递”或 `/api/v1/notifications` 查看。
+邮件为 UTF-8、`text/plain`、base64 正文。Webhook 与 SMTP 投递共享持久 outbox：首次失败后最多再尝试，累计最多 5 次，指数退避从 5 秒开始；达到上限后记录为永久失败并保留最近错误。投递语义为 at-least-once：投递成功与状态落库之间发生崩溃或关停时可能重发，接收端应使用 `Idempotency-Key` / `Message-ID` 等幂等键去重。进度和错误可在首页“最近通知投递”或 `/api/v1/notifications` 查看。
 
 SMTP `username` 非空时使用 PLAIN 认证。Go 标准库只允许在 TLS 连接或 `localhost` 上使用该认证方式，因此远程 SMTP 服务器应配置 `tls: starttls` 或 `tls: tls`。
 
@@ -150,7 +150,7 @@ alerts:
 
 条件字段为 `loss_pct`、`rtt_median_ms`、`rtt_avg_ms`、`rtt_max_ms`、`rtt_stddev_ms`；操作符为 `gt`、`gte`、`lt`、`lte`、`eq`、`ne`。如果当前轮次缺少规则引用的指标（例如 100% 丢包时没有 RTT），规则保持原状态并跳过，不把缺失数据当作恢复。
 
-告警只根据新鲜窗口内新写入的原始轮次推进。迟到数据仍会入图和更新查询结果，但不改变告警状态，也不发送通知。状态转换和待发通知在同一个数据库事务中保存；正常恢复会发送 `resolved` 事件，`repeat` 只在告警仍持续时重发 `firing`。
+只有入队时处于新鲜窗口内的新写入原始轮次会进入告警队列；已入队轮次的失败重试和启动补偿不会因后续变旧被丢弃。迟到数据仍会入图和更新查询结果，但不改变告警状态，也不发送通知。状态转换和待发通知在同一个数据库事务中保存；正常恢复会发送 `resolved` 事件，`repeat` 只在告警仍持续时重发 `firing`。
 
 ## agents 与 agent
 
@@ -188,7 +188,7 @@ agent:
 
 agent 只主动连接中心，不需要开放入站端口。本地 spool 最多保留最新 10000 条已完成轮次；结果在服务器返回有效同步响应后才删除，重复上传由服务器按 `(series_key, scheduled_at)` 去重。agent 使用同步响应中的服务端接收/发送时间戳（NTP 四时间戳风格）校准调度时间线，旧服务端缺少新字段时回退旧算法。中心下发的只有探测配置，不包含通知器密码或其他 agent 的 token。
 
-同机回环反向代理部署时，代理应覆盖或追加 `X-Forwarded-For`，使最右项为真实客户端地址；终止 TLS 的代理还应设置 `X-Forwarded-Proto: https`。服务端仅在请求来自回环代理时使用这些头，并将它们用于按 IP 限流和 HSTS 判断。
+同机回环反向代理部署时，代理应覆盖或追加 `X-Forwarded-For`，使最右项为真实客户端地址；终止 TLS 的代理还应设置 `X-Forwarded-Proto: https`。多条同名 header 会合并后取最右值，服务端不信任 `X-Real-IP`；这些头仅在请求来自回环代理时使用，并用于按 IP 限流和 HSTS 判断。代理缺少有效转发头时会在 agent 同步路径告警一次。
 
 ## 重载
 

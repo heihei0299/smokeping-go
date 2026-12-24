@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -24,11 +25,15 @@ var (
 	errUnsupportedContentType = errors.New("Content-Type must be application/json")
 	errSyncBodyTooLarge       = errors.New("request body is too large")
 	errTooManySyncResults     = errors.New("too many results in one sync")
+	errSyncTimePlaceholders   = errors.New("agent sync response timestamp placeholders are invalid")
 )
 
 func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	// Capture arrival time before decoding and database work so ServerTime is
 	// a usable clock sample rather than a processing-completion timestamp.
+	// This remains the handler's arrival sample: queueing before the handler
+	// and kernel socket write latency after ServerSentAt cannot be observed
+	// here and remain known residual bias in the four-timestamp NTP estimate.
 	receivedAt := time.Now().UTC()
 	rt, ok := s.withRuntime(w)
 	if !ok {
@@ -38,7 +43,8 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusForbidden, "agent API requires HTTPS or an explicit server.allow_insecure_agents setting")
 		return
 	}
-	identity := s.clientIdentity(r)
+	identity := clientIdentityFor(r)
+	s.noteLoopbackProxy(r, identity)
 	ipKey := "ip:" + identity.key
 	if allowed, wait := s.agentIPLimit.allow(ipKey); !allowed {
 		w.Header().Set("Retry-After", retryAfterSeconds(wait))
@@ -148,7 +154,15 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
 		return
 	}
-	body = stampAgentSyncTimes(body, time.Now().UTC())
+	// ServerSentAt is sampled after serialization and immediately before the
+	// response headers are written. Network/socket flush time after this
+	// sample is not modeled and is a known residual in the NTP offset estimate.
+	body, err = stampAgentSyncTimes(body, time.Now().UTC())
+	if err != nil {
+		s.deps.Logger.Error("stamp agent sync", "agent", agentID, "err", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
@@ -169,29 +183,52 @@ func encodeAgentSyncResponse(resp agentproto.SyncResponse) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func stampAgentSyncTimes(body []byte, sentAt time.Time) []byte {
+func stampAgentSyncTimes(body []byte, sentAt time.Time) ([]byte, error) {
 	sentinel, err := json.Marshal(syncTimeSentinel)
 	if err != nil {
-		return body
+		return nil, fmt.Errorf("%w: encode sentinel: %v", errSyncTimePlaceholders, err)
 	}
 	stamp, err := json.Marshal(sentAt.UTC().Format(syncTimeLayout))
 	if err != nil {
-		return body
+		return nil, fmt.Errorf("%w: encode timestamp: %v", errSyncTimePlaceholders, err)
 	}
+	type placeholder struct {
+		field   string
+		needle  []byte
+		replace []byte
+	}
+	placeholders := make([]placeholder, 0, 2)
 	for _, field := range []string{"server_time", "server_sent_at"} {
-		needle := make([]byte, 0, len(field)+len(sentinel)+4)
-		needle = append(needle, '"')
-		needle = append(needle, field...)
-		needle = append(needle, '"', ':')
-		needle = append(needle, sentinel...)
-		repl := make([]byte, 0, len(field)+len(stamp)+4)
-		repl = append(repl, '"')
-		repl = append(repl, field...)
-		repl = append(repl, '"', ':')
-		repl = append(repl, stamp...)
-		body = bytes.ReplaceAll(body, needle, repl)
+		placeholders = append(placeholders, placeholder{
+			field:   field,
+			needle:  []byte(`"` + field + `":` + string(sentinel)),
+			replace: []byte(`"` + field + `":` + string(stamp)),
+		})
 	}
-	return body
+	for _, p := range placeholders {
+		if count := bytes.Count(body, p.needle); count != 1 {
+			return nil, fmt.Errorf("%w: field %s placeholder appears %d times, want exactly 1",
+				errSyncTimePlaceholders, p.field, count)
+		}
+	}
+	out := body
+	for _, p := range placeholders {
+		replaced := bytes.Replace(out, p.needle, p.replace, 1)
+		if bytes.Equal(replaced, out) {
+			return nil, fmt.Errorf("%w: field %s was not replaced", errSyncTimePlaceholders, p.field)
+		}
+		out = replaced
+	}
+	for _, p := range placeholders {
+		if bytes.Contains(out, p.needle) {
+			return nil, fmt.Errorf("%w: field %s placeholder remains after stamping", errSyncTimePlaceholders, p.field)
+		}
+		if count := bytes.Count(out, p.replace); count != 1 {
+			return nil, fmt.Errorf("%w: field %s stamped timestamp appears %d times, want exactly 1",
+				errSyncTimePlaceholders, p.field, count)
+		}
+	}
+	return out, nil
 }
 
 // decodeSyncRequest bounds the body, requires JSON, and counts the results

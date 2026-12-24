@@ -41,6 +41,13 @@ type pendingFailure struct {
 	errMsg   string
 }
 
+// pendingFailure and pendingRetry are process-local records used only to retry
+// an outbox state transition after a delivery outcome has already been decided.
+// They are not persisted. Delivery is therefore at-least-once: a crash or
+// restart between an external send and the committed outbox update can resend
+// the notification, and losing these records also loses the in-memory retry
+// attempts/backoff metadata. Receivers should use the stable dedupe key for
+// idempotency; this package does not provide exactly-once delivery.
 type pendingRetry struct {
 	attempts int
 	next     time.Time
@@ -57,8 +64,11 @@ type Dispatcher struct {
 	maxAttempts int
 	backoff     time.Duration
 
-	mu               sync.Mutex
-	now              func() time.Time
+	mu  sync.Mutex
+	now func() time.Time
+	// These maps prevent resending within this process while an outbox state
+	// write is retried. See pendingRetry for the at-least-once boundary around
+	// crashes and restarts.
 	deliveredPending map[int64]time.Time
 	failedPending    map[int64]pendingFailure
 	retryPending     map[int64]pendingRetry
@@ -135,6 +145,15 @@ func (d *Dispatcher) Run(ctx context.Context) {
 		}
 		processed, err := d.pass(ctx)
 		if err != nil && ctx.Err() == nil {
+			if processed > 0 {
+				// Other entries advanced even though at least one row's state
+				// write failed. Rescan immediately so that one bad row does not
+				// stall the rest; if the bad row is still due and nothing else
+				// can progress, the next pass falls into the bounded backoff.
+				d.logger.Error("notification outbox pass partially failed", "err", err)
+				retryDelay = time.Second
+				continue
+			}
 			d.logger.Error("notification outbox pass failed", "err", err, "retry_in", retryDelay)
 			if !timer.Stop() {
 				select {
@@ -152,6 +171,7 @@ func (d *Dispatcher) Run(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-d.wake:
 			case <-timer.C:
 			}
 			continue
@@ -183,6 +203,7 @@ func (d *Dispatcher) pass(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	processed := 0
+	var firstErr error
 	for _, e := range entries {
 		if ctx.Err() != nil {
 			return processed, ctx.Err()
@@ -191,11 +212,21 @@ func (d *Dispatcher) pass(ctx context.Context) (int, error) {
 			if ctx.Err() != nil {
 				return processed, ctx.Err()
 			}
-			return processed, fmt.Errorf("outbox entry %d: %w", e.ID, err)
+			// A failure to record one row's state (for example after the
+			// external send already happened) must not block the remaining
+			// due entries in this batch. pendingDelivered/pendingFailed/
+			// pendingRetry keep that row from being resent; the next pass
+			// retries only its state transition. Report the first error after
+			// the batch so Run still applies its retry backoff when no work
+			// can progress.
+			if firstErr == nil {
+				firstErr = fmt.Errorf("outbox entry %d: %w", e.ID, err)
+			}
+			continue
 		}
 		processed++
 	}
-	return processed, nil
+	return processed, firstErr
 }
 
 func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) error {

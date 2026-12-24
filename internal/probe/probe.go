@@ -139,7 +139,16 @@ func contextSampleResult(ctx context.Context) sampleResult {
 
 func collectOutcome(results []sampleResult, infra bool, resolved string) model.Outcome {
 	out := model.Outcome{ResolvedAddr: resolved}
-	if infra {
+	attempted := 0
+	unattempted := 0
+	for _, r := range results {
+		if r.attempted {
+			attempted++
+		} else {
+			unattempted++
+		}
+	}
+	if infra && !(attempted > 0 && unattempted > 0) {
 		out.Infra = true
 		for _, r := range results {
 			if r.infra || r.errCode == "canceled" {
@@ -155,14 +164,7 @@ func collectOutcome(results []sampleResult, infra bool, resolved string) model.O
 		}
 		return out
 	}
-	anyAttempted := false
-	for _, r := range results {
-		if r.attempted {
-			anyAttempted = true
-			break
-		}
-	}
-	if !anyAttempted {
+	if attempted == 0 {
 		// No sample entered its probe function (for example because the
 		// round deadline expired first). Report this explicitly as an
 		// infrastructure failure so callers cannot mistake the empty
@@ -200,6 +202,32 @@ func collectOutcome(results []sampleResult, infra bool, resolved string) model.O
 				out.Error = "unreachable"
 			}
 		}
+	}
+	if unattempted > 0 {
+		// Some samples ran and some never entered their probe function (for
+		// example because the round deadline expired partway through). The
+		// round is incomplete: keep only actual attempts/counts, but mark it
+		// as infrastructure so the unattempted samples are not mistaken for
+		// target packet loss or a successful round.
+		out.Infra = true
+		out.Error = ""
+		out.ErrorDetail = fmt.Sprintf("incomplete round: %d of %d samples not attempted", unattempted, len(results))
+		for _, r := range results {
+			if r.attempted {
+				continue
+			}
+			if r.errCode != "" {
+				out.Error = r.errCode
+			}
+			if r.detail != "" {
+				out.ErrorDetail += ": " + r.detail
+			}
+			break
+		}
+		if out.Error == "" {
+			out.Error = "incomplete"
+		}
+		return out
 	}
 	if out.Error == "" && out.Received < out.Sent {
 		out.Error = model.ErrorTimeout

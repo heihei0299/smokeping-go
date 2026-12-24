@@ -69,7 +69,7 @@ kill -HUP "$(pidof smokeping)"
 (samples - 1) * spacing + timeout + timeout + min(interval / 10, 2s) <= interval
 ```
 
-公式中的第二个 `timeout` 是每轮解析主机名的超时上限，`min(interval / 10, 2s)` 是调度器确定性 jitter 的最大延迟。DNS 在 RTT 计时窗口外解析，使用 60 秒缓存并在可用地址间轮换。解析失败记录为 100% 丢包和 `dns` 错误。权限不足、资源耗尽、内部错误和取消只记为采集器基础设施故障，不形成目标丢包数据点。
+公式中的第二个 `timeout` 是每轮解析主机名的超时上限，`min(interval / 10, 2s)` 是调度器确定性 jitter 的最大延迟。DNS 在 RTT 计时窗口外解析，使用 60 秒缓存并在可用地址间轮换。解析失败记录为 100% 丢包和 `dns` 错误。权限不足、资源耗尽、内部错误、取消以及存在未尝试样本的不完整轮次只记为采集器基础设施故障，不形成目标丢包数据点。
 
 UDP 示例：
 
@@ -123,9 +123,9 @@ alerts:
     notify: [ops-webhook]
 ```
 
-所有条件同时满足才算失败。缺少规则引用的指标时保持原状态；只有新鲜窗口内的新轮次才推进告警。状态转换与通知 outbox 在同一事务写入。Webhook 请求体为事件 JSON；配置 `secret` 后发送 `X-SmokePing-Signature: sha256=<hmac>`。SMTP 支持 `starttls`、隐式 `tls` 和 `none`。
+所有条件同时满足才算失败。缺少规则引用的指标时保持原状态；只有入队时处于新鲜窗口内的新轮次才进入告警队列，已入队轮次的失败重试和启动补偿不会因后续变旧被丢弃。状态转换与通知 outbox 在同一事务写入。Webhook 请求体为事件 JSON；配置 `secret` 后发送 `X-SmokePing-Signature: sha256=<hmac>`。SMTP 支持 `starttls`、隐式 `tls` 和 `none`。
 
-投递失败会指数退避重试，累计最多 5 次；永久失败保留最近错误。首页“最近通知投递”和 `/api/v1/notifications` 显示待发送、已发送和永久失败状态。详细规则、字段和限制见 [配置参考](docs/configuration.md#alerts)。
+投递失败会指数退避重试，累计最多 5 次；永久失败保留最近错误。投递语义为 at-least-once：投递成功与状态落库之间发生崩溃或关停时可能重发，接收端应使用幂等键去重。首页“最近通知投递”和 `/api/v1/notifications` 显示待发送、已发送和永久失败状态。详细规则、字段和限制见 [配置参考](docs/configuration.md#alerts)。
 
 ## 分布式 agent
 
@@ -166,7 +166,7 @@ agent 同步接口：`POST /api/v1/agent/sync`，Bearer token 认证，协议版
 
 ## Web、API 与指标
 
-界面为只读；不提供在浏览器中编辑配置、触发探测或管理用户的功能。默认只监听 `127.0.0.1:8080`。若需跨主机访问，请放在带认证和 TLS 的反向代理后。同机回环代理应覆盖或追加 `X-Forwarded-For`（最右项为真实客户端），终止 TLS 时设置 `X-Forwarded-Proto: https`；这些头只在请求来自回环代理时被信任。
+界面为只读；不提供在浏览器中编辑配置、触发探测或管理用户的功能。默认只监听 `127.0.0.1:8080`。若需跨主机访问，请放在带认证和 TLS 的反向代理后。同机回环代理应覆盖或追加 `X-Forwarded-For`（最右项为真实客户端），终止 TLS 时设置 `X-Forwarded-Proto: https`；多条同名 header 会合并后取最右值，不信任 `X-Real-IP`，这些头只在请求来自回环代理时被信任。代理缺少有效转发头时会在 agent 同步路径告警一次。
 
 | 路径 | 说明 |
 |---|---|
