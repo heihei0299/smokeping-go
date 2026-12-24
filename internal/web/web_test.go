@@ -572,6 +572,73 @@ func TestAgentSyncLargeConfigStampsAfterEncoding(t *testing.T) {
 	}
 }
 
+func TestAgentSyncResponseProcessingFailuresReturnFixed500AndReleaseSlot(t *testing.T) {
+	const token = "edge1-token-1234567890-abcdef"
+	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
+	auth := "Bearer " + token
+	cases := []struct {
+		name  string
+		seam  func(s *Server, called *bool)
+		label string
+	}{
+		{
+			name: "encode failure",
+			seam: func(s *Server, called *bool) {
+				s.encodeAgentSyncFn = func(agentproto.SyncResponse) ([]byte, error) {
+					*called = true
+					return []byte(`{"partial":`), errors.New("encode boom")
+				}
+			},
+			label: "encode",
+		},
+		{
+			name: "stamp failure",
+			seam: func(s *Server, called *bool) {
+				s.stampAgentSyncFn = func([]byte, time.Time) ([]byte, error) {
+					*called = true
+					return []byte(`{"partial":`), errors.New("stamp boom")
+				}
+			},
+			label: "stamp",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := agentRuntime(token)
+			s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+				return agentproto.SyncResponse{ConfigVersion: "cfg-v1"}, nil
+			})
+			s.syncSem = make(chan struct{}, 1)
+			called := false
+			tc.seam(s, &called)
+
+			rec := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", auth, false)
+			if !called {
+				t.Fatalf("%s seam was not called", tc.label)
+			}
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+				t.Fatalf("Content-Type = %q, want application/json; charset=utf-8", got)
+			}
+			if got := rec.Body.String(); got != "{\"error\":\"failed to process agent sync\"}\n" {
+				t.Fatalf("body = %q, want fixed error without partial response data", got)
+			}
+			if len(s.syncSem) != 0 {
+				t.Fatalf("sync semaphore still held after %s failure: len=%d", tc.label, len(s.syncSem))
+			}
+
+			s.encodeAgentSyncFn = nil
+			s.stampAgentSyncFn = nil
+			next := doRequest(s, http.MethodPost, "/api/v1/agent/sync", body, "application/json", auth, false)
+			if next.Code != http.StatusOK {
+				t.Fatalf("follow-up sync status = %d, want 200; body=%s", next.Code, next.Body.String())
+			}
+		})
+	}
+}
+
 func TestStampAgentSyncTimesRejectsMissingOrDuplicatePlaceholders(t *testing.T) {
 	sentAt := time.Date(2026, 1, 1, 12, 0, 0, 987654321, time.UTC)
 	sentinel, err := json.Marshal(syncTimeSentinel)

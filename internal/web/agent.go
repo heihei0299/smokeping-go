@@ -148,7 +148,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	// Encode the full response (including a large assignment list) before
 	// sampling the send timestamp. Serialization time must not bias the
 	// four-timestamp clock estimate reported to the agent.
-	body, err := encodeAgentSyncResponse(resp)
+	body, err := s.encodeAgentSync(resp)
 	if err != nil {
 		s.deps.Logger.Error("encode agent sync", "agent", agentID, "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
@@ -157,7 +157,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	// ServerSentAt is sampled after serialization and immediately before the
 	// response headers are written. Network/socket flush time after this
 	// sample is not modeled and is a known residual in the NTP offset estimate.
-	body, err = stampAgentSyncTimes(body, time.Now().UTC())
+	body, err = s.stampAgentSync(body, time.Now().UTC())
 	if err != nil {
 		s.deps.Logger.Error("stamp agent sync", "agent", agentID, "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
@@ -166,6 +166,20 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func (s *Server) encodeAgentSync(resp agentproto.SyncResponse) ([]byte, error) {
+	if s.encodeAgentSyncFn != nil {
+		return s.encodeAgentSyncFn(resp)
+	}
+	return encodeAgentSyncResponse(resp)
+}
+
+func (s *Server) stampAgentSync(body []byte, sentAt time.Time) ([]byte, error) {
+	if s.stampAgentSyncFn != nil {
+		return s.stampAgentSyncFn(body, sentAt)
+	}
+	return stampAgentSyncTimes(body, sentAt)
 }
 
 // encodeAgentSyncResponse pre-encodes the response with fixed-width timestamp

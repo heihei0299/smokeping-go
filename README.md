@@ -197,10 +197,11 @@ TLS 和请求头安全：页面默认带 CSP、`X-Content-Type-Options`、`X-Fra
 CGO_ENABLED=0 go build -o bin/smokeping ./cmd/smokeping
 go test ./...
 go test -race ./...
+go test -count=1 ./e2e
 go test ./internal/storage -run '^$' -bench .
 ```
 
-测试覆盖配置校验、三种原生探测的回环测试、调度/关闭/重载、SQLite 聚合与保留期、告警状态机、Webhook/SMTP 投递、HTTP/API、agent 端到端同步和 spool 持久化。需要 ICMP/权限的用例在环境不允许时会跳过并说明原因。
+测试覆盖配置校验、三种原生探测的回环测试、调度/关闭/重载、SQLite 聚合与保留期、告警状态机、Webhook/SMTP 投递、HTTP/API、agent 端到端同步和 spool 持久化。`e2e/` 会构建真实 CLI 二进制，启动服务端、远程 agent、本地 TCP/UDP 目标与 Webhook 接收器，验证探测入库、时序查询、告警通知、热重载和优雅停止；`-short` 模式会跳过该测试。需要 ICMP/权限的用例在环境不允许时会跳过并说明原因。
 
 ## 目录结构
 
@@ -218,6 +219,7 @@ internal/agent/         远程 agent 轮询、spool 和调度
 internal/agentproto/    agent JSON 协议
 internal/web/           模板、静态资源、API、指标
 internal/server/        进程装配、HTTP 服务、重载、生命周期
+e2e/                    真实二进制端到端测试
 examples/               服务端和 agent 示例配置
 docs/                   配置参考
 packaging/              systemd 单元示例

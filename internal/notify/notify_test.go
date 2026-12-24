@@ -2,6 +2,7 @@ package notify
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -831,5 +833,238 @@ func TestConsecutiveRetryStateWriteFailuresDoNotResendOrBlockOtherEntries(t *tes
 	if attempts != 1 || nextUnix != wantNext.Unix() {
 		t.Fatalf("recovered outbox attempts=%d next=%v, want attempts=1 next=%v",
 			attempts, time.Unix(nextUnix, 0).UTC(), wantNext)
+	}
+}
+
+type manualRunTimer struct {
+	c      chan time.Time
+	resets chan time.Duration
+}
+
+func (t *manualRunTimer) C() <-chan time.Time { return t.c }
+
+func (t *manualRunTimer) Stop() bool { return true }
+
+func (t *manualRunTimer) Reset(delay time.Duration) bool {
+	t.resets <- delay
+	return true
+}
+
+func (t *manualRunTimer) fire() {
+	t.c <- time.Now()
+}
+
+func newManualRunTimer() *manualRunTimer {
+	return &manualRunTimer{
+		c:      make(chan time.Time, 1),
+		resets: make(chan time.Duration, 64),
+	}
+}
+
+func startRun(t *testing.T, d *Dispatcher) (context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("Dispatcher.Run did not exit after context cancellation")
+		}
+	})
+	return cancel, done
+}
+
+func waitTimerReset(t *testing.T, timer *manualRunTimer) time.Duration {
+	t.Helper()
+	select {
+	case delay := <-timer.resets:
+		return delay
+	case <-time.After(time.Second):
+		t.Fatal("Dispatcher.Run did not wait on its timer")
+		return 0
+	}
+}
+
+func TestRunRescansImmediatelyAfterPartialFailure(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := base.Add(2 * time.Second)
+	s := notifyStore(t)
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"first"}`)
+	enqueue(t, s, base.Add(time.Second), "hook", `{"event":"firing","rule":"loss","text":"second"}`)
+	entries := pendingAt(t, s, now)
+	if len(entries) != 2 {
+		t.Fatalf("want two pending entries, got %d", len(entries))
+	}
+	failingID := entries[1].ID
+	if _, err := s.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER fail_second_outbox_update BEFORE UPDATE ON outbox
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'update failed'); END;`, failingID)); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	conf := map[string]config.Notifier{
+		"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
+	}
+	d := New(s, func() map[string]config.Notifier { return conf }, logger)
+	d.SetClock(func() time.Time { return now })
+	var calls atomic.Int32
+	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+		calls.Add(1)
+		return nil
+	}
+	timer := newManualRunTimer()
+	d.newTimer = func(time.Duration) runTimer { return timer }
+
+	cancel, done := startRun(t, d)
+	delay := waitTimerReset(t, timer)
+	if delay != runRetryInitial {
+		t.Fatalf("treating partial failure as no progress: retry delay = %v, want %v", delay, runRetryInitial)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("delivery calls before backoff = %d, want 2", calls.Load())
+	}
+	if delivered, failed := d.Stats(); delivered != 1 || failed != 0 {
+		t.Fatalf("stats before backoff delivered=%d failed=%d, want 1/0", delivered, failed)
+	}
+	remaining := pendingAt(t, s, now)
+	if len(remaining) != 1 || remaining[0].ID != failingID || remaining[0].Attempts != 0 {
+		t.Fatalf("pending after partial failure = %+v, want only failing id %d", remaining, failingID)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Dispatcher.Run did not exit after cancellation")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("state-write retry resent a notification: calls = %d", calls.Load())
+	}
+	if !strings.Contains(logs.String(), "notification outbox pass partially failed") ||
+		!strings.Contains(logs.String(), "notification outbox pass failed") {
+		t.Fatalf("Run did not rescan immediately after partial progress then enter backoff: %s", logs.String())
+	}
+}
+
+func TestRunBackoffIsBoundedAndCapped(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := notifyStore(t)
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
+	entries := pendingAt(t, s, base)
+	if len(entries) != 1 {
+		t.Fatalf("want one pending entry, got %d", len(entries))
+	}
+	if _, err := s.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER fail_delivered_update BEFORE UPDATE ON outbox
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'update failed'); END;`, entries[0].ID)); err != nil {
+		t.Fatal(err)
+	}
+	d := New(s, func() map[string]config.Notifier {
+		return map[string]config.Notifier{
+			"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
+		}
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.SetClock(func() time.Time { return base })
+	var calls atomic.Int32
+	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+		calls.Add(1)
+		return nil
+	}
+	timer := newManualRunTimer()
+	d.newTimer = func(time.Duration) runTimer { return timer }
+
+	cancel, done := startRun(t, d)
+	wantDelays := []time.Duration{
+		runRetryInitial,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		runRetryMax,
+		runRetryMax,
+	}
+	for i, want := range wantDelays {
+		got := waitTimerReset(t, timer)
+		if got != want {
+			t.Fatalf("backoff reset %d = %v, want %v", i, got, want)
+		}
+		if i < len(wantDelays)-1 {
+			timer.fire()
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("repeated state-write retries resent notification: calls = %d", calls.Load())
+	}
+	if delivered, failed := d.Stats(); delivered != 0 || failed != 0 {
+		t.Fatalf("stats before recovery delivered=%d failed=%d, want 0/0", delivered, failed)
+	}
+	if remaining := pendingAt(t, s, base); len(remaining) != 1 || remaining[0].Attempts != 0 {
+		t.Fatalf("pending outbox changed despite failed state writes: %+v", remaining)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Dispatcher.Run did not exit while waiting for backoff")
+	}
+}
+
+func TestRunWakeTriggersImmediateScan(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := notifyStore(t)
+	d := New(s, func() map[string]config.Notifier {
+		return map[string]config.Notifier{
+			"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
+		}
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.SetClock(func() time.Time { return base.Add(2 * time.Second) })
+	delivered := make(chan struct{}, 1)
+	var calls atomic.Int32
+	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+		calls.Add(1)
+		delivered <- struct{}{}
+		return nil
+	}
+	timer := newManualRunTimer()
+	d.newTimer = func(time.Duration) runTimer { return timer }
+
+	cancel, done := startRun(t, d)
+	if delay := waitTimerReset(t, timer); delay != runScanInterval {
+		t.Fatalf("initial idle scan interval = %v, want %v", delay, runScanInterval)
+	}
+	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
+	d.Wake()
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("Wake did not trigger an immediate scan")
+	}
+	if delay := waitTimerReset(t, timer); delay != runScanInterval {
+		t.Fatalf("post-progress scan interval = %v, want %v", delay, runScanInterval)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("delivery calls = %d, want 1", calls.Load())
+	}
+	if delivered, failed := d.Stats(); delivered != 1 || failed != 0 {
+		t.Fatalf("stats delivered=%d failed=%d, want 1/0", delivered, failed)
+	}
+	if remaining := pendingAt(t, s, base.Add(time.Hour)); len(remaining) != 0 {
+		t.Fatalf("woken entry still pending: %+v", remaining)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Dispatcher.Run did not exit after cancellation")
 	}
 }

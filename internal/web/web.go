@@ -82,6 +82,11 @@ type Server struct {
 	authMu     sync.Mutex
 	authRT     *config.Runtime
 	authTokens []agentTokenEntry
+
+	// Test seams for agent sync response encoding and timestamp stamping.
+	// Nil uses the real helpers.
+	encodeAgentSyncFn func(agentproto.SyncResponse) ([]byte, error)
+	stampAgentSyncFn  func([]byte, time.Time) ([]byte, error)
 }
 
 //go:embed templates/*.html static/*

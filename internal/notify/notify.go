@@ -34,7 +34,26 @@ const (
 	defaultBackoff     = 5 * time.Second
 	maxBackoff         = 10 * time.Minute
 	stateCommitTimeout = 5 * time.Second
+	runScanInterval    = time.Second
+	runRetryInitial    = time.Second
+	runRetryMax        = 30 * time.Second
 )
+
+type runTimer interface {
+	C() <-chan time.Time
+	Stop() bool
+	Reset(time.Duration) bool
+}
+
+type realRunTimer struct {
+	*time.Timer
+}
+
+func (t realRunTimer) C() <-chan time.Time { return t.Timer.C }
+
+func newRunTimer(delay time.Duration) runTimer {
+	return realRunTimer{Timer: time.NewTimer(delay)}
+}
 
 type pendingFailure struct {
 	attempts int
@@ -64,8 +83,9 @@ type Dispatcher struct {
 	maxAttempts int
 	backoff     time.Duration
 
-	mu  sync.Mutex
-	now func() time.Time
+	mu       sync.Mutex
+	now      func() time.Time
+	newTimer func(time.Duration) runTimer
 	// These maps prevent resending within this process while an outbox state
 	// write is retried. See pendingRetry for the at-least-once boundary around
 	// crashes and restarts.
@@ -89,6 +109,7 @@ func New(store *storage.Store, conf func() map[string]config.Notifier, logger *s
 		wake: make(chan struct{}, 1), maxAttempts: defaultMaxAttempts,
 		backoff:          defaultBackoff,
 		now:              func() time.Time { return time.Now().UTC() },
+		newTimer:         newRunTimer,
 		deliveredPending: make(map[int64]time.Time),
 		failedPending:    make(map[int64]pendingFailure),
 		retryPending:     make(map[int64]pendingRetry),
@@ -134,11 +155,18 @@ func (d *Dispatcher) currentTime() time.Time {
 	return d.now().UTC()
 }
 
+func (d *Dispatcher) makeRunTimer(delay time.Duration) runTimer {
+	if d.newTimer != nil {
+		return d.newTimer(delay)
+	}
+	return newRunTimer(delay)
+}
+
 // Run blocks until ctx is cancelled.
 func (d *Dispatcher) Run(ctx context.Context) {
-	timer := time.NewTimer(time.Second)
+	timer := d.makeRunTimer(runScanInterval)
 	defer timer.Stop()
-	retryDelay := time.Second
+	retryDelay := runRetryInitial
 	for {
 		if ctx.Err() != nil {
 			return
@@ -151,48 +179,48 @@ func (d *Dispatcher) Run(ctx context.Context) {
 				// stall the rest; if the bad row is still due and nothing else
 				// can progress, the next pass falls into the bounded backoff.
 				d.logger.Error("notification outbox pass partially failed", "err", err)
-				retryDelay = time.Second
+				retryDelay = runRetryInitial
 				continue
 			}
 			d.logger.Error("notification outbox pass failed", "err", err, "retry_in", retryDelay)
 			if !timer.Stop() {
 				select {
-				case <-timer.C:
+				case <-timer.C():
 				default:
 				}
 			}
 			timer.Reset(retryDelay)
-			if retryDelay < 30*time.Second {
+			if retryDelay < runRetryMax {
 				retryDelay *= 2
-				if retryDelay > 30*time.Second {
-					retryDelay = 30 * time.Second
+				if retryDelay > runRetryMax {
+					retryDelay = runRetryMax
 				}
 			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-d.wake:
-			case <-timer.C:
+			case <-timer.C():
 			}
 			continue
 		}
-		retryDelay = time.Second
+		retryDelay = runRetryInitial
 		if processed > 0 && ctx.Err() == nil {
 			// There may be more due entries.
 			continue
 		}
 		if !timer.Stop() {
 			select {
-			case <-timer.C:
+			case <-timer.C():
 			default:
 			}
 		}
-		timer.Reset(time.Second)
+		timer.Reset(runScanInterval)
 		select {
 		case <-ctx.Done():
 			return
 		case <-d.wake:
-		case <-timer.C:
+		case <-timer.C():
 		}
 	}
 }
