@@ -134,7 +134,7 @@
 - `av md`、`av ls` 是查询桶值的算术平均（每个有数据的桶权重相同），不是 RRDtool 按时间加权/`AVERAGE` CF 的结果。
 - detail 图例的 `sd` 是查询步长下中位值序列的总体标准差；查询步长变化会影响该数值，和上游 `get_stddev` 对 RRD 数据源的取数不完全一致。
 - detail 丢包分档使用 `loss_pct × 当前 samples / 100` 还原平均丢包个数；历史轮次的样本数与当前探测配置不同时会有近似误差。`/api/v1/graph` 与 `/api/v1/series` 的 `samples`/`interval_seconds` 取当前探测 assignment；已下线系列没有当前配置（`samples=0`），前端先用 `smoke_us` 数组长度推断，推断不到才按 `samples=5` 近似；probe 行中的 interval 同样来自当前 assignment。
-- 原版基于 RRDtool 的 AVERAGE/MAX/MIN/LAST 聚合；Go 版聚合表保留 min/max/加权平均/中位/标准差，查询时按所选步长合并，桶的对齐与步长选择由 API 决定。
+- 原版基于 RRDtool 的 AVERAGE/MAX/MIN/LAST 聚合；Go 版聚合表保留 min/max/加权平均/中位/标准差，查询时按所选步长合并，桶的对齐与步长选择由 API 决定。未显式指定 `step` 时，自动步长会对齐所选系列探测间隔的最小公倍数与存储聚合粒度，使每个查询桶都包含整数个探测轮次，避免 `step < interval` 时规则空桶被前端误判为数据缺口。
 - 从更早 schema 升级的 5 分钟/1 小时聚合桶可能没有标准差（`stddev_known=0`）：查询返回 `null`，不会显示为 0，也不参与 `av sd`/`am/as`；旧桶在增量合并时仍保持未知，直到全量重建。
 - 旧轮次（`pings_us` 为 NULL）没有逐样本数据；旧聚合桶行（`rank_known=0`）不贡献 smoke，但其它聚合仍参与，混合新旧行时新行仍可产生 smoke；升级只影响新数据。
 - uptime 来自 Go 版按系列记录的规范地址集合变更，而不是原版的 `<rrd>.adr` 文件。首次观测即记为基线，因此地址从未变化时 uptime 从首次观测起持续增长（不是未知）；首次观测之前的点为未知。上游整轮全丢包后删除 `.adr` 使下次恢复重新计时，本项目不实现（已接受差异）；旧 agent 无 `resolved_set` 时按单地址轮转比较（限制见 §5）。

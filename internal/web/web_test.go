@@ -1071,6 +1071,48 @@ func TestAutoStepAlignsWithStorageSourceAndStepRules(t *testing.T) {
 	}
 }
 
+func TestAutoStepAlignsToProbeCadence(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := config.StorageConfig{
+		Raw:      48 * time.Hour,
+		Rollup5m: 30 * 24 * time.Hour,
+		Rollup1h: 365 * 24 * time.Hour,
+	}
+	cases := []struct {
+		from     time.Time
+		cadence  time.Duration
+		wantStep time.Duration
+	}{
+		{from: now.Add(-3 * time.Hour), cadence: 20 * time.Second, wantStep: 20 * time.Second},
+		{from: now.Add(-6 * time.Hour), cadence: 20 * time.Second, wantStep: 40 * time.Second},
+		{from: now.Add(-24 * time.Hour), cadence: 20 * time.Second, wantStep: 160 * time.Second},
+		{from: now.Add(-30 * 24 * time.Hour), cadence: 20 * time.Second, wantStep: 2 * time.Hour},
+		{from: now.Add(-365 * 24 * time.Hour), cadence: 20 * time.Second, wantStep: 54000 * time.Second},
+		{from: now.Add(-3 * time.Hour), cadence: time.Minute, wantStep: time.Minute},
+	}
+	for _, tc := range cases {
+		got := autoStepWithCadence(st, tc.from, now, now, tc.cadence)
+		if got != tc.wantStep {
+			t.Fatalf("step for from=%v cadence=%v = %v, want %v", now.Sub(tc.from), tc.cadence, got, tc.wantStep)
+		}
+	}
+
+	rt := &config.Runtime{Assignments: []model.Assignment{
+		{SeriesKey: "a", Probe: model.ProbeSpec{Interval: 20 * time.Second}},
+		{SeriesKey: "b", Probe: model.ProbeSpec{Interval: 60 * time.Second}},
+		{SeriesKey: "c", Probe: model.ProbeSpec{Interval: 20 * time.Second}},
+	}}
+	if got := graphProbeCadence(rt, []string{"a", "b", "c"}); got != time.Minute {
+		t.Fatalf("mixed probe cadence = %v, want %v", got, time.Minute)
+	}
+	if got := graphProbeCadence(rt, []string{"a", "c"}); got != 20*time.Second {
+		t.Fatalf("same probe cadence = %v, want 20s", got)
+	}
+	if got := graphProbeCadence(rt, []string{"missing"}); got != 0 {
+		t.Fatalf("unknown series cadence = %v, want 0", got)
+	}
+}
+
 func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -1091,6 +1133,7 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 		return model.AssignmentFor(model.TargetSpec{ID: id, Title: id, Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}, probe)
 	}
 	a, b := mk("alpha"), mk("beta")
+	rt.Assignments = []model.Assignment{a, b}
 	if err := store.RegisterAssignments(ctx, []model.Assignment{a, b}); err != nil {
 		t.Fatal(err)
 	}
@@ -1155,8 +1198,23 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 		t.Fatalf("bad range status = %d", rec.Code)
 	}
 	for _, rng := range []string{"1h", "3h", "6h", "24h", "7d", "1w", "30d", "1y"} {
-		if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range="+rng+"&series_key="+a.SeriesKey, nil, "", "", false); rec.Code != http.StatusOK {
+		rec := doRequest(s, http.MethodGet, "/api/v1/graph?range="+rng+"&series_key="+a.SeriesKey, nil, "", "", false)
+		if rec.Code != http.StatusOK {
 			t.Fatalf("range %s status = %d body=%s", rng, rec.Code, rec.Body.String())
+		}
+		var stepPayload struct {
+			StepSeconds int64 `json:"step_seconds"`
+			Series      []struct {
+				IntervalSeconds int64 `json:"interval_seconds"`
+			} `json:"series"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &stepPayload); err != nil {
+			t.Fatalf("range %s decode: %v", rng, err)
+		}
+		if len(stepPayload.Series) != 1 || stepPayload.Series[0].IntervalSeconds != 60 ||
+			stepPayload.StepSeconds%stepPayload.Series[0].IntervalSeconds != 0 {
+			t.Fatalf("range %s step=%d interval=%+v, want aligned to 60s",
+				rng, stepPayload.StepSeconds, stepPayload.Series)
 		}
 	}
 	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key=nope", nil, "", "", false); rec.Code != http.StatusNotFound {

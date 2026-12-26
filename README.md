@@ -104,6 +104,7 @@ make health              # 验证 /healthz
 
 页面默认带 CSP 等安全头；API 限制范围、步长与点数。
 `step` 参数使用 Go duration 写法（如 `step=300s`），裸数字会被拒绝。
+未传 `step` 时，自动步长会对齐存储聚合粒度与所选系列探测间隔的最小公倍数，避免因 `step` 小于或不能整除探测间隔而产生规则空桶和假缺口；显式传 `step` 时按调用方给出的步长执行。
 客户端发送 `Accept-Encoding: gzip` 时，足够大的 HTML/JSON 响应与静态 JS/CSS 会压缩返回。
 
 ## 测试

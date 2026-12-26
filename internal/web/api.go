@@ -81,7 +81,7 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		step = autoStep(rt.Storage, from, to, now)
+		step = autoStepWithCadence(rt.Storage, from, to, now, graphProbeCadence(rt, []string{key}))
 	}
 	meta, err := s.deps.Store.LookupSeries(r.Context(), key)
 	if err != nil {
@@ -145,6 +145,68 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 }
 
 func autoStep(storageCfg config.StorageConfig, from, to, now time.Time) time.Duration {
+	return autoStepWithCadence(storageCfg, from, to, now, 0)
+}
+
+// graphProbeCadence returns the least common multiple of the probe intervals
+// of the requested series. Auto-step buckets are aligned to this cadence so a
+// bucket always holds the same integer number of probe rounds even when the
+// range would otherwise pick a step smaller than (or not divisible by) the
+// probe interval.
+func graphProbeCadence(rt *config.Runtime, keys []string) time.Duration {
+	if rt == nil || len(keys) == 0 {
+		return 0
+	}
+	wanted := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		wanted[key] = struct{}{}
+	}
+	seen := make(map[int64]struct{})
+	var cadence int64
+	for i := range rt.Assignments {
+		a := &rt.Assignments[i]
+		if _, ok := wanted[a.SeriesKey]; !ok {
+			continue
+		}
+		interval := a.Probe.Interval
+		if interval < time.Second || interval%time.Second != 0 {
+			continue
+		}
+		sec := int64(interval / time.Second)
+		if _, ok := seen[sec]; ok {
+			continue
+		}
+		seen[sec] = struct{}{}
+		if cadence == 0 {
+			cadence = sec
+			continue
+		}
+		g := gcdInt64(cadence, sec)
+		if cadence/g > math.MaxInt64/sec {
+			return 0
+		}
+		cadence = (cadence / g) * sec
+		if cadence > int64(math.MaxInt64/time.Second) {
+			return 0
+		}
+	}
+	return time.Duration(cadence) * time.Second
+}
+
+func gcdInt64(a, b int64) int64 {
+	if a < 0 {
+		a = -a
+	}
+	if b < 0 {
+		b = -b
+	}
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func autoStepWithCadence(storageCfg config.StorageConfig, from, to, now time.Time, cadence time.Duration) time.Duration {
 	from = from.UTC()
 	now = now.UTC()
 	raw, r5 := storageCfg.Raw, storageCfg.Rollup5m
@@ -158,6 +220,10 @@ func autoStep(storageCfg config.StorageConfig, from, to, now time.Time) time.Dur
 		rangeSec = 1
 	}
 	const targetPoints = int64(600)
+	cadenceSec := int64(cadence / time.Second)
+	if cadence < 0 || cadence%time.Second != 0 {
+		cadenceSec = 0
+	}
 	stepSec := int64(1)
 	minSec := int64(1)
 	for i := 0; i < 5; i++ {
@@ -172,12 +238,18 @@ func autoStep(storageCfg config.StorageConfig, from, to, now time.Time) time.Dur
 		if base < 1 {
 			base = 1
 		}
-		next := base
-		if next < want {
-			next = want
+		gran := want
+		if cadenceSec > 0 {
+			g := gcdInt64(want, cadenceSec)
+			if want/g <= math.MaxInt64/cadenceSec {
+				if cand := (want / g) * cadenceSec; cand > 0 && cand <= int64(math.MaxInt64/time.Second) {
+					gran = cand
+				}
+			}
 		}
-		if rem := next % want; rem != 0 {
-			next += want - rem
+		next := base
+		if rem := next % gran; rem != 0 {
+			next += gran - rem
 		}
 		if next == stepSec && want == minSec {
 			return time.Duration(next) * time.Second
@@ -363,7 +435,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		step = autoStep(rt.Storage, from, to, now)
+		step = autoStepWithCadence(rt.Storage, from, to, now, graphProbeCadence(rt, keys))
 	}
 	metas, err := s.deps.Store.LookupSeriesMany(r.Context(), keys)
 	if err != nil {
