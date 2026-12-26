@@ -13,3 +13,7 @@ Dockerfile
 docker-compose.yml
 Makefile
 README.md
+# Deployment secrets (see docs/deploy.md); never send them to the daemon
+deploy/smokeping.env
+deploy/secrets
+.env

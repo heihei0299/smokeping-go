@@ -1,8 +1,11 @@
 package alert
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -355,5 +358,37 @@ func TestQueuedEvaluationBypassesFreshness(t *testing.T) {
 	st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey)
 	if st == nil || st.State != StateFiring {
 		t.Fatalf("queued evaluation was dropped by freshness: %+v", st)
+	}
+}
+
+func TestAlertTransitionLogOnlyOnChange(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	rules := []config.AlertRule{{
+		Name:       "loss-high",
+		On:         config.AlertScope{Groups: []string{"Internet/*"}},
+		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+		For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
+	}}
+	_, engine, rt, meta, a := alertTestSetup(t, base, rules)
+	var logs bytes.Buffer
+	engine.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	// Four consecutive failing rounds: only the first one changes state
+	// (ok -> firing), the rest are count/value updates in the same state.
+	for i := 0; i < 4; i++ {
+		if err := engine.Evaluate(ctx, rt, meta, alertRound(a, base.Add(time.Duration(i)*time.Minute), false, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "alert state transition"); n != 1 {
+		t.Fatalf("expected 1 transition log while alert stays firing, got %d:\n%s", n, logs.String())
+	}
+	// A real state change (resolve) must still be logged.
+	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, base.Add(4*time.Minute), true, 50)); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "alert state transition"); n != 2 {
+		t.Fatalf("expected resolve transition log, got %d:\n%s", n, logs.String())
 	}
 }

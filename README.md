@@ -97,6 +97,7 @@ make health              # 验证 /healthz
 | `POST /api/v1/agent/sync` | agent 分配与结果同步 |
 
 页面默认带 CSP 等安全头；API 限制范围、步长与点数。
+`step` 参数使用 Go duration 写法（如 `step=300s`），裸数字会被拒绝。
 
 ## 测试
 

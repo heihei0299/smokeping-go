@@ -378,7 +378,11 @@
           padding: [12, 14, 0, 0],
           legend: { show: false },
           cursor: { points: { show: true, size: 6 }, drag: { x: true, y: false, setScale: true } },
-          scales: { x: bounds ? { time: true, range: bounds } : { time: true } },
+          // Do not pass a fixed array `range`: uPlot turns it into a constant
+          // function that overrides setScale on every draw and breaks
+          // drag-zoom. Setting the scale after construction keeps the requested
+          // window while still letting the user zoom and reset.
+          scales: { x: { time: true } },
           axes: makeAxes(RANGES[currentRange] || 86400, "ms"),
           series: [
             { label: "时间" },
@@ -397,6 +401,7 @@
         plotData,
         chartEl
       );
+      if (bounds) uplot.setScale("x", { min: bounds[0], max: bounds[1] });
     }
 
     chartEl.addEventListener("dblclick", () => {
@@ -540,7 +545,7 @@
     const fromSec = parseISO(opts.from);
     const toSec = parseISO(opts.to);
     const range = Number.isFinite(fromSec) && Number.isFinite(toSec) && toSec > fromSec ? [fromSec, toSec] : null;
-    return new window.uPlot(
+    const plot = new window.uPlot(
       {
         width: Math.max(220, Math.floor(plotEl.clientWidth || plotEl.parentElement?.clientWidth || 640)),
         height: opts.height,
@@ -548,7 +553,7 @@
         padding: [6, 10, 0, 0],
         legend: { show: false },
         cursor: { points: { show: false }, drag: { x: !!opts.interactive, y: false, setScale: !!opts.interactive } },
-        scales: { x: range ? { time: true, range } : { time: true } },
+        scales: { x: { time: true } },
         axes: makeAxes(opts.rangeSeconds, "ms"),
         series: configs,
         bands,
@@ -556,6 +561,8 @@
       data,
       plotEl
     );
+    if (range) plot.setScale("x", { min: range[0], max: range[1] });
+    return plot;
   }
 
   async function fetchGraph(keys, opts) {

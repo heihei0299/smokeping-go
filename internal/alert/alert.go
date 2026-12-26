@@ -332,8 +332,13 @@ func (e *Engine) apply(ctx context.Context, rt *config.Runtime, rule config.Aler
 			"series", meta.Key, "scheduled_at", round.ScheduledAt)
 		return nil
 	}
-	e.logger.Info("alert state transition", "rule", rule.Name, "target", meta.TargetID,
-		"probe", meta.ProbeName, "series", meta.Key, "from", oldState, "to", st.State, "event", event)
+	// Count and value updates happen on every round while a rule stays in the
+	// same state; only log when the state actually changes or an event is
+	// emitted, otherwise a sustained alert would emit one INFO line per round.
+	if oldState != st.State || event != "" {
+		e.logger.Info("alert state transition", "rule", rule.Name, "target", meta.TargetID,
+			"probe", meta.ProbeName, "series", meta.Key, "from", oldState, "to", st.State, "event", event)
+	}
 	return nil
 }
 

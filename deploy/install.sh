@@ -64,7 +64,7 @@ systemctl --no-pager --lines=5 status smokeping.service || true
 
 PORT=${SMOKEPING_PORT:-}
 if [ -z "$PORT" ]; then
-  PORT=$(sed -nE "s/^[[:space:]]*listen:[[:space:]]*[\"']?[^\"'#]*:([0-9]+)[\"']?[[:space:]]*$/\1/p" "$CONFIG" | head -n 1)
+  PORT=$(sed -nE "s/^[[:space:]]*listen:[[:space:]]*[\"']?[^\"'#]*:([0-9]+)[\"']?[[:space:]]*(#.*)?$/\1/p" "$CONFIG" | head -n 1)
 fi
 PORT=${PORT:-8080}
 if command -v curl >/dev/null 2>&1; then
