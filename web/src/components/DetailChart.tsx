@@ -27,13 +27,16 @@ export function DetailChart(props: DetailChartProps) {
   const { payload, rows, upper, rangeSeconds, presentation } = props;
 
   useEffect(() => {
+    setRenderError(null);
     const plotEl = plotRef.current;
-    if (!plotEl || !payload || !rows || upper == null || !rows.xs.length) return;
+    if (!plotEl) return;
+    plotEl.replaceChildren();
+    if (!payload || !rows || upper == null || !rows.xs.length) return;
     let handle: DetailChartHandle;
     try {
       handle = createDetailChart(plotEl, payload, rows, upper, rangeSeconds, presentation);
-      setRenderError(null);
     } catch (err) {
+      plotEl.replaceChildren();
       setRenderError(err instanceof Error ? err.message : String(err));
       return;
     }

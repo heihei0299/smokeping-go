@@ -36,7 +36,23 @@ const repoRoot = resolve(here, "../../..");
 const outDir = resolve(repoRoot, "web/testdata/chart-parity");
 const agentToken = "chart-parity-agent-token-20261226";
 const binDir = mkdtempSync(join(tmpdir(), "smokeping-chart-parity-"));
-const t0Ms = Math.floor(Date.now() / 60_000) * 60_000;
+
+function parityT0Ms() {
+  const raw = (process.env.PARITY_T0 || "").trim();
+  if (!raw) return Math.floor(Date.now() / 60_000) * 60_000;
+  let ms;
+  if (/^\d+$/.test(raw)) {
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value)) throw new Error(`invalid PARITY_T0: ${raw}`);
+    ms = value > 1e12 ? value : value * 1000;
+  } else {
+    ms = Date.parse(raw);
+  }
+  if (!Number.isFinite(ms)) throw new Error(`invalid PARITY_T0: ${raw}`);
+  return Math.floor(ms / 60_000) * 60_000;
+}
+
+const t0Ms = parityT0Ms();
 const t0Sec = Math.floor(t0Ms / 1000);
 const versions = ["original", "current"];
 const SHOWCASE = [
@@ -343,10 +359,6 @@ async function seed(base, assignments) {
   }
 }
 
-function normText(value) {
-  return (value || "").replace(/\s+/g, " ").trim();
-}
-
 async function waitForCharts(page, sc) {
   if (sc.waitMessage) {
     await page.waitForFunction(
@@ -385,17 +397,20 @@ async function waitForCharts(page, sc) {
 
 function stateOf(page) {
   return page.evaluate(() => {
+    const norm = (v) => (v || "").replace(/\s+/g, " ").trim();
     const text = (el) => ((el && (el.innerText || el.textContent)) || "").replace(/\s+/g, " ").trim();
     const visible = (el) => el.getClientRects().length > 0;
     const all = (selector) =>
       Array.from(document.querySelectorAll(selector)).filter(visible).map(text);
     return {
+      body_text: norm(document.body.innerText),
       message: text(document.querySelector("#chart-message, #compare-message")),
       titles: all(".detail-title"),
       messages: all(".detail-message"),
       legends: all(".detail-legend, .graph-legend"),
       footers: all(".graph-footer"),
       table_note: text(document.querySelector("#table-note")),
+      table_text: text(document.querySelector("#series-table tbody")),
       table_rows: document.querySelectorAll("#series-table tbody tr").length,
       compare_title_range: text(document.querySelector("#compare-title-range")),
     };
@@ -413,10 +428,14 @@ function pixelDiff(a, b) {
     encoding: "utf8",
   });
   if (r.error) return { error: r.error.message, pixels: null };
+  const raw = `${r.stderr || ""}${r.stdout || ""}`.trim();
+  if (r.status !== 0 && r.status !== 1) {
+    return { error: `magick compare exited ${r.status}`, pixels: null, raw, status: r.status };
+  }
   const pixels = parseAE(r.stderr, r.stdout);
   return {
     pixels: Number.isFinite(pixels) ? pixels : null,
-    raw: `${r.stderr || ""}${r.stdout || ""}`.trim(),
+    raw,
     status: r.status,
   };
 }
@@ -457,6 +476,24 @@ function graphSignatures(records) {
     .sort((a, b) => (a.url + a.sha256).localeCompare(b.url + b.sha256));
 }
 
+function comparableState(state) {
+  const normalizeText = (value) =>
+    value
+      .replace(/\bv\d+\.\d+\.\d+-\S+/g, "v<build>")
+      .replace(/\d+ (?:秒|分钟|小时|天)前/g, "<relative-age>");
+  const walk = (value) => {
+    if (typeof value === "string") return normalizeText(value);
+    if (Array.isArray(value)) return value.map(walk);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, walk(item)]),
+      );
+    }
+    return value;
+  };
+  return walk(state);
+}
+
 async function captureVersion(browser, base, assignments, variant, version, t0) {
   const context = await browser.newContext({
     viewport: { width: 1280, height: 2000 },
@@ -466,13 +503,39 @@ async function captureVersion(browser, base, assignments, variant, version, t0) 
   const page = await context.newPage();
   await page.clock.setFixedTime(new Date(t0 * 1000));
   const pageErrors = [];
+  const consoleErrors = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
-  const result = { scenarios: {}, errors: [] };
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  const result = {
+    scenarios: {},
+    errors: [],
+    page_errors: pageErrors,
+    console_errors: consoleErrors,
+  };
 
   for (const sc of variantScenarios(variant, buildScenarios(assignments, t0))) {
+    const pageErrorStart = pageErrors.length;
+    const consoleErrorStart = consoleErrors.length;
+    const recordRuntimeErrors = () => {
+      for (const err of pageErrors.slice(pageErrorStart)) {
+        result.errors.push({ scenario: sc.id, error: `pageerror: ${err}` });
+      }
+      for (const err of consoleErrors.slice(consoleErrorStart)) {
+        result.errors.push({ scenario: sc.id, error: `console: ${err}` });
+      }
+    };
     const graphRecords = [];
     const graphPending = [];
     const onResponse = (response) => {
+      if (response.status() >= 400) {
+        const url = new URL(response.url());
+        result.errors.push({
+          scenario: sc.id,
+          error: `HTTP ${response.status()} ${url.pathname}${url.search}`,
+        });
+      }
       if (!response.url().includes("/api/v1/graph?")) return;
       graphPending.push(
         (async () => {
@@ -499,10 +562,12 @@ async function captureVersion(browser, base, assignments, variant, version, t0) 
       result.errors.push({ scenario: sc.id, error: String(err) });
       await Promise.allSettled(graphPending);
       page.off("response", onResponse);
+      recordRuntimeErrors();
       continue;
     }
     await Promise.allSettled(graphPending);
     page.off("response", onResponse);
+    recordRuntimeErrors();
 
     const state = await stateOf(page);
     const locator = page.locator(sc.selector);
@@ -545,7 +610,6 @@ async function captureVersion(browser, base, assignments, variant, version, t0) 
       state,
     };
   }
-  result.page_errors = pageErrors;
   await context.close();
   return result;
 }
@@ -565,7 +629,9 @@ function compareVariant(variant, data) {
       url: orig.url,
       original_charts: orig.chart_count,
       current_charts: cur.chart_count,
-      text_equal: JSON.stringify(orig.state) === JSON.stringify(cur.state),
+      text_equal:
+        JSON.stringify(comparableState(orig.state)) ===
+        JSON.stringify(comparableState(cur.state)),
       graph_requests_equal:
         JSON.stringify(graphSignatures(orig.graph_requests)) ===
         JSON.stringify(graphSignatures(cur.graph_requests)),
@@ -640,6 +706,17 @@ function compareVariant(variant, data) {
         scenario: scId,
         error: `chart count ${orig.chart_count} != ${cur.chart_count}`,
       });
+    }
+    for (const [label, side] of [
+      ["original", orig],
+      ["current", cur],
+    ]) {
+      if (side.chart_count !== side.expected_charts) {
+        out.errors.push({
+          scenario: scId,
+          error: `${label} chart count ${side.chart_count} != expected ${side.expected_charts}`,
+        });
+      }
     }
     if (!row.graph_requests_equal) {
       out.errors.push({ scenario: scId, error: "graph API requests/responses differ" });
@@ -722,6 +799,7 @@ function writeReport(comparison) {
       `- 当前实现：本次运行的工作树（Go 二进制重新构建）。\n` +
       `- 数据：同一批通过 \`POST /api/v1/agent/sync\` 注入的 30 小时合成数据；两个版本使用相同时间戳、相同系列键与相同 JSON 轮次。\n` +
       `- 浏览器：Chromium headless，1280×2000 视口，\`zh-CN\`、\`UTC\`；页面时钟固定在 \`${comparison.frozen_time}\`，保证 x 轴与日期文本一致。\n` +
+      `- 状态文本比较覆盖整页可见文本、图例、页脚、消息与系列表内容；仅归一化构建版本号和相对年龄（后者由服务端时钟生成），其余文本必须完全一致。\n` +
       `- 图像比较：\`magick compare -metric AE\` 统计不同像素数；0 表示像素级一致。\n`,
   );
   lines.push("## 汇总\n");
@@ -811,7 +889,8 @@ function writeReport(comparison) {
   );
   lines.push("## 复现\n");
   lines.push(
-    "```bash\ncd web\nPLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts\n```\n",
+    "```bash\ncd web\nPARITY_T0=1798281840 PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts\n```\n\n" +
+      "`PARITY_T0` 可使用 Unix 秒、毫秒或 ISO 时间；省略时取运行时刻的分钟，以便对照结果可复现。\n",
   );
   writeFileSync(join(outDir, "REPORT.md"), lines.join("\n"));
 }

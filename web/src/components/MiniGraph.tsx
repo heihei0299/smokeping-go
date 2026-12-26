@@ -52,6 +52,7 @@ export function MiniGraph(props: MiniGraphProps) {
   useEffect(() => {
     const plotEl = plotRef.current;
     if (!visible || props.status !== "ready" || !present.length || !plotEl) return;
+    plotEl.replaceChildren();
     const first = present[0];
     const fromSec = parseISO(first._from);
     const toSec = parseISO(first._to);
@@ -71,6 +72,7 @@ export function MiniGraph(props: MiniGraphProps) {
         interactive: false,
       });
     } catch {
+      plotEl.replaceChildren();
       plotEl.textContent = "趋势图渲染失败。";
       return;
     }

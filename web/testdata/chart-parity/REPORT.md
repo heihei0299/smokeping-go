@@ -4,13 +4,14 @@
 - 当前实现：本次运行的工作树（Go 二进制重新构建）。
 - 数据：同一批通过 `POST /api/v1/agent/sync` 注入的 30 小时合成数据；两个版本使用相同时间戳、相同系列键与相同 JSON 轮次。
 - 浏览器：Chromium headless，1280×2000 视口，`zh-CN`、`UTC`；页面时钟固定在 `2026-12-26T10:44:00.000Z`，保证 x 轴与日期文本一致。
+- 状态文本比较覆盖整页可见文本、图例、页脚、消息与系列表内容；仅归一化构建版本号和相对年龄（后者由服务端时钟生成），其余文本必须完全一致。
 - 图像比较：`magick compare -metric AE` 统计不同像素数；0 表示像素级一致。
 
 ## 汇总
 
-- 场景：48 个；与图相关的 API 查询/响应一致：48/48。
-- 文本状态（消息、标题、图例、表注）：一致 48/48。
-- 图表对：108 对；像素一致 108 对，存在差异 0 对，缺图/数量不一致 0 对。
+- 场景：50 个；与图相关的 API 查询/响应一致：50/50。
+- 文本状态（消息、标题、图例、表注）：一致 50/50。
+- 图表对：110 对；像素一致 110 对，存在差异 0 对，缺图/数量不一致 0 对。
 - 执行错误：0 条。
 
 Graph API 一致指请求 URL 完全一致，且响应中的时间范围、步长、系列、点与统计载荷一致（忽略 `meta.created_at` 的服务启动时间差）。
@@ -62,8 +63,10 @@ Graph API 一致指请求 URL 完全一致，且响应中的时间范围、步�
 | loss-background | target-alpha-stack | 4 | 4 | 4/4 | 0 | 是 | 是 |
 | loss-background | target-alpha-quick-3h | 1 | 1 | 1/1 | 0 | 是 | 是 |
 | loss-background | target-gappy-stack | 4 | 4 | 4/4 | 0 | 是 | 是 |
+| loss-background | compare-default | 1 | 1 | 1/1 | 0 | 是 | 是 |
 | uptime-background | target-alpha-stack | 4 | 4 | 4/4 | 0 | 是 | 是 |
 | uptime-background | target-alpha-quick-24h | 1 | 1 | 1/1 | 0 | 是 | 是 |
+| uptime-background | compare-default | 1 | 1 | 1/1 | 0 | 是 | 是 |
 | nodata-unison | target-alpha-stack | 4 | 4 | 4/4 | 0 | 是 | 是 |
 | nodata-unison | target-gappy-stack | 4 | 4 | 4/4 | 0 | 是 | 是 |
 | nodata-unison | compare-default | 1 | 1 | 1/1 | 0 | 是 | 是 |
@@ -216,9 +219,13 @@ Graph API 一致指请求 URL 完全一致，且响应中的时间范围、步�
 
 - loss-background / target-gappy-stack — 0: [原版](original/loss-background/target-gappy-stack-0.png) / [当前](current/loss-background/target-gappy-stack-0.png)；1: [原版](original/loss-background/target-gappy-stack-1.png) / [当前](current/loss-background/target-gappy-stack-1.png)；2: [原版](original/loss-background/target-gappy-stack-2.png) / [当前](current/loss-background/target-gappy-stack-2.png)；3: [原版](original/loss-background/target-gappy-stack-3.png) / [当前](current/loss-background/target-gappy-stack-3.png)
 
+- loss-background / compare-default — 0: [原版](original/loss-background/compare-default-0.png) / [当前](current/loss-background/compare-default-0.png)
+
 - uptime-background / target-alpha-stack — 0: [原版](original/uptime-background/target-alpha-stack-0.png) / [当前](current/uptime-background/target-alpha-stack-0.png) / [并排](side-by-side/uptime-background--target-alpha-stack--0.png)；1: [原版](original/uptime-background/target-alpha-stack-1.png) / [当前](current/uptime-background/target-alpha-stack-1.png)；2: [原版](original/uptime-background/target-alpha-stack-2.png) / [当前](current/uptime-background/target-alpha-stack-2.png)；3: [原版](original/uptime-background/target-alpha-stack-3.png) / [当前](current/uptime-background/target-alpha-stack-3.png)
 
 - uptime-background / target-alpha-quick-24h — 0: [原版](original/uptime-background/target-alpha-quick-24h-0.png) / [当前](current/uptime-background/target-alpha-quick-24h-0.png)
+
+- uptime-background / compare-default — 0: [原版](original/uptime-background/compare-default-0.png) / [当前](current/uptime-background/compare-default-0.png)
 
 - nodata-unison / target-alpha-stack — 0: [原版](original/nodata-unison/target-alpha-stack-0.png) / [当前](current/nodata-unison/target-alpha-stack-0.png)；1: [原版](original/nodata-unison/target-alpha-stack-1.png) / [当前](current/nodata-unison/target-alpha-stack-1.png)；2: [原版](original/nodata-unison/target-alpha-stack-2.png) / [当前](current/nodata-unison/target-alpha-stack-2.png)；3: [原版](original/nodata-unison/target-alpha-stack-3.png) / [当前](current/nodata-unison/target-alpha-stack-3.png)
 
@@ -238,5 +245,7 @@ Graph API 一致指请求 URL 完全一致，且响应中的时间范围、步�
 
 ```bash
 cd web
-PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts
+PARITY_T0=1798281840 PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts
 ```
+
+`PARITY_T0` 可使用 Unix 秒、毫秒或 ISO 时间；省略时取运行时刻的分钟，以便对照结果可复现。

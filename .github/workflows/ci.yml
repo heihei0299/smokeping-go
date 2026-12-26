@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go vet
+        run: go vet ./...
+      - name: Go tests
+        run: go test ./... -count=1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Frontend typecheck and unit tests
+        working-directory: web
+        run: |
+          npm run typecheck
+          npm run test
+      - name: Frontend build and freshness check
+        run: |
+          set -euo pipefail
+          (cd web && npm run build)
+          git diff --exit-code -- internal/web/static/dist
+          test -z "$(git ls-files --others --exclude-standard -- internal/web/static/dist)"
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Frontend browser tests
+        working-directory: web
+        run: npm run test:e2e

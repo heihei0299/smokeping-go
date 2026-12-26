@@ -199,7 +199,12 @@ export function OverviewPage() {
                         </h3>
                         <p class="target-host">
                           {t.host}
-                          {t.agent_id && <span class="badge"> agent: {t.agent_id}</span>}
+                          {t.agent_id && (
+                            <>
+                              {" "}
+                              <span class="badge">agent: {t.agent_id}</span>
+                            </>
+                          )}
                         </p>
                       </div>
                       <StatusBadge statusClass={tst.statusClass} label={tst.statusLabel} />

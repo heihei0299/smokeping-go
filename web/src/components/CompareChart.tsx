@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { GraphResponse, PresentationConfig } from "../api/types";
 import { createOverlayChart, observeResize, type OverlayChartHandle } from "../charts/createChart";
 import { fitChartWidth, seriesLabel } from "../lib/detail";
@@ -10,6 +10,7 @@ export interface CompareChartProps {
   data: GraphResponse | null;
   presentation: PresentationConfig;
   rangeSeconds: number;
+  onRenderError?: (message: string | null) => void;
 }
 
 // CompareChart renders the multihost overlay: legend, interactive uPlot
@@ -17,12 +18,20 @@ export interface CompareChartProps {
 // arrives and destroyed on unmount.
 export function CompareChart(props: CompareChartProps) {
   const chartRef = useRef<HTMLDivElement>(null);
-  const { data, presentation, rangeSeconds } = props;
+  const { data, presentation, rangeSeconds, onRenderError } = props;
+  const [localError, setLocalError] = useState<string | null>(null);
   const series = data?.series || [];
 
   useEffect(() => {
     const chartEl = chartRef.current;
-    if (!chartEl || !data || !series.length) return;
+    if (!chartEl) return;
+    setLocalError(null);
+    onRenderError?.(null);
+    if (!data || !series.length) {
+      chartEl.replaceChildren();
+      return;
+    }
+    chartEl.replaceChildren();
     let handle: OverlayChartHandle;
     try {
       handle = createOverlayChart(chartEl, series, {
@@ -37,7 +46,10 @@ export function CompareChart(props: CompareChartProps) {
         maxRTT: presentation.detail.max_rtt_seconds,
       });
     } catch {
-      chartEl.textContent = "对比图渲染失败。";
+      chartEl.replaceChildren();
+      const text = "对比图渲染失败。";
+      setLocalError(text);
+      onRenderError?.(text);
       return;
     }
     const onDoubleClick = () => handle.resetZoom();
@@ -53,7 +65,7 @@ export function CompareChart(props: CompareChartProps) {
     };
     // series is derived from data; depending on data covers replacement.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, presentation, rangeSeconds]);
+  }, [data, presentation, rangeSeconds, onRenderError]);
 
   const items = series.map((s, i) => ({
     label: seriesLabel(s),
@@ -64,8 +76,13 @@ export function CompareChart(props: CompareChartProps) {
   return (
     <>
       <ChartLegend items={items} id="compare-legend" />
+      {localError && !onRenderError && (
+        <div class="chart-message" role="alert">
+          {localError}
+        </div>
+      )}
       <div id="multihost-chart" class="chart" ref={chartRef} />
-      <GraphFooter series={series} dateValue={data?.to} />
+      <GraphFooter id="compare-footer" ariaLive="polite" series={series} dateValue={data?.to} />
     </>
   );
 }

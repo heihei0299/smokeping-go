@@ -42,15 +42,15 @@ npm run test:e2e       # 构建临时 Go 二进制并通过 agent sync API 注�
 ```
 
 - 建议 Node 24 LTS（Vite 8 / Vitest 5 的 engines 要求）；本机 Node 26 也可运行。
-- 修改前端源码后必须重新执行 `npm run build` 并把 `internal/web/static/dist/` 一起提交；CI 会执行 `npm ci && npm run build && git diff --exit-code -- internal/web/static/dist` 检查产物是否过期。
+- 修改前端源码后必须重新执行 `npm run build` 并把 `internal/web/static/dist/` 一起提交；`push` / `pull_request` 触发的 `.github/workflows/ci.yml` 会执行 `go vet`、Go 测试、前端 typecheck/Vitest/build，并检查 dist 无差异且没有新增未跟踪文件。
 - Playwright 首次运行需要 `npx playwright install chromium`；浏览器测试的 Go 服务、临时 SQLite 与合成轮次由 `web/test/e2e/start-server.mjs` 启动，不增加生产 seed 命令。
-- 联调 HMR 时先运行 `npm run dev`（Vite dev server 默认 `http://127.0.0.1:5173`，base 为 `/static/dist/`），再用 `SMOKEPING_WEB_DEV_SERVER=http://127.0.0.1:5173 ./bin/smokeping serve --config examples/config.yaml` 启动 Go。只有设置该环境变量时页面模板才加载 Vite dev client/入口并把 CSP 放行到该来源；生产模式只读取嵌入的 `dist`，不依赖 Node，页面不包含内联脚本。
+- 联调 HMR 时先运行 `npm run dev`（Vite dev server 默认 `http://127.0.0.1:5173`，base 为 `/static/dist/`），再用 `SMOKEPING_WEB_DEV_SERVER=http://127.0.0.1:5173 ./bin/smokeping serve --config examples/config.yaml` 启动 Go。只有设置该环境变量时页面模板才加载 Vite dev client/入口并把 CSP 放行到该来源；该来源只接受 loopback 主机（`localhost`、`127.0.0.1`、`::1`），其他地址会启动失败。生产模式只读取嵌入的 `dist`，不依赖 Node，页面不包含内联脚本。
 
 ### 预编译二进制
 
 推送 `v*` 标签（例如 `v0.1.0`）会触发 `.github/workflows/release.yml`：先运行 Go 与前端测试，再交叉编译并发布 GitHub Release 归档（`tar.gz`，Windows 为 `zip`），附带 `SHA256SUMS`。
 
-当前发布目标：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`。归档内含可执行文件与 `README.md`。
+当前发布目标：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`。归档内含可执行文件、`README.md`、`LICENSE`、`COPYRIGHT` 与 `THIRD_PARTY_LICENSES.md`。
 
 ### Docker 一键部署
 
@@ -134,20 +134,21 @@ Go 测试不需要 Node。前端使用 Vitest + happy-dom 覆盖纯函数与组�
 
 ```bash
 make test                         # go test ./... + web Vitest
-cd web && npm run typecheck && npm run test && npm run build
-cd web && npm run test:e2e        # 临时 Go 服务 + 合成数据 + Chromium
+(cd web && npm run typecheck && npm run test && npm run build)
+(cd web && npm run test:e2e)      # 临时 Go 服务 + 合成数据 + Chromium
 go test -race ./internal/web ./internal/server -count=1
 go test -count=1 ./e2e            # 构建真实二进制，含 agent / webhook 端到端
 git diff --exit-code -- internal/web/static/dist   # 构建产物新鲜度
+test -z "$(git ls-files --others --exclude-standard -- internal/web/static/dist)"
 ```
 
 全量折线图对照（原版提交 `c575cb8` 与当前工作树，固定时钟、同一批合成数据，按像素比较）：
 
 ```bash
-cd web && PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts
+(cd web && PARITY_T0=1798281840 PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts)
 ```
 
-需要 git、Go、Playwright Chromium 和 ImageMagick（`magick compare`）。结果写入 [web/testdata/chart-parity/REPORT.md](web/testdata/chart-parity/REPORT.md)：48 个场景、108 对图表，全部像素一致；并排图与每个场景的原版/当前截图保存在同目录。
+需要 git、Go、Playwright Chromium 和 ImageMagick（`magick compare`）。`PARITY_T0` 固定对照时刻（Unix 秒/毫秒或 ISO 时间），省略时取运行时刻的分钟。结果写入 [web/testdata/chart-parity/REPORT.md](web/testdata/chart-parity/REPORT.md)：50 个场景、110 对图表，全部像素一致；并排图与每个场景的原版/当前截图保存在同目录。
 
 ## 与 Perl 版 SmokePing 的差异
 

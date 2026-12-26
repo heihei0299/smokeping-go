@@ -2,7 +2,7 @@
   "original_ref": "c575cb8",
   "frozen_time": "2026-12-26T10:44:00.000Z",
   "t0_seconds": 1798281840,
-  "generated_at": "2026-12-26T10:44:13.188Z",
+  "generated_at": "2026-12-26T11:49:39.535Z",
   "variants": [
     {
       "variant": "default",
@@ -2351,11 +2351,41 @@
               "identical": true
             }
           ]
+        },
+        {
+          "scenario": "compare-default",
+          "url": "/compare?series_key=cb1bb3a86d5ca64a9b4020312df44dfcc23bda0cf6ead0bc8d2515ae5939578b%2C0780e158cad4a6422f22d8aa068dcbf34bad4de8bc40045b6b71471fb491ae10%2Ce5d4185a369a8244fa347b4429c0613912aa8299f73ea1d8ece04376e5d33a3f",
+          "original_charts": 1,
+          "current_charts": 1,
+          "text_equal": true,
+          "graph_requests_equal": true,
+          "charts": [
+            {
+              "index": 0,
+              "original": "original/loss-background/compare-default-0.png",
+              "current": "current/loss-background/compare-default-0.png",
+              "original_geometry": {
+                "css_width": 600,
+                "css_height": 200,
+                "canvas_width": 600,
+                "canvas_height": 200
+              },
+              "current_geometry": {
+                "css_width": 600,
+                "css_height": 200,
+                "canvas_width": 600,
+                "canvas_height": 200
+              },
+              "pixel_diff": 0,
+              "diff_raw": "0 (0)",
+              "identical": true
+            }
+          ]
         }
       ],
       "totals": {
-        "charts": 9,
-        "identical": 9,
+        "charts": 10,
+        "identical": 10,
         "different": 0,
         "dimensions_mismatch": 0
       },
@@ -2484,11 +2514,41 @@
               "identical": true
             }
           ]
+        },
+        {
+          "scenario": "compare-default",
+          "url": "/compare?series_key=cb1bb3a86d5ca64a9b4020312df44dfcc23bda0cf6ead0bc8d2515ae5939578b%2C0780e158cad4a6422f22d8aa068dcbf34bad4de8bc40045b6b71471fb491ae10%2Ce5d4185a369a8244fa347b4429c0613912aa8299f73ea1d8ece04376e5d33a3f",
+          "original_charts": 1,
+          "current_charts": 1,
+          "text_equal": true,
+          "graph_requests_equal": true,
+          "charts": [
+            {
+              "index": 0,
+              "original": "original/uptime-background/compare-default-0.png",
+              "current": "current/uptime-background/compare-default-0.png",
+              "original_geometry": {
+                "css_width": 600,
+                "css_height": 200,
+                "canvas_width": 600,
+                "canvas_height": 200
+              },
+              "current_geometry": {
+                "css_width": 600,
+                "css_height": 200,
+                "canvas_width": 600,
+                "canvas_height": 200
+              },
+              "pixel_diff": 0,
+              "diff_raw": "0 (0)",
+              "identical": true
+            }
+          ]
         }
       ],
       "totals": {
-        "charts": 5,
-        "identical": 5,
+        "charts": 6,
+        "identical": 6,
         "different": 0,
         "dimensions_mismatch": 0
       },

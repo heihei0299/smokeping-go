@@ -117,6 +117,7 @@ export function TargetPage() {
 
   useEffect(
     () => () => {
+      seqRef.current++;
       abortRef.current?.abort();
     },
     [],
@@ -131,7 +132,9 @@ export function TargetPage() {
     detail.data && detail.data.detail_ranges.length
       ? detail.data.detail_ranges
       : presentation.detail.ranges;
-  const selectedKey = serverSeriesKey || selected?.series_key || "";
+  // The API response is authoritative once it arrives; the shell attribute
+  // only lets the first graph requests overlap the target fetch.
+  const selectedKey = selected?.series_key || serverSeriesKey || "";
 
   function beginRequest(): { signal: AbortSignal; seq: number } {
     abortRef.current?.abort();
@@ -348,10 +351,8 @@ export function TargetPage() {
     }
   }
 
-  const didInit = useRef(false);
   useEffect(() => {
-    if (!selectedKey || didInit.current) return;
-    didInit.current = true;
+    if (!selectedKey) return;
     const nav = parseRangeParams(window.location.search);
     setNavigatorError(
       nav.error ? `时间范围无效：${nav.error}。已显示默认时间档。` : "",
@@ -364,6 +365,10 @@ export function TargetPage() {
     } else {
       void loadStack();
     }
+    return () => {
+      seqRef.current++;
+      abortRef.current?.abort();
+    };
     // With the server-injected series key the initial graph requests start
     // immediately and overlap the target summary/API fetch; later loads are
     // triggered by the range controls.

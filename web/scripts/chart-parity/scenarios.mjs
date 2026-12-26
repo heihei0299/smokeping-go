@@ -36,12 +36,17 @@ export const VARIANTS = [
         { threshold: 3, color: "ff0000", label: "3+" },
       ],
     },
-    scenarioIds: ["target-alpha-stack", "target-alpha-quick-3h", "target-gappy-stack"],
+    scenarioIds: [
+      "target-alpha-stack",
+      "target-alpha-quick-3h",
+      "target-gappy-stack",
+      "compare-default",
+    ],
   },
   {
     id: "uptime-background",
     detail: { uptime_background: true },
-    scenarioIds: ["target-alpha-stack", "target-alpha-quick-24h"],
+    scenarioIds: ["target-alpha-stack", "target-alpha-quick-24h", "compare-default"],
   },
   {
     id: "nodata-unison",

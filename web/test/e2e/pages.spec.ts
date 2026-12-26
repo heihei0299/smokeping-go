@@ -13,13 +13,24 @@ async function expectChartVisible(page: Page, selector: string) {
   await expect(page.locator(`${selector} .uplot canvas`).first()).toBeVisible();
 }
 
+async function expectAllMiniGraphs(page: Page) {
+  const cards = page.locator(".target-card");
+  const count = await cards.count();
+  expect(count).toBeGreaterThan(0);
+  for (let i = 0; i < count; i++) {
+    const card = cards.nth(i);
+    await card.scrollIntoViewIfNeeded();
+    await expect(card.locator(".mini-graph .uplot canvas")).toHaveCount(1);
+  }
+}
+
 test("overview loads cards and mini graphs, and switches ranges", async ({ page }) => {
   const errors = collectErrors(page);
   await page.goto("/");
   await expect(page.locator("#overview-range-buttons")).toBeVisible();
   await expect(page.locator(".target-card", { hasText: "Alpha" })).toBeVisible();
   await expect(page.locator(".target-card", { hasText: "Beta" })).toBeVisible();
-  await expectChartVisible(page, ".mini-graph");
+  await expectAllMiniGraphs(page);
 
   const emptyCard = page.locator(".target-card", { hasText: "Empty Data" });
   // The graph API still returns the series shape when it has no buckets, so
@@ -33,7 +44,7 @@ test("overview loads cards and mini graphs, and switches ranges", async ({ page 
     await expect(
       page.locator(`#overview-range-buttons button[data-range="${range}"]`),
     ).toHaveClass(/active/);
-    await expectChartVisible(page, ".mini-graph");
+    await expectAllMiniGraphs(page);
   }
   expect(errors).toEqual([]);
 });
@@ -164,4 +175,60 @@ test("no-data and API error states are rendered explicitly", async ({ page }) =>
   );
   await page.goto("/");
   await expect(page.locator("main")).toContainText("读取监控数据失败：targets-down");
+});
+
+test("compare keeps invalid time inputs and reports range errors", async ({ page }) => {
+  const errors = collectErrors(page);
+  const targetsResponse = await page.request.get("/api/v1/targets");
+  expect(targetsResponse.ok()).toBe(true);
+  const targetsPayload = (await targetsResponse.json()) as {
+    targets: { id: string; series: { series_key: string }[] }[];
+  };
+  const key = targetsPayload.targets.find((t) => t.id === "alpha")?.series[0]?.series_key;
+  expect(key).toBeTruthy();
+
+  await page.goto(
+    `/compare?series_key=${encodeURIComponent(key as string)}&start=bad&end=bad`,
+  );
+  await expect(page.locator("#compare-panel")).toBeVisible();
+  await expect(page.locator("#time-navigator")).toHaveJSProperty("open", true);
+  await expect(page.locator("#navigator-start")).toHaveValue("bad");
+  await expect(page.locator("#navigator-end")).toHaveValue("bad");
+  await expect(page.locator("#navigator-error")).toContainText("无法解析开始时间");
+  await expect(page.locator("#navigator-error")).toContainText("无法解析结束时间");
+  await expect(page.locator("#compare-message")).toContainText("步长");
+  expect(errors).toEqual([]);
+});
+
+test("compare parses comma-separated, repeated and invalid series keys", async ({ page }) => {
+  const errors = collectErrors(page);
+  const targetsResponse = await page.request.get("/api/v1/targets");
+  const targetsPayload = (await targetsResponse.json()) as {
+    targets: { id: string; series: { probe_name: string; series_key: string }[] }[];
+  };
+  const alpha = targetsPayload.targets
+    .find((t) => t.id === "alpha")
+    ?.series[0]?.series_key;
+  const beta = targetsPayload.targets
+    .find((t) => t.id === "beta")
+    ?.series.find((s) => s.probe_name === "icmp")?.series_key;
+  expect(alpha).toBeTruthy();
+  expect(beta).toBeTruthy();
+
+  const search = new URLSearchParams();
+  search.append("series_key", `not-a-series,${alpha}`);
+  search.append("series_key", `${beta},${alpha}`);
+  search.append("series_key", beta as string);
+  await page.goto(`/compare?${search.toString()}`);
+  await expect(page.locator("#compare-panel")).toBeVisible();
+  await expect(page.locator("#compare-legend .legend-item")).toHaveCount(2);
+  await expect(page.locator("#compare-legend")).toContainText("Alpha");
+  await expect(page.locator("#compare-legend")).toContainText("Beta");
+  await expect(page.locator(".compare-options input:checked")).toHaveCount(2);
+  await expectChartVisible(page, "#multihost-chart");
+  // The invalid key is dropped after /api/v1/targets resolves; the immediate
+  // prefetch of that unvalidated key is expected to 404 once.
+  expect(errors).toEqual([
+    "console: Failed to load resource: the server responded with a status of 404 (Not Found)",
+  ]);
 });

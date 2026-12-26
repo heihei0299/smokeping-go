@@ -11,6 +11,7 @@ import {
   RANGE_LABELS,
   RANGE_TITLES,
   RANGES,
+  type RangeParams,
 } from "../lib/time";
 
 const MAX_COMPARE_SERIES = 24;
@@ -37,7 +38,7 @@ function buildOptions(targets: TargetView[]): CompareOption[] {
   return options;
 }
 
-function parseRequested(search: string): { requested: string[]; selected: Set<string> } {
+export function parseRequested(search: string): { requested: string[]; selected: Set<string> } {
   const selected = new Set<string>();
   const requested: string[] = [];
   const q = new URLSearchParams(search || "");
@@ -54,6 +55,27 @@ function parseRequested(search: string): { requested: string[]; selected: Set<st
   return { requested, selected };
 }
 
+interface InitialRangeState {
+  nav: RangeParams;
+  rawRange: string;
+  rawStart: string;
+  rawEnd: string;
+  error: string;
+}
+
+function readInitialRange(): InitialRangeState {
+  const search = window.location.search;
+  const nav = parseRangeParams(search);
+  const params = new URLSearchParams(search);
+  return {
+    nav,
+    rawRange: params.get("range") || "",
+    rawStart: (params.get("start") || "").trim(),
+    rawEnd: (params.get("end") || "").trim(),
+    error: nav.error ? `时间范围无效：${nav.error}。已使用默认时间范围。` : "",
+  };
+}
+
 interface LoadWindowOptions {
   label: string;
   title: string;
@@ -62,6 +84,10 @@ interface LoadWindowOptions {
 
 export function ComparePage() {
   const presentation = useMemo(() => readPresentation(), []);
+  // Keep the first URL parse for the navigator form: range loading below
+  // rewrites start/end out of the URL, but the old form must still show the
+  // original invalid input and its error.
+  const initialRange = useMemo(readInitialRange, []);
   const [targetState, setTargetState] = useState<{
     status: "loading" | "ready" | "error";
     targets: TargetView[];
@@ -82,7 +108,7 @@ export function ComparePage() {
   const [activeRange, setActiveRange] = useState("");
   const [titleRange, setTitleRange] = useState("");
   const [message, setMessage] = useState("");
-  const [navigatorError, setNavigatorError] = useState("");
+  const [chartError, setChartError] = useState<string | null>(null);
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -99,6 +125,7 @@ export function ComparePage() {
 
   useEffect(
     () => () => {
+      seqRef.current++;
       abortRef.current?.abort();
     },
     [],
@@ -114,6 +141,7 @@ export function ComparePage() {
     const controller = new AbortController();
     abortRef.current = controller;
     const seq = ++seqRef.current;
+    setChartError(null);
     setActiveRange(opts.range || "");
     setTitleRange(opts.title || "");
     setMessage(`正在加载${opts.label}数据…`);
@@ -174,12 +202,9 @@ export function ComparePage() {
   // request immediately while /api/v1/targets loads the picker options. Once
   // options arrive, invalid keys are dropped and the graph is reloaded only
   // when the validated key list differs from the prefetched one.
-  const prefetchedRef = useRef(false);
   useEffect(() => {
-    if (prefetchedRef.current || !requestedInfo.requested.length) return;
-    prefetchedRef.current = true;
-    const nav = parseRangeParams(window.location.search);
-    setNavigatorError(nav.error ? `时间范围无效：${nav.error}。已使用默认时间范围。` : "");
+    if (!requestedInfo.requested.length) return;
+    const nav = initialRange.nav;
     if (nav.active && nav.start != null && nav.end != null) {
       const label = `Navigator Graph（${formatTimeInput(nav.start)} — ${formatTimeInput(nav.end)}）`;
       void loadWindow(requestedInfo.requested, nav.start, nav.end, {
@@ -189,15 +214,18 @@ export function ComparePage() {
       });
       return;
     }
-    const rawRange = new URLSearchParams(window.location.search).get("range") || "";
-    const currentRange = Object.prototype.hasOwnProperty.call(RANGES, rawRange) ? rawRange : "24h";
+    const currentRange = Object.prototype.hasOwnProperty.call(RANGES, initialRange.rawRange)
+      ? initialRange.rawRange
+      : "24h";
     void loadRangeWithKeys(requestedInfo.requested, currentRange);
+    return () => {
+      seqRef.current++;
+      abortRef.current?.abort();
+    };
   }, []);
 
-  const reconciledRef = useRef(false);
   useEffect(() => {
-    if (targetState.status !== "ready" || reconciledRef.current) return;
-    reconciledRef.current = true;
+    if (targetState.status !== "ready") return;
     if (validKey === requestedInfo.requested.join(",")) return;
     if (!valid.length) {
       abortRef.current?.abort();
@@ -205,15 +233,15 @@ export function ComparePage() {
       setMessage("");
       return;
     }
-    const nav = parseRangeParams(window.location.search);
-    setNavigatorError(nav.error ? `时间范围无效：${nav.error}。已使用默认时间范围。` : "");
+    const nav = initialRange.nav;
     if (nav.active && nav.start != null && nav.end != null) {
       const label = `Navigator Graph（${formatTimeInput(nav.start)} — ${formatTimeInput(nav.end)}）`;
       void loadWindow(valid, nav.start, nav.end, { label, title: "Navigator Graph", range: "" });
       return;
     }
-    const rawRange = new URLSearchParams(window.location.search).get("range") || "";
-    const currentRange = Object.prototype.hasOwnProperty.call(RANGES, rawRange) ? rawRange : "24h";
+    const currentRange = Object.prototype.hasOwnProperty.call(RANGES, initialRange.rawRange)
+      ? initialRange.rawRange
+      : "24h";
     void loadRangeWithKeys(valid, currentRange);
   }, [targetState.status, validKey]);
 
@@ -226,12 +254,12 @@ export function ComparePage() {
     });
   }
 
-  const nav = parseRangeParams(window.location.search);
-  const params = new URLSearchParams(window.location.search);
-  const rawStart = (params.get("start") || "").trim();
-  const rawEnd = (params.get("end") || "").trim();
+  const nav = initialRange.nav;
+  const rawStart = initialRange.rawStart;
+  const rawEnd = initialRange.rawEnd;
   const startDefault = nav.active ? formatTimeInput(nav.start) : rawStart;
   const endDefault = nav.active ? formatTimeInput(nav.end) : rawEnd;
+  const displayMessage = chartError ?? message;
 
   return (
     <>
@@ -297,20 +325,21 @@ export function ComparePage() {
             />
           </div>
           <div id="compare-message" class="chart-message" role="status" aria-live="polite">
-            {message}
+            {displayMessage}
           </div>
           <NavigatorForm
             action="/compare"
             hiddenFields={valid.map((key) => ({ name: "series_key", value: key }))}
             startDefault={startDefault}
             endDefault={endDefault}
-            error={navigatorError}
+            error={initialRange.error}
             forceOpen={nav.active || !!nav.error}
           />
           <CompareChart
             data={chart.data}
             presentation={presentation}
             rangeSeconds={chart.rangeSeconds}
+            onRenderError={setChartError}
           />
         </section>
       )}

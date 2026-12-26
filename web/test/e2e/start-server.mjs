@@ -3,6 +3,8 @@
 // agent sync API. No production seed command or test-only endpoint is added.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,11 +14,24 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../../..");
 const port = Number(process.env.E2E_PORT || 18080);
 const base = `http://127.0.0.1:${port}`;
+const upstreamPort = await freePort();
+const upstreamBase = `http://127.0.0.1:${upstreamPort}`;
 const agentToken = "e2e-agent-token-1234567890";
 const tempDir = mkdtempSync(join(tmpdir(), "smokeping-go-e2e-"));
 const binPath = join(tempDir, "smokeping");
 const cfgPath = join(tempDir, "config.yaml");
 const dataDir = join(tempDir, "data");
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const assigned = srv.address().port;
+      srv.close(() => resolve(assigned));
+    });
+  });
+}
 
 console.log(`[e2e] building smokeeping-go binary in ${tempDir}`);
 execFileSync("go", ["build", "-o", binPath, "./cmd/smokeping"], {
@@ -25,7 +40,7 @@ execFileSync("go", ["build", "-o", binPath, "./cmd/smokeping"], {
 });
 
 const config = `server:
-  listen: "127.0.0.1:${port}"
+  listen: "127.0.0.1:${upstreamPort}"
   data_dir: "${dataDir}"
   workers: 16
   freshness: 30m
@@ -88,6 +103,7 @@ writeFileSync(cfgPath, config, { mode: 0o600 });
 
 let stopping = false;
 let exitCode = 0;
+let proxyServer = null;
 
 async function cleanup() {
   if (stopping) return;
@@ -96,6 +112,11 @@ async function cleanup() {
     child.kill("SIGTERM");
   } catch {
     // process may already have exited
+  }
+  try {
+    proxyServer?.close();
+  } catch {
+    // proxy may not be listening yet
   }
   await sleep(300);
   try {
@@ -148,7 +169,7 @@ async function waitReady() {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`${base}/readyz`);
+      const res = await fetch(`${upstreamBase}/readyz`);
       if (res.ok) return;
     } catch {
       // server still starting
@@ -159,7 +180,7 @@ async function waitReady() {
 }
 
 async function sync(results) {
-  const res = await fetch(`${base}/api/v1/agent/sync`, {
+  const res = await fetch(`${upstreamBase}/api/v1/agent/sync`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -213,13 +234,37 @@ try {
   for (let i = 0; i < rounds.length; i += 400) {
     await sync(rounds.slice(i, i + 400));
   }
-  const check = await fetch(`${base}/api/v1/targets`);
+  const check = await fetch(`${upstreamBase}/api/v1/targets`);
   if (!check.ok) throw new Error(`targets check failed: HTTP ${check.status}`);
   const payload = await check.json();
   const alpha = (payload.targets || []).find((t) => t.id === "alpha");
   if (!alpha || !alpha.series?.some((s) => s.has_data)) {
     throw new Error("seed rounds were not visible through /api/v1/targets");
   }
+  proxyServer = createHttpServer((req, res) => {
+    const upstream = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: upstreamPort,
+        method: req.method,
+        path: req.url,
+        headers: req.headers,
+      },
+      (up) => {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+      },
+    );
+    upstream.on("error", () => {
+      if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end("bad gateway");
+    });
+    req.pipe(upstream);
+  });
+  await new Promise((resolve, reject) => {
+    proxyServer.once("error", reject);
+    proxyServer.listen(port, "127.0.0.1", resolve);
+  });
   console.log(`[e2e] seeded ${rounds.length} rounds; server ready at ${base}`);
 } catch (err) {
   console.error("[e2e] startup failed:", err);

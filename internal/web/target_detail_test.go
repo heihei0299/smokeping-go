@@ -135,3 +135,45 @@ func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetDetailAPIInternalErrorAndRateLimit(t *testing.T) {
+	ret := storage.Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	store, err := storage.Open(filepath.Join(t.TempDir(), "target-detail-errors.db"), ret)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute}
+	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
+	rt.Targets = []model.TargetSpec{{ID: "alpha", Title: "Alpha", Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}}
+	rt.Assignments = []model.Assignment{model.AssignmentFor(rt.Targets[0], probe)}
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	failed := doRequest(s, http.MethodGet, "/api/v1/targets/alpha", nil, "", "", false)
+	if failed.Code != http.StatusInternalServerError {
+		t.Fatalf("closed-store target API status = %d, want 500 body=%s", failed.Code, failed.Body.String())
+	}
+
+	store2, err := storage.Open(filepath.Join(t.TempDir(), "target-detail-ratelimit.db"), ret)
+	if err != nil {
+		t.Fatalf("open second store: %v", err)
+	}
+	t.Cleanup(func() { _ = store2.Close() })
+	s2 := New(Deps{Store: store2, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+	s2.readLimiter = newKeyedLimiter(1, 1)
+	if rec := doRequest(s2, http.MethodGet, "/api/v1/targets/alpha", nil, "", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("first target API status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	limited := doRequest(s2, http.MethodGet, "/api/v1/targets/alpha", nil, "", "", false)
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited target API status = %d, want 429", limited.Code)
+	}
+	if limited.Header().Get("Retry-After") == "" {
+		t.Fatal("rate-limited target API response missing Retry-After")
+	}
+}

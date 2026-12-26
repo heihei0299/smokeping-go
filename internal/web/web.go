@@ -75,6 +75,7 @@ type Server struct {
 	assetHash   map[string]string
 	staticData  map[string][]byte
 	staticGzip  map[string][]byte
+	distGzip    map[string][]byte
 	staticFS    fs.FS
 	vite        viteManifest
 	devOrigin   string
@@ -128,7 +129,33 @@ func loadViteManifest(staticFS fs.FS) (viteManifest, error) {
 			return nil, fmt.Errorf("manifest is missing the %s entry", key)
 		}
 	}
+	if err := validateViteManifest(staticFS, manifest); err != nil {
+		return nil, err
+	}
 	return manifest, nil
+}
+
+func validateViteManifest(staticFS fs.FS, manifest viteManifest) error {
+	for key, chunk := range manifest {
+		if chunk.File == "" || !fs.ValidPath(chunk.File) || !strings.HasPrefix(chunk.File, "assets/") {
+			return fmt.Errorf("manifest %q has invalid or unserved file %q", key, chunk.File)
+		}
+		files := append([]string{chunk.File}, chunk.Css...)
+		for _, file := range files {
+			if !fs.ValidPath(file) || !strings.HasPrefix(file, "assets/") {
+				return fmt.Errorf("manifest %q references invalid or unserved asset %q", key, file)
+			}
+			if _, err := fs.Stat(staticFS, path.Join("dist", file)); err != nil {
+				return fmt.Errorf("manifest %q references missing dist/%s: %w", key, file, err)
+			}
+		}
+		for _, imp := range chunk.Imports {
+			if _, ok := manifest[imp]; !ok {
+				return fmt.Errorf("manifest %q imports missing chunk %q", key, imp)
+			}
+		}
+	}
+	return nil
 }
 
 func webDevOrigin() string {
@@ -138,8 +165,13 @@ func webDevOrigin() string {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		panic("web: SMOKEPING_WEB_DEV_SERVER must be an origin like http://127.0.0.1:5173")
+		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		panic("web: SMOKEPING_WEB_DEV_SERVER must be a loopback origin like http://127.0.0.1:5173")
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "localhost", "127.0.0.1", "::1":
+	default:
+		panic("web: SMOKEPING_WEB_DEV_SERVER must use a loopback host (localhost, 127.0.0.1 or ::1)")
 	}
 	return u.Scheme + "://" + u.Host
 }
@@ -163,6 +195,7 @@ func New(deps Deps) *Server {
 	hashes := make(map[string]string)
 	staticData := make(map[string][]byte)
 	staticGzip := make(map[string][]byte)
+	distGzip := make(map[string][]byte)
 	entries, err := fs.ReadDir(staticFS, ".")
 	if err == nil {
 		for _, e := range entries {
@@ -183,15 +216,39 @@ func New(deps Deps) *Server {
 			}
 		}
 	}
+	distAssets, err := fs.ReadDir(staticFS, "dist/assets")
+	if err != nil {
+		panic(fmt.Sprintf("web: embedded Vite assets: %v", err))
+	}
+	for _, e := range distAssets {
+		if e.IsDir() {
+			panic(fmt.Sprintf("web: unexpected directory in dist/assets: %s", e.Name()))
+		}
+		name := "dist/assets/" + e.Name()
+		b, err := fs.ReadFile(staticFS, name)
+		if err != nil {
+			panic(fmt.Sprintf("web: read embedded Vite asset %s: %v", name, err))
+		}
+		if compressibleContentType(mime.TypeByExtension(path.Ext(name))) && len(b) >= gzipMinSize {
+			gz, err := gzipBytes(b)
+			if err != nil {
+				panic(fmt.Sprintf("web: gzip embedded Vite asset %s: %v", name, err))
+			}
+			distGzip[name] = gz
+		}
+	}
 	s := &Server{
 		deps: deps, mux: http.NewServeMux(), assetHash: hashes,
 		staticData: staticData, staticGzip: staticGzip,
-		staticFS: staticFS, vite: manifest, devOrigin: webDevOrigin(),
+		distGzip: distGzip, staticFS: staticFS, vite: manifest, devOrigin: webDevOrigin(),
 		readLimiter:  newKeyedLimiter(30, 120),
 		agentIPLimit: newKeyedLimiter(20, 60),
 		agentIDLimit: newKeyedLimiter(20, 60),
 		authFailures: newAuthFailureTracker(5, time.Second, 5*time.Minute),
 		syncSem:      make(chan struct{}, 16),
+	}
+	if s.devOrigin != "" {
+		deps.Logger.Warn("web: Vite dev server enabled", "origin", s.devOrigin)
 	}
 	funcs := template.FuncMap{"asset": s.assetURL, "viteEntry": s.viteEntry}
 	s.homeTmpl = parseTemplates(funcs, "templates/layout.html", "templates/index.html")
@@ -256,7 +313,7 @@ func (s *Server) viteEntry(page string) template.HTML {
 		}
 		chunk, ok := s.vite[key]
 		if !ok {
-			return
+			panic(fmt.Sprintf("web: Vite manifest has no chunk %q", key))
 		}
 		seen[key] = true
 		for _, imp := range chunk.Imports {
@@ -342,7 +399,11 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(name, "dist/") {
-		s.serveDistAsset(w, r, name)
+		if strings.HasPrefix(name, "dist/assets/") {
+			s.serveDistAsset(w, r, name)
+		} else {
+			http.NotFound(w, r)
+		}
 		return
 	}
 	if strings.Contains(name, "/") {
@@ -375,6 +436,10 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveDistAsset(w http.ResponseWriter, r *http.Request, name string) {
+	if !strings.HasPrefix(name, "dist/assets/") {
+		http.NotFound(w, r)
+		return
+	}
 	clean := path.Clean(name)
 	if clean != name {
 		http.NotFound(w, r)
@@ -385,22 +450,15 @@ func (s *Server) serveDistAsset(w http.ResponseWriter, r *http.Request, name str
 		http.NotFound(w, r)
 		return
 	}
-	if strings.HasPrefix(name, "dist/assets/") {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
-		w.Header().Set("Cache-Control", "no-cache")
-	}
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	ct := mime.TypeByExtension(path.Ext(name))
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	if len(data) >= gzipMinSize && acceptsGzip(r) &&
-		compressibleContentType(mime.TypeByExtension(path.Ext(name))) {
-		if gz, gerr := gzipBytes(data); gerr == nil {
-			w.Header().Set("Content-Encoding", "gzip")
-			w.Header().Add("Vary", "Accept-Encoding")
-			data = gz
-		}
+	if gz, ok := s.distGzip[name]; ok && acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		data = gz
 	}
 	http.ServeContent(w, r, path.Base(name), time.Time{}, bytes.NewReader(data))
 }

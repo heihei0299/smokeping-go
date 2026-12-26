@@ -334,6 +334,8 @@ describe("chart component lifecycles", () => {
       <CompareChart data={normalGraph} presentation={presentation} rangeSeconds={180} />,
     );
     expect(mocks.createOverlayChart).toHaveBeenCalledTimes(1);
+    const footer = container.querySelector("#compare-footer");
+    expect(footer?.getAttribute("aria-live")).toBe("polite");
     const legend = container.querySelector("#compare-legend .legend-name");
     expect(legend?.textContent).toBe("Test / Alpha / icmp");
     const chartEl = container.querySelector("#multihost-chart") as HTMLElement;
@@ -355,6 +357,59 @@ describe("chart component lifecycles", () => {
     );
     expect(mocks.createOverlayChart).toHaveBeenCalledTimes(2);
     await emptyMount.unmount();
+  });
+
+  it("CompareChart reports render failure and clears it on the next response", async () => {
+    const onRenderError = vi.fn();
+    mocks.createOverlayChart.mockImplementationOnce(() => {
+      throw new Error("boom");
+    });
+    const { container, unmount } = await mount(
+      <CompareChart
+        data={normalGraph}
+        presentation={presentation}
+        rangeSeconds={180}
+        onRenderError={onRenderError}
+      />,
+    );
+    expect(onRenderError).toHaveBeenCalledWith("对比图渲染失败。");
+    expect(container.querySelector("#multihost-chart")?.textContent).toBe("");
+    expect(container.querySelector("#multihost-chart .uplot")).toBeNull();
+
+    const second = loadSecondSeries();
+    await act(async () => {
+      render(
+        <CompareChart
+          data={second}
+          presentation={presentation}
+          rangeSeconds={180}
+          onRenderError={onRenderError}
+        />,
+        container,
+      );
+    });
+    expect(mocks.createOverlayChart).toHaveBeenCalledTimes(2);
+    expect(onRenderError).toHaveBeenLastCalledWith(null);
+    await unmount();
+  });
+
+  it("DetailChart clears a render error when later data has no chart", async () => {
+    mocks.createDetailChart.mockImplementationOnce(() => {
+      throw new Error("boom");
+    });
+    const { container, unmount } = await mount(DetailProps());
+    expect(container.querySelector(".detail-message")?.textContent).toBe("渲染失败：boom");
+
+    const empty = buildDetailRows({ series: [] });
+    await act(async () => {
+      render(
+        DetailProps({ rows: empty, payload: { ...normalGraph, series: [] }, upper: null }),
+        container,
+      );
+    });
+    expect(container.querySelector(".detail-message")?.textContent).toBe("");
+    expect(mocks.createDetailChart).toHaveBeenCalledTimes(1);
+    await unmount();
   });
 
   function loadSecondSeries(): GraphResponse {

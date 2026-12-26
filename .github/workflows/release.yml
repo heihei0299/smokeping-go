@@ -38,8 +38,10 @@ jobs:
           npm run test
       - name: Frontend build and freshness check
         run: |
+          set -euo pipefail
           (cd web && npm run build)
           git diff --exit-code -- internal/web/static/dist
+          test -z "$(git ls-files --others --exclude-standard -- internal/web/static/dist)"
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install --with-deps chromium

@@ -4,7 +4,7 @@
 旧实现基线提交：`c575cb8`（`internal/web/static/app.js` + `jstest/app.test.cjs`）
 新实现：Go 页面壳 + `web/src`（Preact 11 / TypeScript / Vite 8 / uPlot 1.6.32）
 
-全量折线图对照（原版 `c575cb8` vs 当前实现，48 个场景、108 对图表，像素一致 108/108）见 [chart-parity/REPORT.md](../chart-parity/REPORT.md)。
+全量折线图对照（原版 `c575cb8` vs 当前实现，50 个场景、110 对图表，像素一致 110/110）见 [chart-parity/REPORT.md](../chart-parity/REPORT.md)。
 
 ## 1. 页面与 URL 参数矩阵
 
@@ -52,10 +52,10 @@
 | `buildDetailRows`、`smokeFallbackRuns`、`detailSource`、`fitChartWidth`、`overviewLabels`、`seriesLabel`、`detailLegendModel`、`detailTableModel` | `web/src/lib/detail.ts` | 同上 + fixture 测试 |
 | `buildOverlay`、图例格式化、`overviewLabels` | `web/src/lib/overlay.ts`、`web/src/charts/createChart.ts` | `core.test.ts` 的 overlay 测试迁入 `buildOverlayPlot` |
 | `loadPresentation` | `web/src/lib/presentation.ts` | 组件测试 + Go `data-presentation` 测试 |
-| 详情绘图层（smoke/loss/uptime/nodata/median band/findmax） | `web/src/charts/detailDraw.ts`、`web/src/lib/detail.ts` | `fixtures.test.ts` + `components.test.tsx` |
+| 详情绘图层（smoke/loss/uptime/nodata/median band/findmax） | `web/src/charts/detailDraw.ts`、`web/src/lib/detail.ts` | `web/src/charts/detailDraw.test.ts` + `fixtures.test.ts` + `components.test.tsx` |
 | `initDetail` / `initMinis` / `initCompare` | `web/src/pages/*.tsx` + `web/src/components/*.tsx` | Vitest 组件/生命周期 + Playwright 关键流程 |
 
-测试数量：旧 32 个 Node 用例全部有 Vitest 对应断言；新增 API 客户端、畸形数据、fixture、组件 DOM 与图表生命周期（20 次切换销毁重建）测试，共 65 个 Vitest 用例。Playwright 4 个场景覆盖总览范围切换、详情堆叠/快捷范围/Navigator、对比增删重绘、无数据/接口错误。
+测试数量：旧 32 个 Node 用例全部有 Vitest 对应断言；新增 API 客户端、畸形数据、fixture、组件 DOM、绘图分层与图表生命周期（20 次切换销毁重建）测试，共 74 个 Vitest 用例。Playwright 6 个场景覆盖总览范围切换、详情堆叠/快捷范围/Navigator、对比增删重绘、无数据/接口错误、无效时间输入报错、逗号分隔/重复/无效 `series_key` 的对比选择解析。
 
 ## 5. 资源体积（gzip -9）
 
@@ -91,8 +91,9 @@ git worktree add --detach /tmp/smokeping-legacy c575cb8
 # 新实现
 go build -o /tmp/smokeping-new ./cmd/smokeping
 
-# 截图与指标：脚本启动临时 SQLite、通过 POST /api/v1/agent/sync 注入 540 轮
-# 合成数据，再使用 Chromium 抓取上面的 11 个场景（输出本目录 PNG + JSON）。
+# 截图与指标：E0 阶段一次性人工采样（启动临时 SQLite、通过 POST /api/v1/agent/sync
+# 注入 540 轮合成数据后用 Chromium 截取 11 个场景）。仓库未保留该一次性采样脚本；
+# 日常回归使用 web 的 Vitest 与 Playwright，图表对照使用 scripts/chart-parity。
 ```
 
 生产二进制不含 seed 接口；浏览器回归由 `web/test/e2e/start-server.mjs` 使用临时 Go 二进制与临时 SQLite 完成。
