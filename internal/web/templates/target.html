@@ -48,6 +48,27 @@
     </div>
   </div>
   <div id="chart-message" class="chart-message" role="status" aria-live="polite"></div>
+  <details class="time-navigator" id="time-navigator">
+    <summary>时间范围（Navigator）</summary>
+    <form method="get" action="/target/{{.Target.ID}}" class="time-range-form" id="navigator-form">
+      <input type="hidden" name="probe" value="{{.Selected.ProbeName}}">
+      <label>起始时间
+        <input type="text" name="start" id="navigator-start" placeholder="YYYY-MM-DD HH:MM" autocomplete="off">
+      </label>
+      <label>结束时间
+        <input type="text" name="end" id="navigator-end" placeholder="YYYY-MM-DD HH:MM" autocomplete="off">
+      </label>
+      <button type="submit" class="button">生成 Navigator Graph</button>
+    </form>
+    <p class="navigator-error" id="navigator-error" role="alert"></p>
+  </details>
+  <article class="detail-range navigator-range" id="detail-navigator"
+    data-range-seconds="0" data-description="Navigator Graph" hidden>
+    <h3 class="detail-title">Navigator Graph</h3>
+    <div class="detail-message" role="status" aria-live="polite"></div>
+    <div class="detail-plot"></div>
+    <div class="detail-legend" aria-label="图例"></div>
+  </article>
   <div id="detail-ranges" class="detail-ranges">
     {{range .DetailRanges}}
     <article class="detail-range" data-range-seconds="{{.RangeSeconds}}" data-description="{{.Description}}">

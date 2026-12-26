@@ -39,6 +39,20 @@
     </div>
   </div>
   <div id="compare-message" class="chart-message" role="status" aria-live="polite"></div>
+  <details class="time-navigator" id="time-navigator">
+    <summary>时间范围（Navigator）</summary>
+    <form method="get" action="/compare" class="time-range-form" id="navigator-form">
+      {{range .CompareKeyList}}<input type="hidden" name="series_key" value="{{.}}">{{end}}
+      <label>起始时间
+        <input type="text" name="start" id="navigator-start" placeholder="YYYY-MM-DD HH:MM" autocomplete="off">
+      </label>
+      <label>结束时间
+        <input type="text" name="end" id="navigator-end" placeholder="YYYY-MM-DD HH:MM" autocomplete="off">
+      </label>
+      <button type="submit" class="button">生成 Navigator Graph</button>
+    </form>
+    <p class="navigator-error" id="navigator-error" role="alert"></p>
+  </details>
   <div id="compare-legend" class="graph-legend" aria-label="图例"></div>
   <div id="multihost-chart" class="chart"></div>
   <div id="compare-footer" class="graph-footer" aria-live="polite"></div>

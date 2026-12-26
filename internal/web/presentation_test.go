@@ -1,0 +1,355 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"html"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/storage"
+)
+
+func TestProbeDescription(t *testing.T) {
+	cases := []struct {
+		name string
+		spec model.ProbeSpec
+		want string
+	}{
+		{"ping", model.ProbeSpec{Type: model.ProbePing, PayloadSize: 56}, "ICMP Echo Pings (56 Bytes)"},
+		{"ping without payload", model.ProbeSpec{Type: model.ProbePing}, "ICMP Echo Pings"},
+		{"tcping", model.ProbeSpec{Type: model.ProbeTCP, Port: 443, PayloadSize: 56}, "TCP Connect"},
+		{"udping echo", model.ProbeSpec{Type: model.ProbeUDP, Mode: model.UDPReply, PayloadSize: 32}, "UDP Echo Pings (32 Bytes)"},
+		{"udping empty mode is echo", model.ProbeSpec{Type: model.ProbeUDP, PayloadSize: 32}, "UDP Echo Pings (32 Bytes)"},
+		{"udping closed", model.ProbeSpec{Type: model.ProbeUDP, Mode: model.UDPClosed, PayloadSize: 48}, "UDP Closed Port (48 Bytes)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := probeDescription(tc.spec); got != tc.want {
+				t.Fatalf("probeDescription = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGraphAndSeriesAPIsReturnProbeDesc(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := storage.Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	store, err := storage.Open(filepath.Join(t.TempDir(), "probe-desc.db"), ret)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.SetClock(func() time.Time { return base })
+
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	probes := []model.ProbeSpec{
+		{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, PayloadSize: 56},
+		{Name: "tcp", Type: model.ProbeTCP, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, Port: 443},
+		{Name: "echo", Type: model.ProbeUDP, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, Port: 7, Mode: model.UDPReply, PayloadSize: 32},
+		{Name: "closed", Type: model.ProbeUDP, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, Port: 9, Mode: model.UDPClosed, PayloadSize: 48},
+	}
+	want := map[string]string{
+		"icmp":   "ICMP Echo Pings (56 Bytes)",
+		"tcp":    "TCP Connect",
+		"echo":   "UDP Echo Pings (32 Bytes)",
+		"closed": "UDP Closed Port (48 Bytes)",
+	}
+	var assignments []model.Assignment
+	var keys []string
+	for _, probe := range probes {
+		a := model.AssignmentFor(model.TargetSpec{
+			ID: probe.Name, Title: probe.Name, Group: "Test", Host: "192.0.2.1", Probes: []string{probe.Name},
+		}, probe)
+		assignments = append(assignments, a)
+		keys = append(keys, a.SeriesKey)
+	}
+	if err := store.RegisterAssignments(ctx, assignments); err != nil {
+		t.Fatal(err)
+	}
+	rounds := make([]model.Round, 0, len(assignments))
+	for _, a := range assignments {
+		rounds = append(rounds, model.Round{
+			SeriesKey: a.SeriesKey, ScheduledAt: base, Sent: 5, Received: 5,
+			RTTMinUS: 1000, RTTMedianUS: 2000, RTTAvgUS: 2000, RTTMaxUS: 3000,
+			DurationMS: 10, Resolved: "192.0.2.1",
+		})
+	}
+	if _, err := store.IngestRounds(ctx, rounds); err != nil {
+		t.Fatal(err)
+	}
+	rt.Assignments = assignments
+	rt.Probes = map[string]model.ProbeSpec{}
+	for _, probe := range probes {
+		rt.Probes[probe.Name] = probe
+	}
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	from := url.QueryEscape(base.Format(time.RFC3339))
+	to := url.QueryEscape(base.Add(time.Minute).Format(time.RFC3339))
+	q := url.Values{}
+	for _, key := range keys {
+		q.Add("series_key", key)
+	}
+	q.Set("from", base.Format(time.RFC3339))
+	q.Set("to", base.Add(time.Minute).Format(time.RFC3339))
+	q.Set("step", "1m")
+	rec := doRequest(s, http.MethodGet, "/api/v1/graph?"+q.Encode(), nil, "", "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("graph status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var graphPayload struct {
+		Series []struct {
+			SeriesKey       string `json:"series_key"`
+			ProbeDesc       string `json:"probe_desc"`
+			IntervalSeconds int64  `json:"interval_seconds"`
+		} `json:"series"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &graphPayload); err != nil {
+		t.Fatalf("decode graph: %v", err)
+	}
+	if len(graphPayload.Series) != len(assignments) {
+		t.Fatalf("got %d series, want %d", len(graphPayload.Series), len(assignments))
+	}
+	byKey := make(map[string]string, len(graphPayload.Series))
+	intervalByKey := make(map[string]int64, len(graphPayload.Series))
+	for _, series := range graphPayload.Series {
+		byKey[series.SeriesKey] = series.ProbeDesc
+		intervalByKey[series.SeriesKey] = series.IntervalSeconds
+	}
+	for i, probe := range probes {
+		if got := byKey[assignments[i].SeriesKey]; got != want[probe.Name] {
+			t.Fatalf("%s probe_desc = %q, want %q", probe.Name, got, want[probe.Name])
+		}
+		if got := intervalByKey[assignments[i].SeriesKey]; got != 60 {
+			t.Fatalf("%s interval_seconds = %d, want 60", probe.Name, got)
+		}
+	}
+
+	seriesRec := doRequest(s, http.MethodGet,
+		"/api/v1/series?series_key="+assignments[0].SeriesKey+"&from="+from+"&to="+to+"&step=1m",
+		nil, "", "", false)
+	if seriesRec.Code != http.StatusOK {
+		t.Fatalf("series status = %d body=%s", seriesRec.Code, seriesRec.Body.String())
+	}
+	var seriesPayload struct {
+		ProbeDesc string `json:"probe_desc"`
+	}
+	if err := json.Unmarshal(seriesRec.Body.Bytes(), &seriesPayload); err != nil {
+		t.Fatalf("decode series: %v", err)
+	}
+	if seriesPayload.ProbeDesc != want["icmp"] {
+		t.Fatalf("series probe_desc = %q, want %q", seriesPayload.ProbeDesc, want["icmp"])
+	}
+}
+
+type renderedPresentation struct {
+	Overview struct {
+		Width        int   `json:"width"`
+		Height       int   `json:"height"`
+		RangeSeconds int64 `json:"range_seconds"`
+	} `json:"overview"`
+	Detail struct {
+		Width          int     `json:"width"`
+		Height         int     `json:"height"`
+		Logarithmic    bool    `json:"logarithmic"`
+		LossBackground bool    `json:"loss_background"`
+		NodataColor    *string `json:"nodata_color"`
+		LossColors     []struct {
+			Threshold float64 `json:"threshold"`
+			Color     string  `json:"color"`
+			Label     string  `json:"label"`
+		} `json:"loss_colors"`
+		Ranges []struct {
+			Description  string `json:"description"`
+			RangeSeconds int64  `json:"range_seconds"`
+		} `json:"ranges"`
+		UptimeColors []struct {
+			Threshold float64 `json:"threshold"`
+			Color     string  `json:"color"`
+			Label     string  `json:"label"`
+		} `json:"uptime_colors"`
+	} `json:"detail"`
+	Multihost struct {
+		Colors []string `json:"colors"`
+	} `json:"multihost"`
+}
+
+func extractPresentation(t *testing.T, body string) renderedPresentation {
+	t.Helper()
+	const marker = `data-presentation="`
+	start := strings.Index(body, marker)
+	if start < 0 {
+		t.Fatalf("page is missing the data-presentation attribute")
+	}
+	start += len(marker)
+	end := strings.Index(body[start:], `"`)
+	if end < 0 {
+		t.Fatalf("unterminated data-presentation attribute")
+	}
+	raw := html.UnescapeString(body[start : start+end])
+	var payload renderedPresentation
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("decode data-presentation %q: %v", raw, err)
+	}
+	return payload
+}
+
+func TestPresentationDataAttributeOnPages(t *testing.T) {
+	ret := storage.Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	store, err := storage.Open(filepath.Join(t.TempDir(), "pages.db"), ret)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	p := config.DefaultPresentation()
+	p.Overview.Width = 640
+	p.Overview.Height = 60
+	p.Overview.Range = 2 * time.Hour
+	p.Detail.Width = 700
+	p.Detail.Height = 220
+	p.Detail.Logarithmic = true
+	p.Detail.LossBackground = true
+	p.Detail.NodataColor = "aabbcc"
+	p.Detail.LossColors = []config.ColorThreshold{
+		{Threshold: 0, Color: "112233", Label: "zero"},
+		{Threshold: 2, Color: "445566", Label: "two"},
+	}
+	p.Multihost.Colors = []string{"abcdef", "123456"}
+	rt.Presentation = p
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	for _, path := range []string{"/", "/compare"} {
+		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d body=%s", path, rec.Code, rec.Body.String())
+		}
+		payload := extractPresentation(t, rec.Body.String())
+		if payload.Overview.Width != 640 || payload.Overview.Height != 60 || payload.Overview.RangeSeconds != 7200 {
+			t.Fatalf("GET %s overview payload = %+v", path, payload.Overview)
+		}
+		if payload.Detail.Width != 700 || payload.Detail.Height != 220 {
+			t.Fatalf("GET %s detail payload = %+v", path, payload.Detail)
+		}
+		if !payload.Detail.Logarithmic || !payload.Detail.LossBackground {
+			t.Fatalf("GET %s detail options payload = %+v", path, payload.Detail)
+		}
+		if payload.Detail.NodataColor == nil || *payload.Detail.NodataColor != "#aabbcc" {
+			t.Fatalf("GET %s nodata color payload = %+v", path, payload.Detail.NodataColor)
+		}
+		if len(payload.Detail.LossColors) != 2 || payload.Detail.LossColors[0].Threshold != 0 ||
+			payload.Detail.LossColors[0].Color != "#112233" || payload.Detail.LossColors[1].Label != "two" {
+			t.Fatalf("GET %s loss colors payload = %+v", path, payload.Detail.LossColors)
+		}
+		if len(payload.Detail.Ranges) != 4 || payload.Detail.Ranges[0].Description != "Last 3 Hours" ||
+			payload.Detail.Ranges[0].RangeSeconds != 10800 {
+			t.Fatalf("GET %s ranges payload = %+v", path, payload.Detail.Ranges)
+		}
+		if len(payload.Detail.UptimeColors) != 8 || payload.Detail.UptimeColors[0].Color != "#ffd3d3" {
+			t.Fatalf("GET %s uptime colours payload = %+v", path, payload.Detail.UptimeColors)
+		}
+		if len(payload.Multihost.Colors) != 2 || payload.Multihost.Colors[0] != "#abcdef" ||
+			payload.Multihost.Colors[1] != "#123456" {
+			t.Fatalf("GET %s multihost colours payload = %+v", path, payload.Multihost.Colors)
+		}
+		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") {
+			t.Fatalf("GET %s CSP = %q", path, csp)
+		}
+	}
+}
+
+func TestComparePageProvidesFooterAndTitleHooks(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "hooks.db"), storage.Retention{
+		Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, PayloadSize: 56}
+	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
+	rt.Targets = []model.TargetSpec{{ID: "alpha", Title: "Alpha", Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}}
+	rt.Assignments = []model.Assignment{model.AssignmentFor(rt.Targets[0], probe)}
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	rec := doRequest(s, http.MethodGet, "/compare?series_key="+rt.Assignments[0].SeriesKey, nil, "", "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("compare status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`id="compare-footer"`, `id="compare-title-range"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("compare page missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		`id="navigator-form"`, `id="time-navigator"`, `id="navigator-error"`,
+		`name="start"`, `name="end"`, `id="navigator-start"`, `id="navigator-end"`,
+		`name="series_key" value="` + rt.Assignments[0].SeriesKey + `"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("compare page missing navigator markup %q", want)
+		}
+	}
+}
+
+func TestEmbeddedAppScriptHasLegendAndAxisContracts(t *testing.T) {
+	s := newTestServer(testRuntime(), nil)
+	rec := doRequest(s, http.MethodGet, "/static/app.js", nil, "", "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("app.js status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"data-presentation",
+		"median RTT from",
+		"med RTT",
+		"av sd",
+		"various probes",
+		"probe_desc",
+		"formatSecondsSI",
+		"Seconds",
+		"rrdAxisValues",
+		"buildFooter",
+		"detail-ranges",
+		"lossPalette",
+		"smokeColor",
+		"detailUpperLimits",
+		"median rtt:",
+		"packet loss:",
+		"loss color:",
+		"probe:",
+		"(Not enough pings to draw any smoke.)",
+		"parseTimeInput",
+		"parseRangeParams",
+		"formatTimeInput",
+		"lcback",
+		"lossBackgroundColor",
+		"lossLegendBins",
+		"uptimePalette",
+		"uptimeBinAt",
+		"Link Up:",
+		"distr: 3",
+		"navigator-form",
+		"navigator-error",
+		"detail-navigator",
+		"data-table-summary",
+		"Navigator Graph",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}

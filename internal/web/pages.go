@@ -37,6 +37,9 @@ type PageData struct {
 	Notifications  []NotificationRecord
 	CompareOptions []CompareOption
 	CompareKeys    string
+	// CompareKeyList is the selected series list for hidden navigator form
+	// fields; CompareKeys stays the comma-separated chart data attribute.
+	CompareKeyList []string
 	CompareCount   int
 	// PresentationJSON carries the display configuration as escaped data for
 	// the same-origin script; see layout.html and presentation.go.
@@ -46,9 +49,6 @@ type PageData struct {
 func (s *Server) render(w http.ResponseWriter, r *http.Request, tmplName string, data PageData) {
 	var buf bytes.Buffer
 	data.Version = s.deps.Version
-	if rt, err := s.runtime(); err == nil {
-		data.PresentationJSON = presentationJSON(rt.Presentation)
-	}
 	tmpl := s.homeTmpl
 	switch tmplName {
 	case "target":
@@ -83,7 +83,10 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "读取通知状态失败", http.StatusInternalServerError)
 		return
 	}
-	s.render(w, r, "home", PageData{Title: "概览", Groups: groups, Notifications: notifications})
+	s.render(w, r, "home", PageData{
+		Title: "概览", Groups: groups, Notifications: notifications,
+		PresentationJSON: presentationJSON(rt.Presentation),
+	})
 }
 
 func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +159,7 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "target", PageData{
 		Title: target.Title, Target: *target, Selected: selected,
 		HasSelected: true, DetailRanges: detailRanges, Alerts: alerts,
+		PresentationJSON: presentationJSON(rt.Presentation),
 	})
 }
 
@@ -208,10 +212,12 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, "compare", PageData{
-		Title:          "多主机对比",
-		CompareOptions: options,
-		CompareKeys:    strings.Join(valid, ","),
-		CompareCount:   len(valid),
+		Title:            "多主机对比",
+		CompareOptions:   options,
+		CompareKeys:      strings.Join(valid, ","),
+		CompareKeyList:   valid,
+		CompareCount:     len(valid),
+		PresentationJSON: presentationJSON(rt.Presentation),
 	})
 }
 
