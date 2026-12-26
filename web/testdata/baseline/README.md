@@ -4,6 +4,8 @@
 旧实现基线提交：`c575cb8`（`internal/web/static/app.js` + `jstest/app.test.cjs`）
 新实现：Go 页面壳 + `web/src`（Preact 11 / TypeScript / Vite 8 / uPlot 1.6.32）
 
+全量折线图对照（原版 `c575cb8` vs 当前实现，48 个场景、108 对图表，像素一致 108/108）见 [chart-parity/REPORT.md](../chart-parity/REPORT.md)。
+
 ## 1. 页面与 URL 参数矩阵
 
 | 页面 | 路由 | 关键查询参数 | 初始行为 |

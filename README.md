@@ -141,6 +141,14 @@ go test -count=1 ./e2e            # 构建真实二进制，含 agent / webhook 
 git diff --exit-code -- internal/web/static/dist   # 构建产物新鲜度
 ```
 
+全量折线图对照（原版提交 `c575cb8` 与当前工作树，固定时钟、同一批合成数据，按像素比较）：
+
+```bash
+cd web && PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run capture:charts
+```
+
+需要 git、Go、Playwright Chromium 和 ImageMagick（`magick compare`）。结果写入 [web/testdata/chart-parity/REPORT.md](web/testdata/chart-parity/REPORT.md)：48 个场景、108 对图表，全部像素一致；并排图与每个场景的原版/当前截图保存在同目录。
+
 ## 与 Perl 版 SmokePing 的差异
 
 - YAML 配置，不支持 `@include` / `@define` 或 Perl 探测模块；迁移需手工重写配置。

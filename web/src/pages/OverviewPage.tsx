@@ -88,9 +88,14 @@ export function OverviewPage() {
   useEffect(() => {
     if (targetState.status !== "ready") return;
     const keys: string[] = [];
-    for (const t of targetState.targets) {
-      for (const sv of t.series || []) {
-        if (!keys.includes(sv.series_key)) keys.push(sv.series_key);
+    // Keep the legacy request order: groups sorted by name, then targets in
+    // configuration order. It does not change the mini graphs, but keeps the
+    // batched graph API request identical to the pre-rewrite page.
+    for (const group of buildGroups(targetState.targets)) {
+      for (const t of group.targets) {
+        for (const sv of t.series || []) {
+          if (!keys.includes(sv.series_key)) keys.push(sv.series_key);
+        }
       }
     }
     const seq = ++miniSeq.current;
