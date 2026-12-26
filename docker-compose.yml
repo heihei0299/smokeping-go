@@ -1,0 +1,31 @@
+services:
+  smokeping:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: smokeping-go:${VERSION:-dev}
+    container_name: smokeping
+    restart: unless-stopped
+    ports:
+      # Publish on loopback only. Put an authenticated TLS reverse proxy in
+      # front before exposing the read-only UI to other hosts.
+      - "127.0.0.1:${SMOKEPING_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/config.yaml:/etc/smokeping/config.yaml:ro
+      - smokeping-data:/var/lib/smokeping
+    # Unprivileged ICMP datagram sockets need the container's ping group range
+    # to include the service gid. Raw sockets additionally need CAP_NET_RAW.
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
+    cap_add:
+      - NET_RAW
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  smokeping-data:

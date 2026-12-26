@@ -199,6 +199,7 @@ type Point struct {
 	RTTAvg     *float64 `json:"rtt_avg_ms"`
 	RTTMin     *float64 `json:"rtt_min_ms"`
 	RTTMax     *float64 `json:"rtt_max_ms"`
+	RTTStddev  *float64 `json:"rtt_stddev_ms,omitempty"`
 	LossPct    *float64 `json:"loss_pct"`
 	RoundCount int      `json:"round_count,omitempty"`
 }

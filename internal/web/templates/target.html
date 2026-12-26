@@ -43,8 +43,8 @@
   data-series-key="{{.Selected.Key}}" data-probe="{{.Selected.ProbeName}}">
   <div class="chart-toolbar">
     <div>
-      <h2>{{.Selected.ProbeName}} 延迟与丢包</h2>
-      <p class="muted">悬停查看数据点；没有数据的时段留空。</p>
+      <h2>{{.Selected.ProbeName}} 延迟详情</h2>
+      <p class="muted">黑色中位 RTT 线、浅灰样本范围带、深色 ±标准差带与按丢包率着色的标记；可框选放大，双击重置。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
     </div>
     <div class="range-buttons" role="group" aria-label="时间范围">
       <button type="button" data-range="1h">1 小时</button>
@@ -56,13 +56,13 @@
     </div>
   </div>
   <div id="chart-message" class="chart-message" role="status" aria-live="polite"></div>
+  <div id="chart-stats" class="chart-stats" aria-label="统计信息"></div>
   <div id="chart" class="chart"></div>
-  <div id="loss-chart" class="chart chart-loss" aria-label="丢包率图表"></div>
   <details class="data-table-wrap">
     <summary>查看数据表</summary>
     <div class="table-scroll">
       <table class="data-table" id="series-table">
-        <thead><tr><th>时间</th><th>中位 ms</th><th>平均 ms</th><th>最小 ms</th><th>最大 ms</th><th>丢包 %</th></tr></thead>
+        <thead><tr><th>时间</th><th>中位 ms</th><th>平均 ms</th><th>最小 ms</th><th>最大 ms</th><th>标准差 ms</th><th>丢包 %</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

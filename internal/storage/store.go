@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS rollup_5m (
 	max_us REAL,
 	weighted_avg_sum_us REAL NOT NULL,
 	median_sum_us REAL NOT NULL,
+	stddev_sum_us REAL NOT NULL DEFAULT 0,
 	valid_rounds INTEGER NOT NULL,
 	PRIMARY KEY(series_id, bucket)
 ) STRICT;
@@ -110,6 +111,7 @@ CREATE TABLE IF NOT EXISTS rollup_1h (
 	max_us REAL,
 	weighted_avg_sum_us REAL NOT NULL,
 	median_sum_us REAL NOT NULL,
+	stddev_sum_us REAL NOT NULL DEFAULT 0,
 	valid_rounds INTEGER NOT NULL,
 	PRIMARY KEY(series_id, bucket)
 ) STRICT;
@@ -204,6 +206,10 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := ensureRollupStddev(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Store{
 		db:        db,
 		retention: retention,
@@ -228,7 +234,7 @@ func Open(path string, retention Retention) (*Store, error) {
 			return nil, cleanupErr
 		}
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value='2'`); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','3') ON CONFLICT(key) DO UPDATE SET value='3'`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("storage: record schema version: %w", err)
 	}
@@ -292,6 +298,48 @@ func ensureAlertPendingGeneration(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("storage: add alert_pending generation: %w", err)
 	}
 	return nil
+}
+
+// ensureRollupStddev upgrades databases created before rollup tables carried
+// the stddev aggregate. New databases already get the column from schema.
+func ensureRollupStddev(ctx context.Context, db *sql.DB) error {
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		found, err := tableHasColumn(ctx, db, table, "stddev_sum_us")
+		if err != nil {
+			return err
+		}
+		if found {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN stddev_sum_us REAL NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("storage: add %s stddev_sum_us: %w", table, err)
+		}
+	}
+	return nil
+}
+
+func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, fmt.Errorf("storage: inspect %s schema: %w", table, err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("storage: scan %s schema: %w", table, err)
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("storage: iterate %s schema: %w", table, err)
+	}
+	return found, nil
 }
 
 // SetClock replaces the clock. It exists for deterministic tests.

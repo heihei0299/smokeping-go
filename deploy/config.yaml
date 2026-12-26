@@ -1,0 +1,42 @@
+# SmokePing Go container configuration.
+# Mounted at /etc/smokeping/config.yaml by docker-compose.yml.
+server:
+  # Inside the container the service must listen on all interfaces so the
+  # host port mapping can reach it. Publish only on 127.0.0.1 by default.
+  listen: "0.0.0.0:8080"
+  data_dir: "/var/lib/smokeping"
+  workers: 64
+  freshness: 10m
+
+storage:
+  raw: 48h
+  rollup_5m: 720h
+  rollup_1h: 17520h
+
+probes:
+  icmp:
+    type: ping
+    family: auto
+    samples: 5
+    spacing: 200ms
+    timeout: 2s
+    interval: 60s
+  https:
+    type: tcping
+    port: 443
+    samples: 3
+    spacing: 200ms
+    timeout: 2s
+    interval: 60s
+
+targets:
+  - id: loopback
+    title: Loopback (ICMP)
+    group: Lab
+    host: 127.0.0.1
+    probes: [icmp]
+  - id: example-https
+    title: Example HTTPS
+    group: Internet
+    host: example.com
+    probes: [icmp, https]

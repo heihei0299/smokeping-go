@@ -1,0 +1,50 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>多主机对比</h1>
+    <p class="muted">选择探测系列后叠加中位 RTT 折线与 ±标准差带，图例统计口径与原版一致。</p>
+  </div>
+</div>
+
+<section class="panel compare-picker">
+  <h2>选择探测系列（最多 24 个）</h2>
+  {{if .CompareOptions}}
+  <form method="get" action="/compare" class="compare-form">
+    <ul class="compare-options">
+      {{range .CompareOptions}}
+      <li><label><input type="checkbox" name="series_key" value="{{.Key}}"{{if .Selected}} checked{{end}}> <span>{{.Label}}</span></label></li>
+      {{end}}
+    </ul>
+    <button type="submit" class="button">绘制对比图</button>
+  </form>
+  {{else}}
+  <p class="muted">还没有可对比的探测系列。</p>
+  {{end}}
+</section>
+
+{{if .CompareCount}}
+<section class="panel chart-panel" id="compare-panel" data-series-keys="{{.CompareKeys}}">
+  <div class="chart-toolbar">
+    <div>
+      <h2>对比图</h2>
+      <p class="muted">中位 RTT 折线，线周围深色带为 ±标准差/2；图例：av md 平均中位、av ls 平均丢包、av sd 平均标准差、am/as 为两者之比。</p>
+    </div>
+    <div class="range-buttons" role="group" aria-label="时间范围">
+      <button type="button" data-range="1h">1 小时</button>
+      <button type="button" data-range="3h">3 小时</button>
+      <button type="button" data-range="24h" class="active">24 小时</button>
+      <button type="button" data-range="7d">7 天</button>
+      <button type="button" data-range="30d">30 天</button>
+      <button type="button" data-range="1y">1 年</button>
+    </div>
+  </div>
+  <div id="compare-message" class="chart-message" role="status" aria-live="polite"></div>
+  <div id="compare-legend" class="graph-legend" aria-label="图例"></div>
+  <div id="multihost-chart" class="chart"></div>
+</section>
+{{else if .CompareOptions}}
+<section class="panel">
+  <p class="muted">勾选上面的探测系列后点击“绘制对比图”。</p>
+</section>
+{{end}}
+{{end}}

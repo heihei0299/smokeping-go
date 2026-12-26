@@ -93,8 +93,49 @@ func TestRollupsPreserveWeightedMetricsAndIdempotency(t *testing.T) {
 	if p.RTTMin == nil || *p.RTTMin != 1 || p.RTTMax == nil || *p.RTTMax != 4 {
 		t.Fatalf("min/max not preserved: min=%v max=%v", p.RTTMin, p.RTTMax)
 	}
+	if p.RTTStddev == nil || math.Abs(*p.RTTStddev-0.25) > 1e-9 {
+		t.Fatalf("stddev series = %v, want 0.25", p.RTTStddev)
+	}
 	if p.LossPct == nil || math.Abs(*p.LossPct-100.0/3.0) > 1e-9 {
 		t.Fatalf("loss = %v", p.LossPct)
+	}
+}
+
+func TestOpenUpgradesRollupTablesWithStddevColumn(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/legacy.db"
+	s, err := Open(path, Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN stddev_sum_us`); err != nil {
+			t.Fatalf("drop %s column: %v", table, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	s2, err := Open(path, Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		ok, err := tableHasColumn(ctx, s2.DB(), table, "stddev_sum_us")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatalf("%s missing stddev_sum_us after upgrade", table)
+		}
+	}
+	var version string
+	if err := s2.DB().QueryRowContext(ctx, `SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != "3" {
+		t.Fatalf("schema_version = %q, want 3", version)
 	}
 }
 

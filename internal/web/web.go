@@ -65,12 +65,13 @@ type Deps struct {
 
 // Server implements the HTTP routes.
 type Server struct {
-	deps       Deps
-	mux        *http.ServeMux
-	homeTmpl   *template.Template
-	targetTmpl *template.Template
-	assetHash  map[string]string
-	staticFS   fs.FS
+	deps        Deps
+	mux         *http.ServeMux
+	homeTmpl    *template.Template
+	targetTmpl  *template.Template
+	compareTmpl *template.Template
+	assetHash   map[string]string
+	staticFS    fs.FS
 
 	readLimiter  *keyedLimiter
 	agentIPLimit *keyedLimiter
@@ -130,6 +131,7 @@ func New(deps Deps) *Server {
 	funcs := template.FuncMap{"asset": s.assetURL}
 	s.homeTmpl = parseTemplates(funcs, "templates/layout.html", "templates/index.html")
 	s.targetTmpl = parseTemplates(funcs, "templates/layout.html", "templates/target.html")
+	s.compareTmpl = parseTemplates(funcs, "templates/layout.html", "templates/compare.html")
 	s.routes()
 	return s
 }
@@ -161,8 +163,10 @@ func (s *Server) assetURL(name string) string {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("GET /target/{id}", s.handleTarget)
+	s.mux.HandleFunc("GET /compare", s.handleCompare)
 	s.mux.HandleFunc("GET /api/v1/targets", s.handleAPITargets)
 	s.mux.HandleFunc("GET /api/v1/series", s.handleAPISeries)
+	s.mux.HandleFunc("GET /api/v1/graph", s.handleAPIGraph)
 	s.mux.HandleFunc("GET /api/v1/alerts", s.handleAPIAlerts)
 	s.mux.HandleFunc("GET /api/v1/notifications", s.handleAPINotifications)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleAPIStatus)

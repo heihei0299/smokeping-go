@@ -1,0 +1,15 @@
+.git
+.gitignore
+bin
+data
+.seed
+*.db
+*.db-wal
+*.db-shm
+e2e
+docs
+examples
+Dockerfile
+docker-compose.yml
+Makefile
+README.md

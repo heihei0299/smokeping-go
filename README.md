@@ -9,7 +9,7 @@
 - **原生探测**：`ping`（ICMPv4/ICMPv6）、`tcping`（完成 TCP 握手）、`udping`（UDP Echo 或 Linux 上的 closed-port ICMP 响应）；不调用外部 `ping`/`tcping` 程序。
 - **调度**：UTC 对齐、确定性抖动、全局并发上限、同系列不重叠、超时/取消传播；采集器自身故障不会写成目标丢包。
 - **存储**：SQLite WAL；原始轮次、5 分钟和 1 小时聚合；可配置保留期；按需查询并返回显式空桶。
-- **界面**：服务端嵌入模板、CSS 和 JS，无需 Node 构建、无需 CDN。原始延迟/丢包图、时间范围切换、数据表和移动端布局。
+- **界面**：服务端嵌入模板、CSS 和 JS，无需 Node 构建、无需 CDN。使用原版项目图标；提供原版同口径的详情图（中位线、样本范围、±标准差带、丢包色块）、首页总览小图和 `/compare` 多主机对比图，支持框选缩放、时间范围切换、数据表和移动端布局。
 - **告警**：基于丢包和 RTT 的持久滞回状态机；Webhook（含 HMAC）和 SMTP；SQLite outbox 重试、去重以及页面/API 投递状态。
 - **分布式**：远程 agent 主动通过 HTTPS 轮询分配并上传结果，带独立 token、服务端时间校准和本地持久 spool；中心无需能主动连接内网节点。
 - **运行**：`check`/`once` 诊断、`SIGHUP` 原子重载、优雅停机、健康检查、Prometheus 文本指标。
@@ -101,6 +101,13 @@ probes:
 
 默认图表范围：1 小时、3 小时、24 小时、7 天、30 天、1 年；可用 `?range=1h|3h|24h|7d|30d|1y`。
 
+图表类型与原版 SmokePing 对应（细节与差异见 [docs/reference/original/GRAPHS.md](docs/reference/original/GRAPHS.md)）：
+
+- **详情图**（`/target/{id}`）：黑色中位 RTT 线、`[min, max]` 浅灰样本范围带、`median ± stddev/2` 深色带、按丢包率着色的标记；图例统计 `平均/最大/最小/当前`、`sd`、`am/s` 与丢包统计。拖拽框选缩放 x 轴，双击重置。
+- **总览小图**（首页每个目标卡片）：该目标所有探测系列的中位线与 ±标准差带，图例 `av md / av ls / av sd / am-as`。
+- **多主机对比**（`/compare`）：勾选最多 24 个系列叠加，图例口径同总览。
+- 标准差按时间桶内有效轮次的每轮标准差取平均；`am/as = av md / av sd`。原版逐样本 smoke 层在 Go 版用 `[min, max]` 带近似。
+
 ## 告警与通知
 
 ```yaml
@@ -171,9 +178,11 @@ agent 同步接口：`POST /api/v1/agent/sync`，Bearer token 认证，协议版
 | 路径 | 说明 |
 |---|---|
 | `GET /` | 目标分组、最新状态和最近通知投递。 |
-| `GET /target/{id}?probe=NAME&range=24h` | 单目标探测详情、RTT/丢包图与数据表。 |
+| `GET /target/{id}?probe=NAME&range=24h` | 单目标探测详情、详情图与数据表。 |
+| `GET /compare?series_key=K1&series_key=K2` | 多主机对比页（最多 24 个系列）。 |
 | `GET /api/v1/targets` | 目标、探测系列及最新状态 JSON。 |
 | `GET /api/v1/series?series_key=K&from=RFC3339&to=RFC3339[&step=60s]` | 时间序列；`step` 可省略由服务端按范围选择。最大 2000 点。 |
+| `GET /api/v1/graph?series_key=K1&series_key=K2&range=24h[&step=10m]` | 多系列图数据与 `av_md/av_ls/av_sd/am_as` 统计；`series_key` 可重复或逗号分隔，最多 24 个；`range` 为 `1h|3h|24h|7d|30d|1y`，也可用 `from`/`to`。 |
 | `GET /api/v1/alerts` | 当前告警状态和指标值。 |
 | `GET /api/v1/notifications` | 最近 50 条通知投递状态及最近错误。 |
 | `GET /api/v1/status` | 版本、配置版本、计数器和调度器统计。 |
@@ -185,6 +194,16 @@ TLS 和请求头安全：页面默认带 CSP、`X-Content-Type-Options`、`X-Fra
 
 ## 部署
 
+一键部署（详见 [docs/deploy.md](docs/deploy.md)）：
+
+```bash
+make up              # Docker Compose：构建镜像并启动，宿主仅监听 127.0.0.1:8080
+make health          # 验证 /healthz
+sudo ./deploy/install.sh   # 无 Docker 的 systemd 裸机安装
+```
+
+- Docker 方式使用命名卷 `smokeping-data` 保存 `/var/lib/smokeping`，容器以非 root 运行，`docker-compose.yml` 已设置 `net.ipv4.ping_group_range` 并加 `NET_RAW` 兜底。
+- 裸机方式复用 `packaging/smokeping.service`，配置模板为 `deploy/config.systemd.yaml`；已存在的 `/etc/smokeping/config.yaml` 不会被覆盖。
 - 数据目录应仅服务用户可读写；程序以 WAL 模式打开 SQLite。
 - 示例 systemd 单元在 [packaging/smokeping.service](packaging/smokeping.service) 和 [packaging/smokeping-agent.service](packaging/smokeping-agent.service)。
 - 示例单元从 `/etc/smokeping/config.yaml`（agent 为 `/etc/smokeping/agent.yaml`）读取配置，并通过 `StateDirectory` 提供 `/var/lib/smokeping` 与 `/var/lib/smokeping-agent`；请让 `server.data_dir` / `agent.state_dir` 与这些路径一致。
@@ -223,6 +242,7 @@ e2e/                    真实二进制端到端测试
 examples/               服务端和 agent 示例配置
 docs/                   配置参考
 packaging/              systemd 单元示例
+deploy/                 Docker/Compose 配置、裸机安装脚本与文档
 ```
 
 ## 与 Perl 版 SmokePing 的差异
@@ -231,6 +251,6 @@ packaging/              systemd 单元示例
 - 数据保存在 SQLite，不生成/读取 RRDtool 文件，也没有 RRDtool 的外部依赖。
 - 原生内置 `ping`、`tcping`、`udping`；不加载 Perl 探测模块，也不调用外部 `tcping` 脚本。
 - 配置语法、Web UI 和告警规则不保证与 Perl 版相同；迁移需要手工重写配置。
-- 图表面板只读，不提供 SmokePing CGI 的所有参数与菜单样式。
+- 图表面板只读；提供与原版对应的详情/总览/多主机对比三类图（见 docs/deploy.md 与 docs/reference/original/GRAPHS.md），但不提供 SmokePing CGI 的全部 URL 参数、菜单样式、对数纵轴、uptime 背景和自定义丢包配色。
 
 前端图表使用随仓库内嵌的 uPlot，其 MIT 许可证见 [internal/web/static/uPlot.LICENSE](internal/web/static/uPlot.LICENSE)。

@@ -3,9 +3,12 @@ package web
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
@@ -244,4 +247,206 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 			"notifications_failed":    st.NotificationsFailed,
 		},
 	})
+}
+
+// graphRanges maps the UI range names to durations for the multi-series graph API.
+var graphRanges = map[string]time.Duration{
+	"1h":  time.Hour,
+	"3h":  3 * time.Hour,
+	"24h": 24 * time.Hour,
+	"7d":  7 * 24 * time.Hour,
+	"30d": 30 * 24 * time.Hour,
+	"1y":  365 * 24 * time.Hour,
+}
+
+// graphStats mirrors the legends printed by the original SmokePing graphs:
+// av md (average median RTT), av ls (average loss), av sd (average stddev)
+// and am/as (average median divided by average stddev).
+type graphStats struct {
+	AvMdMS  *float64 `json:"av_md_ms"`
+	AvLsPct *float64 `json:"av_ls_pct"`
+	AvSdMS  *float64 `json:"av_sd_ms"`
+	AmAs    *float64 `json:"am_as"`
+	Samples int      `json:"samples"`
+}
+
+type graphSeries struct {
+	SeriesKey string           `json:"series_key"`
+	Meta      model.SeriesMeta `json:"meta"`
+	Points    []model.Point    `json:"points"`
+	Stats     graphStats       `json:"stats"`
+}
+
+const maxGraphSeries = 24
+
+// handleAPIGraph serves one or more series over a shared range for the
+// overview, detail and multihost charts. series_key may be repeated or given
+// as a comma-separated list; range is one of 1h, 3h, 24h, 7d, 30d or 1y and
+// steps are chosen the same way as /api/v1/series unless step is provided.
+func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
+	rt, ok := s.withRuntime(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	var keys []string
+	seen := make(map[string]bool)
+	for _, raw := range q["series_key"] {
+		for _, key := range strings.Split(raw, ",") {
+			key = strings.TrimSpace(key)
+			if key == "" || len(key) > 128 {
+				writeAPIError(w, http.StatusBadRequest, "invalid series_key")
+				return
+			}
+			if !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+	}
+	if len(keys) == 0 {
+		writeAPIError(w, http.StatusBadRequest, "series_key is required")
+		return
+	}
+	if len(keys) > maxGraphSeries {
+		writeAPIError(w, http.StatusBadRequest, "too many series_key values")
+		return
+	}
+	now := time.Now().UTC()
+	from, to, err := parseGraphRange(q, now)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var step time.Duration
+	if raw := q.Get("step"); raw != "" {
+		step, err = time.ParseDuration(raw)
+		if err != nil || step < time.Second {
+			writeAPIError(w, http.StatusBadRequest, "step must be a duration of at least 1s")
+			return
+		}
+		if step%time.Second != 0 {
+			writeAPIError(w, http.StatusBadRequest, "step must be a whole number of seconds")
+			return
+		}
+	} else {
+		step = autoStep(rt.Storage, from, to, now)
+	}
+	out := make([]graphSeries, 0, len(keys))
+	for _, key := range keys {
+		meta, err := s.deps.Store.LookupSeries(r.Context(), key)
+		if err != nil {
+			if errors.Is(err, storage.ErrSeriesNotFound) {
+				writeAPIError(w, http.StatusNotFound, "series not found: "+key)
+			} else {
+				s.deps.Logger.Error("lookup series", "err", err)
+				writeAPIError(w, http.StatusInternalServerError, "failed to read series")
+			}
+			return
+		}
+		res, err := s.deps.Store.QueryPoints(r.Context(), key, from, to, step)
+		if err != nil {
+			switch {
+			case errors.Is(err, storage.ErrBadRange),
+				errors.Is(err, storage.ErrTooManyPoints),
+				errors.Is(err, storage.ErrStepTooSmall),
+				errors.Is(err, storage.ErrStepUnaligned),
+				errors.Is(err, storage.ErrOutsideRetention):
+				writeAPIError(w, http.StatusBadRequest, err.Error())
+			default:
+				s.deps.Logger.Error("query points", "err", err)
+				writeAPIError(w, http.StatusInternalServerError, "failed to query series")
+			}
+			return
+		}
+		out = append(out, graphSeries{
+			SeriesKey: key,
+			Meta:      meta,
+			Points:    res.Points,
+			Stats:     computeGraphStats(res.Points),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"from":         from,
+		"to":           to,
+		"step_seconds": int64(step / time.Second),
+		"unit":         "ms",
+		"series":       out,
+	})
+}
+
+func parseGraphRange(q url.Values, now time.Time) (time.Time, time.Time, error) {
+	if fromRaw, toRaw := q.Get("from"), q.Get("to"); fromRaw != "" || toRaw != "" {
+		if fromRaw == "" || toRaw == "" {
+			return time.Time{}, time.Time{}, errors.New("from and to are required together")
+		}
+		from, err := time.Parse(time.RFC3339, fromRaw)
+		if err != nil {
+			return time.Time{}, time.Time{}, errors.New("invalid from timestamp")
+		}
+		to, err := time.Parse(time.RFC3339, toRaw)
+		if err != nil {
+			return time.Time{}, time.Time{}, errors.New("invalid to timestamp")
+		}
+		from, to = from.UTC(), to.UTC()
+		if to.After(now) {
+			to = now
+		}
+		if !from.Before(to) {
+			return time.Time{}, time.Time{}, errors.New("from must be before to")
+		}
+		return from, to, nil
+	}
+	name := q.Get("range")
+	if name == "" {
+		name = "24h"
+	}
+	dur, ok := graphRanges[name]
+	if !ok {
+		return time.Time{}, time.Time{}, errors.New("range must be one of 1h, 3h, 24h, 7d, 30d, 1y")
+	}
+	to := now.Truncate(time.Second)
+	return to.Add(-dur), to, nil
+}
+
+func computeGraphStats(points []model.Point) graphStats {
+	var mdSum, lsSum, sdSum float64
+	var mdN, lsN, sdN, samples int
+	for _, p := range points {
+		if !p.HasData {
+			continue
+		}
+		samples++
+		if p.RTTMedian != nil {
+			mdSum += *p.RTTMedian
+			mdN++
+		}
+		if p.LossPct != nil {
+			lsSum += *p.LossPct
+			lsN++
+		}
+		if p.RTTStddev != nil {
+			sdSum += *p.RTTStddev
+			sdN++
+		}
+	}
+	var st graphStats
+	st.Samples = samples
+	if mdN > 0 {
+		v := mdSum / float64(mdN)
+		st.AvMdMS = &v
+	}
+	if lsN > 0 {
+		v := lsSum / float64(lsN)
+		st.AvLsPct = &v
+	}
+	if sdN > 0 {
+		v := sdSum / float64(sdN)
+		st.AvSdMS = &v
+	}
+	if st.AvMdMS != nil && st.AvSdMS != nil && *st.AvSdMS > 0 {
+		v := *st.AvMdMS / *st.AvSdMS
+		st.AmAs = &v
+	}
+	return st
 }

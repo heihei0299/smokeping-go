@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -106,6 +107,51 @@ func TestStaticWhitelistCacheHeadersAndHSTS(t *testing.T) {
 	secure := doRequest(s, http.MethodGet, "/healthz", nil, "", "", true)
 	if h := secure.Header().Get("Strict-Transport-Security"); h != "max-age=31536000; includeSubDomains" {
 		t.Fatalf("HSTS = %q", h)
+	}
+}
+
+func TestOriginalProjectIconsAreServedAndReferenced(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "web-icons.db"), storage.Retention{
+		Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	s := New(Deps{
+		Store:   store,
+		Config:  func() *config.Runtime { return testRuntime() },
+		Version: "test",
+		Logger:  testLogger(),
+	})
+	for _, name := range []string{"favicon.png", "smokeping.png", "rrdtool.png"} {
+		rec := doRequest(s, http.MethodGet, "/static/"+name, nil, "", "", false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d", name, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/png") {
+			t.Fatalf("%s content-type = %q", name, ct)
+		}
+		if rec.Body.Len() == 0 {
+			t.Fatalf("%s returned an empty body", name)
+		}
+	}
+	home := doRequest(s, http.MethodGet, "/", nil, "", "", false)
+	if home.Code != http.StatusOK {
+		t.Fatalf("home status = %d", home.Code)
+	}
+	body := home.Body.String()
+	for _, want := range []string{
+		`rel="icon"`,
+		`/static/favicon.png`,
+		`/static/smokeping.png`,
+		`/static/rrdtool.png`,
+		`https://oss.oetiker.ch/smokeping/`,
+		`https://oss.oetiker.ch/rrdtool/`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("home page missing %q", want)
+		}
 	}
 }
 
@@ -1021,5 +1067,142 @@ func TestAutoStepAlignsWithStorageSourceAndStepRules(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store, err := storage.Open(filepath.Join(t.TempDir(), "graph.db"), storage.Retention{
+		Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.SetClock(func() time.Time { return base })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute}
+	mk := func(id string) model.Assignment {
+		return model.AssignmentFor(model.TargetSpec{ID: id, Title: id, Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}, probe)
+	}
+	a, b := mk("alpha"), mk("beta")
+	if err := store.RegisterAssignments(ctx, []model.Assignment{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	rounds := []model.Round{
+		{SeriesKey: a.SeriesKey, ScheduledAt: base, Sent: 4, Received: 3, RTTMinUS: 1000, RTTMedianUS: 2000, RTTAvgUS: 2000, RTTMaxUS: 3000, RTTStddevUS: 500, DurationMS: 10, Resolved: "192.0.2.1"},
+		{SeriesKey: a.SeriesKey, ScheduledAt: base.Add(time.Minute), Sent: 2, Received: 1, RTTMinUS: 4000, RTTMedianUS: 4000, RTTAvgUS: 4000, RTTMaxUS: 4000, RTTStddevUS: 0, DurationMS: 10, Resolved: "192.0.2.1"},
+		{SeriesKey: b.SeriesKey, ScheduledAt: base, Sent: 2, Received: 2, RTTMinUS: 9000, RTTMedianUS: 9000, RTTAvgUS: 9000, RTTMaxUS: 9000, RTTStddevUS: 1000, DurationMS: 10, Resolved: "192.0.2.1"},
+	}
+	if _, err := store.IngestRounds(ctx, rounds); err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return base.Add(3 * time.Hour) })
+
+	from := base.Format(time.RFC3339)
+	to := base.Add(5 * time.Minute).Format(time.RFC3339)
+	path := "/api/v1/graph?step=5m&from=" + from + "&to=" + to + "&series_key=" + a.SeriesKey + "&series_key=" + b.SeriesKey
+	rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("graph status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		StepSeconds int64 `json:"step_seconds"`
+		Series      []struct {
+			SeriesKey string        `json:"series_key"`
+			Points    []model.Point `json:"points"`
+			Stats     struct {
+				AvMdMS  *float64 `json:"av_md_ms"`
+				AvLsPct *float64 `json:"av_ls_pct"`
+				AvSdMS  *float64 `json:"av_sd_ms"`
+				AmAs    *float64 `json:"am_as"`
+				Samples int      `json:"samples"`
+			} `json:"stats"`
+		} `json:"series"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode graph response: %v", err)
+	}
+	if payload.StepSeconds != 300 || len(payload.Series) != 2 {
+		t.Fatalf("unexpected graph payload: %+v", payload)
+	}
+	first := payload.Series[0]
+	if first.SeriesKey != a.SeriesKey || len(first.Points) != 1 || first.Points[0].RTTStddev == nil || *first.Points[0].RTTStddev != 0.25 {
+		t.Fatalf("unexpected first series: %+v", first)
+	}
+	if first.Stats.AvMdMS == nil || *first.Stats.AvMdMS != 3 {
+		t.Fatalf("av md = %v, want 3", first.Stats.AvMdMS)
+	}
+	if first.Stats.AvSdMS == nil || *first.Stats.AvSdMS != 0.25 {
+		t.Fatalf("av sd = %v, want 0.25", first.Stats.AvSdMS)
+	}
+	if first.Stats.AmAs == nil || *first.Stats.AmAs != 12 {
+		t.Fatalf("am/as = %v, want 12", first.Stats.AmAs)
+	}
+	if second := payload.Series[1]; second.SeriesKey != b.SeriesKey || second.Stats.AvMdMS == nil || *second.Stats.AvMdMS != 9 {
+		t.Fatalf("unexpected second series: %+v", second)
+	}
+
+	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h", nil, "", "", false); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing key status = %d", rec.Code)
+	}
+	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=bogus&series_key=x", nil, "", "", false); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad range status = %d", rec.Code)
+	}
+	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key=nope", nil, "", "", false); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown series status = %d", rec.Code)
+	}
+}
+
+func TestComparePageRendersSeriesOptions(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "compare.db"), storage.Retention{
+		Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute}
+	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
+	rt.Targets = []model.TargetSpec{
+		{ID: "alpha", Title: "Alpha", Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}},
+		{ID: "beta", Title: "Beta", Group: "Test", Host: "192.0.2.2", Probes: []string{"icmp"}},
+	}
+	rt.Assignments = []model.Assignment{
+		model.AssignmentFor(rt.Targets[0], probe),
+		model.AssignmentFor(rt.Targets[1], probe),
+	}
+	key := rt.Assignments[0].SeriesKey
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	rec := doRequest(s, http.MethodGet, "/compare?series_key="+key, nil, "", "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("compare status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"多主机对比",
+		`name="series_key" value="` + key + `" checked`,
+		`data-series-keys="` + key + `"`,
+		`id="multihost-chart"`,
+		`Test / Alpha / icmp`,
+		`Test / Beta / icmp`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("compare page missing %q", want)
+		}
+	}
+	plain := doRequest(s, http.MethodGet, "/compare", nil, "", "", false)
+	if plain.Code != http.StatusOK {
+		t.Fatalf("plain compare status = %d", plain.Code)
+	}
+	if strings.Contains(plain.Body.String(), `id="compare-panel"`) {
+		t.Fatal("compare chart panel rendered without a selected series")
 	}
 }

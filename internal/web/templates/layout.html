@@ -4,14 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}} · SmokePing Go</title>
+  <link rel="icon" type="image/png" href="{{asset "favicon.png"}}">
   <link rel="stylesheet" href="{{asset "uPlot.min.css"}}">
   <link rel="stylesheet" href="{{asset "app.css"}}">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/">SmokePing <span>Go</span></a>
+    <a class="brand" href="/"><img src="{{asset "smokeping.png"}}" alt="SmokePing" width="100" height="30"><span>Go</span></a>
     <nav aria-label="主导航">
       <a href="/">监控总览</a>
+      <a href="/compare">多主机对比</a>
       <a href="/api/v1/status">运行状态</a>
     </nav>
     <span class="version">{{.Version}}</span>
@@ -20,6 +22,10 @@
     {{template "content" .}}
   </main>
   <footer class="footer">
+    <span class="footer-logos">
+      <a href="https://oss.oetiker.ch/smokeping/" target="_blank" rel="noopener"><img src="{{asset "smokeping.png"}}" alt="SmokePing" width="100" height="30"></a>
+      <a href="https://oss.oetiker.ch/rrdtool/" target="_blank" rel="noopener"><img src="{{asset "rrdtool.png"}}" alt="RRDtool" width="100" height="30"></a>
+    </span>
     <span>只读监控界面 · 时间以浏览器本地时区显示</span>
   </footer>
   <script src="{{asset "uPlot.iife.min.js"}}" defer></script>

@@ -36,6 +36,9 @@
         </li>
         {{end}}
       </ul>
+      {{if .SeriesKeys}}
+      <div class="mini-graph" data-series-keys="{{.SeriesKeys}}" data-range="24h" aria-label="{{.Title}} 24 小时中位 RTT 与标准差"></div>
+      {{end}}
       {{if .Stale}}<p class="stale-note">部分数据超过新鲜度窗口。</p>{{end}}
     </article>
     {{end}}

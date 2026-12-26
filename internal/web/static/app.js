@@ -1,9 +1,6 @@
 (() => {
   "use strict";
 
-  const panel = document.getElementById("chart-panel");
-  if (!panel) return;
-
   const RANGES = {
     "1h": 3600,
     "3h": 3 * 3600,
@@ -20,44 +17,26 @@
     "30d": "30 天",
     "1y": "1 年",
   };
+  // Palette used for overlay graphs (overview cards, multihost compare).
+  const COLORS = ["#2563eb", "#16a34a", "#dc2626", "#9333ea", "#ea580c", "#0891b2", "#ca8a04", "#db2777"];
+  const DARK = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const TRANSPARENT = "rgba(0,0,0,0)";
 
-  const seriesKey = panel.dataset.seriesKey;
-  const buttons = Array.from(panel.querySelectorAll(".range-buttons button"));
-  const message = document.getElementById("chart-message");
-  const rttEl = document.getElementById("chart");
-  const lossEl = document.getElementById("loss-chart");
-  const tableBody = document.querySelector("#series-table tbody");
-  const tableNote = document.getElementById("table-note");
+  function num(v) {
+    return typeof v === "number" && Number.isFinite(v);
+  }
 
-  let uplot = null;
-  let lossPlot = null;
-  let controller = null;
-  let currentData = null;
+  function fmtMs(v) {
+    return num(v) ? `${v.toFixed(2)} ms` : "—";
+  }
 
-  const params = new URLSearchParams(window.location.search);
-  let currentRange = params.get("range");
-  if (!Object.prototype.hasOwnProperty.call(RANGES, currentRange)) currentRange = "24h";
+  function fmtPct(v) {
+    return num(v) ? `${v.toFixed(2)} %` : "—";
+  }
 
-  const timeFormat = new Intl.DateTimeFormat("zh-CN", {
-    hour12: false,
-    year: "2-digit",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  const shortTimeFormat = new Intl.DateTimeFormat("zh-CN", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-
-  function formatValue(unit) {
-    return (_u, v) => {
-      if (v == null || Number.isNaN(v)) return "—";
-      return `${v.toFixed(2)}${unit}`;
-    };
+  function parseISO(s) {
+    const t = Date.parse(s || "");
+    return Number.isFinite(t) ? t / 1000 : null;
   }
 
   function axisValues(rangeSeconds) {
@@ -74,12 +53,7 @@
     });
   }
 
-  function chartWidth() {
-    const width = rttEl.clientWidth || panel.clientWidth - 24;
-    return Math.max(280, Math.floor(width));
-  }
-
-  function baseAxes(rangeSeconds) {
+  function makeAxes(rangeSeconds, yLabel) {
     return [
       {
         stroke: "#94a3b8",
@@ -91,27 +65,95 @@
         stroke: "#94a3b8",
         grid: { stroke: "rgba(148, 163, 184, 0.16)", width: 1 },
         ticks: { stroke: "rgba(148, 163, 184, 0.28)", width: 1, size: 5 },
-        size: 54,
-        label: "ms",
-        labelSize: 22,
+        size: 52,
+        label: yLabel,
+        labelSize: 20,
         labelFont: "11px system-ui, sans-serif",
       },
     ];
   }
 
-  function makeData(payload) {
-    const xs = [];
-    const median = [];
-    const avg = [];
-    const min = [];
-    const max = [];
-    const loss = [];
+  // Loss marker colours follow the original SmokePing detail-graph thresholds
+  // (green for no loss, then blue/purple/orange/red up to a fully dark red).
+  function lossColor(pct) {
+    if (pct >= 100) return "#a00000";
+    if (pct > 50) return "#ff0000";
+    if (pct > 25) return "#ff5500";
+    if (pct > 10) return "#ff00ff";
+    if (pct > 5) return "#7e00ff";
+    if (pct > 1) return "#0059ff";
+    if (pct > 0) return "#00b8ff";
+    return "#26ff00";
+  }
+
+  // median +/- stddev/2: the dark band drawn around the median line by the
+  // original overview and multihost graphs.
+  function sdBand(median, sd) {
+    const up = [], low = [];
+    for (let i = 0; i < median.length; i++) {
+      const m = median[i], s = sd[i];
+      if (num(m) && num(s)) {
+        up.push(m + s / 2);
+        low.push(m - s / 2);
+      } else {
+        up.push(null);
+        low.push(null);
+      }
+    }
+    return { up, low };
+  }
+
+  function statsOf(values) {
+    const vals = values.filter(num);
+    if (!vals.length) return null;
+    let sum = 0, min = vals[0], max = vals[0];
+    for (const v of vals) {
+      sum += v;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    return { avg: sum / vals.length, min, max, now: vals[vals.length - 1] };
+  }
+
+  // ---------------------------------------------------------------------
+  // Detail graph (single series): median line, sample-range band, stddev
+  // band, loss markers, and the original-style stats legend.
+  // ---------------------------------------------------------------------
+
+  function lossTicksPlugin(getRows) {
+    return {
+      hooks: {
+        draw: [
+          (u) => {
+            const rows = getRows();
+            if (!rows || !u.ctx) return;
+            const ctx = u.ctx;
+            ctx.save();
+            for (let i = 0; i < rows.xs.length; i++) {
+              const loss = rows.loss[i];
+              const med = rows.median[i];
+              if (!num(loss) || loss <= 0 || !num(med)) continue;
+              const x = u.valToPos(rows.xs[i], "x", true);
+              const y = u.valToPos(med, "y", true);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+              ctx.fillStyle = lossColor(loss);
+              ctx.fillRect(Math.round(x - 3), Math.round(y - 3), 6, 6);
+            }
+            ctx.restore();
+          },
+        ],
+      },
+    };
+  }
+
+  function buildRows(payload) {
     const step = Math.max(1, payload.step_seconds || 1);
     const interval = Math.max(0, payload.interval_seconds || 0);
     // A raw series can have fewer stored rounds than output buckets because
     // the display step is not a multiple of the probe interval. Connect
     // those sparse normal samples, but break the line across a real gap.
     const gapThreshold = step + (interval > 0 ? interval : step);
+    const xs = [], median = [], avg = [], min = [], max = [], sd = [], loss = [];
     let prevT = null;
     const pushGap = () => {
       if (prevT === null) return;
@@ -120,107 +162,55 @@
       avg.push(null);
       min.push(null);
       max.push(null);
+      sd.push(null);
       loss.push(null);
     };
     for (const p of payload.points || []) {
       if (!p.has_data) continue;
       if (prevT !== null && p.t - prevT > gapThreshold) pushGap();
       xs.push(p.t);
-      median.push(p.rtt_median_ms != null ? p.rtt_median_ms : null);
-      avg.push(p.rtt_avg_ms != null ? p.rtt_avg_ms : null);
-      min.push(p.rtt_min_ms != null ? p.rtt_min_ms : null);
-      max.push(p.rtt_max_ms != null ? p.rtt_max_ms : null);
-      loss.push(p.loss_pct != null ? p.loss_pct : null);
+      median.push(num(p.rtt_median_ms) ? p.rtt_median_ms : null);
+      avg.push(num(p.rtt_avg_ms) ? p.rtt_avg_ms : null);
+      min.push(num(p.rtt_min_ms) ? p.rtt_min_ms : null);
+      max.push(num(p.rtt_max_ms) ? p.rtt_max_ms : null);
+      sd.push(num(p.rtt_stddev_ms) ? p.rtt_stddev_ms : null);
+      loss.push(num(p.loss_pct) ? p.loss_pct : null);
       prevT = p.t;
     }
-    return [xs, median, avg, min, max, loss];
+    return { xs, median, avg, min, max, sd, loss };
   }
 
-  function destroyCharts() {
-    if (uplot) {
-      uplot.destroy();
-      uplot = null;
-    }
-    if (lossPlot) {
-      lossPlot.destroy();
-      lossPlot = null;
-    }
+  function statSpan(label, text) {
+    const wrap = document.createElement("div");
+    wrap.className = "stat-row";
+    const name = document.createElement("span");
+    name.className = "stat-label";
+    name.textContent = label;
+    const body = document.createElement("span");
+    body.textContent = text;
+    wrap.appendChild(name);
+    wrap.appendChild(body);
+    return wrap;
   }
 
-  function renderCharts(data) {
-    if (!window.uPlot) {
-      message.textContent = "图表组件未能加载，可使用下方数据表。";
-      return;
-    }
-    destroyCharts();
-    const rows = makeData(data);
-    const xs = rows[0];
-    if (!xs.length) return;
-    const width = chartWidth();
-    const rangeSeconds = RANGES[currentRange] || 86400;
-    const rttAxes = baseAxes(rangeSeconds);
-    const lossAxes = baseAxes(rangeSeconds);
-    const fromSec = Date.parse(data.from) / 1000;
-    const toSec = Date.parse(data.to) / 1000;
-    const fixedXRange = Number.isFinite(fromSec) && Number.isFinite(toSec) && toSec > fromSec
-      ? () => [fromSec, toSec]
-      : null;
-
-    const rttData = [xs, rows[1], rows[2], rows[3], rows[4]];
-    uplot = new window.uPlot(
-      {
-        width,
-        height: 340,
-        ms: false,
-        padding: [16, 12, 0, 0],
-        legend: { show: true },
-        cursor: {
-          points: { show: true, size: 6 },
-        },
-        scales: { x: fixedXRange ? { time: true, range: fixedXRange } : { time: true } },
-        axes: rttAxes,
-        series: [
-          { label: "时间" },
-          { label: "中位", stroke: "#38bdf8", width: 2, spanGaps: false, value: formatValue(" ms") },
-          { label: "平均", stroke: "#a78bfa", width: 1.5, dash: [6, 4], spanGaps: false, value: formatValue(" ms") },
-          { label: "最小", stroke: "#34d399", width: 1, spanGaps: false, value: formatValue(" ms") },
-          { label: "最大", stroke: "#fb7185", width: 1, spanGaps: false, value: formatValue(" ms") },
-        ],
-      },
-      rttData,
-      rttEl
-    );
-
-    const lossData = [xs, rows[5]];
-    lossPlot = new window.uPlot(
-      {
-        width,
-        height: 150,
-        ms: false,
-        padding: [10, 12, 0, 0],
-        legend: { show: true },
-        cursor: {
-          points: { show: true, size: 5 },
-        },
-        scales: {
-          x: fixedXRange ? { time: true, range: fixedXRange } : { time: true },
-          loss: { auto: false, range: [0, 100] },
-        },
-        axes: [
-          lossAxes[0],
-          { ...lossAxes[1], scale: "loss", label: "丢包 %", size: 54 },
-        ],
-        series: [
-          { label: "时间" },
-          { label: "丢包 %", stroke: "#f59e0b", width: 1.5, spanGaps: false, scale: "loss", value: formatValue(" %") },
-        ],
-      },
-      lossData,
-      lossEl
-    );
+  function renderDetailStats(el, rows) {
+    if (!el) return;
+    el.replaceChildren();
+    const md = statsOf(rows.median);
+    const sd = statsOf(rows.sd);
+    const ls = statsOf(rows.loss);
+    const amas = md && sd && sd.avg > 0 ? md.avg / sd.avg : null;
+    const mdText = md
+      ? `平均 ${fmtMs(md.avg)} · 最大 ${fmtMs(md.max)} · 最小 ${fmtMs(md.min)} · 当前 ${fmtMs(md.now)} · sd ${fmtMs(sd ? sd.avg : null)} · am/s ${num(amas) ? amas.toFixed(1) : "—"}`
+      : "所选范围内没有延迟数据。";
+    const lsText = ls
+      ? `平均 ${fmtPct(ls.avg)} · 最大 ${fmtPct(ls.max)} · 最小 ${fmtPct(ls.min)} · 当前 ${fmtPct(ls.now)}`
+      : "所选范围内没有丢包数据。";
+    el.appendChild(statSpan("中位 RTT", mdText));
+    el.appendChild(statSpan("丢包", lsText));
   }
 
-  function renderTable(points) {
+  function renderDetailTable(tableBody, tableNote, points) {
     if (!tableBody) return;
     const nonEmpty = points.filter((p) => p.has_data);
     tableBody.replaceChildren();
@@ -240,6 +230,7 @@
         p.rtt_avg_ms != null ? p.rtt_avg_ms.toFixed(2) : "—",
         p.rtt_min_ms != null ? p.rtt_min_ms.toFixed(2) : "—",
         p.rtt_max_ms != null ? p.rtt_max_ms.toFixed(2) : "—",
+        p.rtt_stddev_ms != null ? p.rtt_stddev_ms.toFixed(2) : "—",
         p.loss_pct != null ? p.loss_pct.toFixed(1) : "—",
       ];
       for (const value of values) {
@@ -250,6 +241,7 @@
       fragment.appendChild(tr);
     }
     tableBody.appendChild(fragment);
+    if (!tableNote) return;
     if (!nonEmpty.length) {
       tableNote.textContent = "所选范围内没有数据。";
     } else if (omitted > 0) {
@@ -259,65 +251,419 @@
     }
   }
 
-  async function load(range) {
-    currentRange = range;
-    if (controller) controller.abort();
-    controller = new AbortController();
-    buttons.forEach((b) => b.classList.toggle("active", b.dataset.range === range));
-    const url = new URL(window.location.href);
-    if (url.searchParams.get("probe")) {
-      url.searchParams.set("range", range);
-    } else {
-      url.searchParams.set("range", range);
-    }
-    window.history.replaceState(null, "", url);
+  function initDetail(panel) {
+    const seriesKey = panel.dataset.seriesKey;
+    const buttons = Array.from(panel.querySelectorAll(".range-buttons button"));
+    const message = document.getElementById("chart-message");
+    const statsEl = document.getElementById("chart-stats");
+    const chartEl = document.getElementById("chart");
+    const tableBody = document.querySelector("#series-table tbody");
+    const tableNote = document.getElementById("table-note");
 
-    const to = new Date();
-    const from = new Date(to.getTime() - RANGES[range] * 1000);
-    const query = new URLSearchParams({
-      series_key: seriesKey,
-      from: from.toISOString(),
-      to: to.toISOString(),
-    });
-    message.textContent = `正在加载${RANGE_LABELS[range]}数据…`;
-    try {
-      const response = await fetch(`/api/v1/series?${query.toString()}`, {
-        headers: { Accept: "application/json" },
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(data.error || `HTTP ${response.status}`);
-      }
-      currentData = data;
-      const hasData = (data.points || []).some((p) => p.has_data);
-      message.textContent = hasData
-        ? `${RANGE_LABELS[range]}，步长 ${data.step_seconds} 秒；时间按本地时区显示。`
-        : `${RANGE_LABELS[range]}内没有数据，或数据已过保留期。`;
-      renderCharts(data);
-      renderTable(data.points || []);
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      message.textContent = `加载失败：${err && err.message ? err.message : "未知错误"}`;
+    let uplot = null;
+    let controller = null;
+    let rows = null;
+    let bounds = null;
+
+    const params = new URLSearchParams(window.location.search);
+    let currentRange = params.get("range");
+    if (!Object.prototype.hasOwnProperty.call(RANGES, currentRange)) currentRange = "24h";
+
+    function chartWidth() {
+      const width = chartEl.clientWidth || panel.clientWidth - 24;
+      return Math.max(280, Math.floor(width));
     }
+
+    function renderCharts() {
+      if (!window.uPlot) {
+        message.textContent += " 图表组件未能加载，可使用下方数据表。";
+        return;
+      }
+      if (uplot) {
+        uplot.destroy();
+        uplot = null;
+      }
+      if (!rows.xs.length) return;
+      const band = sdBand(rows.median, rows.sd);
+      const plotData = [rows.xs, rows.median, band.up, band.low, rows.max, rows.min];
+      uplot = new window.uPlot(
+        {
+          width: chartWidth(),
+          height: 360,
+          ms: false,
+          padding: [12, 14, 0, 0],
+          legend: { show: false },
+          cursor: { points: { show: true, size: 6 }, drag: { x: true, y: false, setScale: true } },
+          scales: { x: bounds ? { time: true, range: bounds } : { time: true } },
+          axes: makeAxes(RANGES[currentRange] || 86400, "ms"),
+          series: [
+            { label: "时间" },
+            { label: "中位", stroke: DARK ? "#e5e7eb" : "#202020", width: 1.5, spanGaps: false, value: (_u, v) => fmtMs(v) },
+            { label: "sd+", stroke: TRANSPARENT, width: 0, spanGaps: false },
+            { label: "sd-", stroke: TRANSPARENT, width: 0, spanGaps: false },
+            { label: "max", stroke: TRANSPARENT, width: 0, spanGaps: false },
+            { label: "min", stroke: TRANSPARENT, width: 0, spanGaps: false },
+          ],
+          bands: [
+            { series: [4, 5], fill: DARK ? "rgba(148, 163, 184, 0.20)" : "rgba(110, 110, 110, 0.20)" },
+            { series: [2, 3], fill: DARK ? "rgba(226, 232, 240, 0.30)" : "rgba(60, 60, 60, 0.35)" },
+          ],
+          plugins: [lossTicksPlugin(() => rows)],
+        },
+        plotData,
+        chartEl
+      );
+    }
+
+    chartEl.addEventListener("dblclick", () => {
+      if (uplot && bounds) uplot.setScale("x", { min: bounds[0], max: bounds[1] });
+    });
+
+    async function load(range) {
+      currentRange = range;
+      if (controller) controller.abort();
+      controller = new AbortController();
+      buttons.forEach((b) => b.classList.toggle("active", b.dataset.range === range));
+      const url = new URL(window.location.href);
+      url.searchParams.set("range", range);
+      window.history.replaceState(null, "", url);
+
+      const to = new Date();
+      const from = new Date(to.getTime() - RANGES[range] * 1000);
+      const query = new URLSearchParams({
+        series_key: seriesKey,
+        from: from.toISOString(),
+        to: to.toISOString(),
+      });
+      message.textContent = `正在加载${RANGE_LABELS[range]}数据…`;
+      try {
+        const response = await fetch(`/api/v1/series?${query.toString()}`, {
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        rows = buildRows(data);
+        const fromSec = parseISO(data.from);
+        const toSec = parseISO(data.to);
+        bounds = Number.isFinite(fromSec) && Number.isFinite(toSec) && toSec > fromSec ? [fromSec, toSec] : null;
+        const hasData = (data.points || []).some((p) => p.has_data);
+        message.textContent = hasData
+          ? `${RANGE_LABELS[range]}，步长 ${data.step_seconds} 秒；时间按本地时区显示。`
+          : `${RANGE_LABELS[range]}内没有数据，或数据已过保留期。`;
+        renderDetailStats(statsEl, rows);
+        renderCharts();
+        renderDetailTable(tableBody, tableNote, data.points || []);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        message.textContent = `加载失败：${err && err.message ? err.message : "未知错误"}`;
+      }
+    }
+
+    buttons.forEach((button) => {
+      button.addEventListener("click", () => load(button.dataset.range));
+    });
+
+    let resizeTimer = null;
+    const observer = new ResizeObserver(() => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (!uplot || !rows) return;
+        uplot.setSize({ width: chartWidth(), height: 360 });
+      }, 120);
+    });
+    observer.observe(panel);
+
+    load(currentRange);
   }
 
-  buttons.forEach((button) => {
-    button.addEventListener("click", () => load(button.dataset.range));
-  });
+  // ---------------------------------------------------------------------
+  // Overlay graphs (overview mini graphs and multihost compare): median
+  // line + +/-stddev/2 band per series plus original-style legend stats.
+  // ---------------------------------------------------------------------
 
-  let resizeTimer = null;
-  const observer = new ResizeObserver(() => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (!currentData) return;
-      const width = chartWidth();
-      if (uplot) uplot.setSize({ width, height: 340 });
-      if (lossPlot) lossPlot.setSize({ width, height: 150 });
-    }, 120);
-  });
-  observer.observe(panel);
+  function seriesLabel(s) {
+    const meta = s.meta || {};
+    const parts = [];
+    if (meta.group) parts.push(meta.group);
+    if (meta.target_title) parts.push(meta.target_title);
+    if (meta.probe_name) parts.push(meta.probe_name);
+    let label = parts.join(" / ") || s.series_key;
+    if (meta.agent_id) label += ` @ ${meta.agent_id}`;
+    return label;
+  }
 
-  load(currentRange);
+  function legendItem(label, color, stats) {
+    const item = document.createElement("div");
+    item.className = "legend-item";
+    const swatch = document.createElement("span");
+    swatch.className = "swatch";
+    swatch.style.background = color;
+    const name = document.createElement("span");
+    name.className = "legend-name";
+    name.textContent = label;
+    const body = document.createElement("span");
+    body.className = "legend-stats";
+    const st = stats || {};
+    body.textContent = `av md ${fmtMs(st.av_md_ms)} · av ls ${fmtPct(st.av_ls_pct)} · av sd ${fmtMs(st.av_sd_ms)} · am/as ${num(st.am_as) ? st.am_as.toFixed(1) : "—"}`;
+    item.appendChild(swatch);
+    item.appendChild(name);
+    item.appendChild(body);
+    return item;
+  }
+
+  // buildPlot adds one series (median + stddev band) to a shared overlay plot.
+  function buildOverlay(plotEl, series, opts) {
+    const xs = [];
+    const grid = new Map();
+    for (const s of series) {
+      const t0 = (s.points || []).map((p) => p.t);
+      if (!xs.length) xs.push(...t0);
+      const med = new Map(), sd = new Map();
+      for (const p of s.points || []) {
+        if (!p.has_data) continue;
+        if (num(p.rtt_median_ms)) med.set(p.t, p.rtt_median_ms);
+        if (num(p.rtt_stddev_ms)) sd.set(p.t, p.rtt_stddev_ms);
+      }
+      grid.set(s.series_key, { med, sd });
+    }
+    const data = [xs];
+    const configs = [{ label: "时间" }];
+    const bands = [];
+    series.forEach((s, i) => {
+      const color = COLORS[i % COLORS.length];
+      const g = grid.get(s.series_key);
+      const med = [], up = [], low = [];
+      for (const t of xs) {
+        const m = g.med.has(t) ? g.med.get(t) : null;
+        const d = g.sd.has(t) ? g.sd.get(t) : null;
+        med.push(m);
+        up.push(num(m) && num(d) ? m + d / 2 : null);
+        low.push(num(m) && num(d) ? m - d / 2 : null);
+      }
+      const medIdx = data.length;
+      data.push(med, up, low);
+      configs.push(
+        { label: "中位", stroke: color, width: 1.4, spanGaps: false },
+        { label: "sd+", stroke: TRANSPARENT, width: 0, spanGaps: false },
+        { label: "sd-", stroke: TRANSPARENT, width: 0, spanGaps: false }
+      );
+      bands.push({ series: [medIdx + 1, medIdx + 2], fill: color + "30" });
+    });
+    const fromSec = parseISO(opts.from);
+    const toSec = parseISO(opts.to);
+    const range = Number.isFinite(fromSec) && Number.isFinite(toSec) && toSec > fromSec ? [fromSec, toSec] : null;
+    return new window.uPlot(
+      {
+        width: Math.max(220, Math.floor(plotEl.clientWidth || plotEl.parentElement?.clientWidth || 640)),
+        height: opts.height,
+        ms: false,
+        padding: [6, 10, 0, 0],
+        legend: { show: false },
+        cursor: { points: { show: false }, drag: { x: !!opts.interactive, y: false, setScale: !!opts.interactive } },
+        scales: { x: range ? { time: true, range } : { time: true } },
+        axes: makeAxes(opts.rangeSeconds, "ms"),
+        series: configs,
+        bands,
+      },
+      data,
+      plotEl
+    );
+  }
+
+  async function fetchGraph(keys, opts) {
+    const q = new URLSearchParams();
+    for (const k of keys) q.append("series_key", k);
+    if (opts.range) q.set("range", opts.range);
+    if (opts.from && opts.to) {
+      q.set("from", opts.from);
+      q.set("to", opts.to);
+    }
+    if (opts.step) q.set("step", opts.step);
+    const response = await fetch(`/api/v1/graph?${q.toString()}`, {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    return data;
+  }
+
+  function initMinis(minis) {
+    const keys = [];
+    for (const el of minis) {
+      for (const k of (el.dataset.seriesKeys || "").split(",")) {
+        if (k && !keys.includes(k)) keys.push(k);
+      }
+    }
+    if (!keys.length) return;
+    const MINI_STEP = 600;
+    const toSec = Math.floor(Date.now() / 1000 / MINI_STEP) * MINI_STEP;
+    const fromSec = toSec - RANGES["24h"];
+    const chunks = [];
+    for (let i = 0; i < keys.length; i += 12) chunks.push(keys.slice(i, i + 12));
+    Promise.all(
+      chunks.map((chunk) =>
+        fetchGraph(chunk, {
+          from: new Date(fromSec * 1000).toISOString(),
+          to: new Date(toSec * 1000).toISOString(),
+          step: "10m",
+        })
+      )
+    )
+      .then((results) => {
+        const byKey = new Map();
+        for (const res of results) {
+          for (const s of res.series || []) {
+            byKey.set(s.series_key, { ...s, _from: res.from, _to: res.to });
+          }
+        }
+        for (const el of minis) renderMini(el, byKey);
+      })
+      .catch((err) => {
+        for (const el of minis) el.textContent = `趋势图加载失败：${err && err.message ? err.message : "未知错误"}`;
+      });
+  }
+
+  function renderMini(el, byKey) {
+    const keys = (el.dataset.seriesKeys || "").split(",").filter(Boolean);
+    const present = keys.map((k) => byKey.get(k)).filter(Boolean);
+    el.replaceChildren();
+    if (!present.length) {
+      el.textContent = "暂无数据";
+      return;
+    }
+    if (!window.uPlot) return;
+    const plotEl = document.createElement("div");
+    plotEl.className = "mini-plot";
+    const legend = document.createElement("div");
+    legend.className = "graph-legend";
+    el.appendChild(plotEl);
+    el.appendChild(legend);
+    try {
+      buildOverlay(plotEl, present, {
+        height: 120,
+        rangeSeconds: RANGES["24h"],
+        from: present[0]._from,
+        to: present[0]._to,
+        interactive: false,
+      });
+    } catch (_err) {
+      el.textContent = "趋势图渲染失败。";
+      return;
+    }
+    present.forEach((s, i) => legend.appendChild(legendItem(seriesLabel(s), COLORS[i % COLORS.length], s.stats)));
+  }
+
+  function initCompare(panel) {
+    const keys = (panel.dataset.seriesKeys || "").split(",").filter(Boolean);
+    const buttons = Array.from(panel.querySelectorAll(".range-buttons button"));
+    const message = document.getElementById("compare-message");
+    const legendEl = document.getElementById("compare-legend");
+    const chartEl = document.getElementById("multihost-chart");
+    const params = new URLSearchParams(window.location.search);
+    let currentRange = params.get("range");
+    if (!Object.prototype.hasOwnProperty.call(RANGES, currentRange)) currentRange = "24h";
+    let uplot = null;
+    let controller = null;
+    let bounds = null;
+
+    function chartWidth() {
+      return Math.max(280, Math.floor(chartEl.clientWidth || panel.clientWidth - 24));
+    }
+
+    function render(data) {
+      const series = data.series || [];
+      if (uplot) {
+        uplot.destroy();
+        uplot = null;
+      }
+      if (legendEl) legendEl.replaceChildren();
+      if (!series.length) {
+        message.textContent = "没有可绘制的数据系列。";
+        return;
+      }
+      if (legendEl) {
+        series.forEach((s, i) => legendEl.appendChild(legendItem(seriesLabel(s), COLORS[i % COLORS.length], s.stats)));
+      }
+      if (!window.uPlot) {
+        message.textContent = "图表组件未能加载。";
+        return;
+      }
+      try {
+        uplot = buildOverlay(chartEl, series, {
+          height: 380,
+          rangeSeconds: RANGES[currentRange] || 86400,
+          from: data.from,
+          to: data.to,
+          interactive: true,
+        });
+      } catch (_err) {
+        message.textContent = "对比图渲染失败。";
+        return;
+      }
+      const fromSec = parseISO(data.from);
+      const toSec = parseISO(data.to);
+      bounds = Number.isFinite(fromSec) && Number.isFinite(toSec) && toSec > fromSec ? [fromSec, toSec] : null;
+      const hasData = series.some((s) => (s.stats && s.stats.samples > 0) || (s.points || []).some((p) => p.has_data));
+      message.textContent = hasData
+        ? `${RANGE_LABELS[currentRange]}，步长 ${data.step_seconds} 秒；可框选放大，双击重置。`
+        : `${RANGE_LABELS[currentRange]}内没有数据，或数据已过保留期。`;
+    }
+
+    chartEl.addEventListener("dblclick", () => {
+      if (uplot && bounds) uplot.setScale("x", { min: bounds[0], max: bounds[1] });
+    });
+
+    async function load(range) {
+      currentRange = range;
+      if (controller) controller.abort();
+      controller = new AbortController();
+      buttons.forEach((b) => b.classList.toggle("active", b.dataset.range === range));
+      const url = new URL(window.location.href);
+      url.searchParams.set("range", range);
+      window.history.replaceState(null, "", url);
+      const toSec = Math.floor(Date.now() / 1000);
+      const fromSec = toSec - RANGES[range];
+      const q = new URLSearchParams();
+      for (const k of keys) q.append("series_key", k);
+      q.set("from", new Date(fromSec * 1000).toISOString());
+      q.set("to", new Date(toSec * 1000).toISOString());
+      message.textContent = `正在加载${RANGE_LABELS[range]}数据…`;
+      try {
+        const response = await fetch(`/api/v1/graph?${q.toString()}`, {
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        render(data);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        message.textContent = `加载失败：${err && err.message ? err.message : "未知错误"}`;
+      }
+    }
+
+    buttons.forEach((b) => b.addEventListener("click", () => load(b.dataset.range)));
+    let resizeTimer = null;
+    const observer = new ResizeObserver(() => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (uplot) uplot.setSize({ width: chartWidth(), height: 380 });
+      }, 120);
+    });
+    observer.observe(panel);
+    load(currentRange);
+  }
+
+  const detailPanel = document.getElementById("chart-panel");
+  if (detailPanel) initDetail(detailPanel);
+  const comparePanel = document.getElementById("compare-panel");
+  if (comparePanel) initCompare(comparePanel);
+  const miniGraphs = Array.from(document.querySelectorAll(".mini-graph[data-series-keys]"));
+  if (miniGraphs.length) initMinis(miniGraphs);
 })();

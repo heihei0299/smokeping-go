@@ -4,29 +4,43 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/config"
 )
 
+// CompareOption is one series selectable on the multihost compare page.
+type CompareOption struct {
+	Key      string
+	Label    string
+	Selected bool
+}
+
 // PageData is the view model shared by the HTML layout templates.
 type PageData struct {
-	Title         string
-	Version       string
-	Groups        []GroupView
-	Target        TargetView
-	Selected      SeriesView
-	HasSelected   bool
-	Alerts        []AlertRecord
-	Notifications []NotificationRecord
+	Title          string
+	Version        string
+	Groups         []GroupView
+	Target         TargetView
+	Selected       SeriesView
+	HasSelected    bool
+	Alerts         []AlertRecord
+	Notifications  []NotificationRecord
+	CompareOptions []CompareOption
+	CompareKeys    string
+	CompareCount   int
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, tmplName string, data PageData) {
 	var buf bytes.Buffer
 	data.Version = s.deps.Version
-	var tmpl = s.homeTmpl
-	if tmplName == "target" {
+	tmpl := s.homeTmpl
+	switch tmplName {
+	case "target":
 		tmpl = s.targetTmpl
+	case "compare":
+		tmpl = s.compareTmpl
 	}
 	if err := tmpl.ExecuteTemplate(&buf, "layout", data); err != nil {
 		s.deps.Logger.Error("render template", "template", tmplName, "err", err)
@@ -117,6 +131,62 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "target", PageData{
 		Title: target.Title, Target: *target, Selected: selected,
 		HasSelected: true, Alerts: alerts,
+	})
+}
+
+// handleCompare renders the multihost comparison page. Selected series are
+// passed as repeated or comma-separated series_key query values and drawn by
+// the same graph API the overview and detail charts use.
+func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
+	rt, err := s.runtime()
+	if err != nil {
+		http.Error(w, "服务尚未就绪", http.StatusServiceUnavailable)
+		return
+	}
+	targets, _, err := s.buildViews(r.Context(), rt)
+	if err != nil {
+		s.deps.Logger.Error("build compare views", "err", err)
+		http.Error(w, "读取监控数据失败", http.StatusInternalServerError)
+		return
+	}
+	selected := make(map[string]bool)
+	var requested []string
+	for _, raw := range r.URL.Query()["series_key"] {
+		for _, key := range strings.Split(raw, ",") {
+			key = strings.TrimSpace(key)
+			if key == "" || len(key) > 128 || selected[key] || len(requested) >= maxGraphSeries {
+				continue
+			}
+			selected[key] = true
+			requested = append(requested, key)
+		}
+	}
+	options := make([]CompareOption, 0)
+	known := make(map[string]bool)
+	for _, t := range targets {
+		for _, sv := range t.Series {
+			label := t.Title + " / " + sv.ProbeName
+			if t.Group != "" {
+				label = t.Group + " / " + label
+			}
+			if sv.AgentID != "" {
+				label += " @ " + sv.AgentID
+			}
+			known[sv.Key] = true
+			options = append(options, CompareOption{Key: sv.Key, Label: label, Selected: selected[sv.Key]})
+		}
+	}
+	valid := make([]string, 0, len(requested))
+	for _, key := range requested {
+		if known[key] {
+			valid = append(valid, key)
+		}
+	}
+	s.render(w, r, "compare", PageData{
+		Title:          "多主机对比",
+		CompareOptions: options,
+		CompareKeys:    strings.Join(valid, ","),
+		CompareCount:   len(valid),
 	})
 }
 

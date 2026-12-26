@@ -52,6 +52,9 @@ type TargetView struct {
 	Firing      bool         `json:"firing"`
 	Stale       bool         `json:"stale"`
 	Series      []SeriesView `json:"series"`
+	// SeriesKeys is the comma-separated list of active series for the
+	// overview mini graph.
+	SeriesKeys string `json:"-"`
 }
 
 // GroupView is a display group of targets.
@@ -167,6 +170,10 @@ func (s *Server) buildViews(ctx context.Context, rt *config.Runtime) ([]TargetVi
 			}
 			sv.StatusClass, sv.StatusLabel = seriesStatus(sv)
 			tv.Series = append(tv.Series, sv)
+			if tv.SeriesKeys != "" {
+				tv.SeriesKeys += ","
+			}
+			tv.SeriesKeys += sv.Key
 		}
 		aggregateTargetStatus(&tv)
 		targets = append(targets, tv)
