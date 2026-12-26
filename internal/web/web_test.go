@@ -76,18 +76,18 @@ func TestStaticWhitelistCacheHeadersAndHSTS(t *testing.T) {
 	if rec := doRequest(s, http.MethodGet, "/static/", nil, "", "", false); rec.Code != http.StatusNotFound {
 		t.Fatalf("static directory listing status = %d", rec.Code)
 	}
-	if rec := doRequest(s, http.MethodGet, "/static/app.js", nil, "", "", false); rec.Code != http.StatusOK {
-		t.Fatalf("app.js status = %d", rec.Code)
+	if rec := doRequest(s, http.MethodGet, "/static/app.css", nil, "", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("app.css status = %d", rec.Code)
 	} else {
 		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
 			t.Fatalf("unversioned asset cache-control = %q", cc)
 		}
-		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
-			t.Fatalf("app.js content-type = %q", ct)
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "css") {
+			t.Fatalf("app.css content-type = %q", ct)
 		}
 	}
-	if rec := doRequest(s, http.MethodGet, "/static/app.js?v=abc123", nil, "", "", false); rec.Code != http.StatusOK {
-		t.Fatalf("versioned app.js status = %d", rec.Code)
+	if rec := doRequest(s, http.MethodGet, "/static/app.css?v=abc123", nil, "", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("versioned app.css status = %d", rec.Code)
 	} else if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
 		t.Fatalf("versioned asset cache-control = %q", cc)
 	}
@@ -96,7 +96,7 @@ func TestStaticWhitelistCacheHeadersAndHSTS(t *testing.T) {
 	} else if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("404 cache-control = %q", cc)
 	}
-	rec := doRequest(s, http.MethodGet, "/static/app.js?unexpected=1", nil, "", "", false)
+	rec := doRequest(s, http.MethodGet, "/static/app.css?unexpected=1", nil, "", "", false)
 	if cc := rec.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
 		t.Fatalf("unversioned asset got immutable cache-control: %q", cc)
 	}
@@ -1416,7 +1416,7 @@ func TestGraphAPIStatsSamplesAndValidation(t *testing.T) {
 	}
 }
 
-func TestComparePageRendersSeriesOptions(t *testing.T) {
+func TestComparePageShellAndTargetsAPI(t *testing.T) {
 	store, err := storage.Open(filepath.Join(t.TempDir(), "compare.db"), storage.Retention{
 		Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour,
 	})
@@ -1446,21 +1446,57 @@ func TestComparePageRendersSeriesOptions(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		"多主机对比",
-		`name="series_key" value="` + key + `" checked`,
-		`data-series-keys="` + key + `"`,
-		`id="multihost-chart"`,
-		`Test / Alpha / icmp`,
-		`Test / Beta / icmp`,
+		`id="app" data-page="compare"`,
+		`data-presentation="`,
+		`src="/static/dist/assets/compare-`,
+		`rel="modulepreload"`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("compare page missing %q", want)
+			t.Fatalf("compare shell missing %q", want)
 		}
 	}
-	plain := doRequest(s, http.MethodGet, "/compare", nil, "", "", false)
-	if plain.Code != http.StatusOK {
-		t.Fatalf("plain compare status = %d", plain.Code)
+	for _, absent := range []string{`id="compare-panel"`, `name="series_key"`, `src="/static/app.js"`} {
+		if strings.Contains(body, absent) {
+			t.Fatalf("compare shell still contains client markup %q", absent)
+		}
 	}
-	if strings.Contains(plain.Body.String(), `id="compare-panel"`) {
-		t.Fatal("compare chart panel rendered without a selected series")
+	targetsRec := doRequest(s, http.MethodGet, "/api/v1/targets", nil, "", "", false)
+	if targetsRec.Code != http.StatusOK {
+		t.Fatalf("targets API status = %d", targetsRec.Code)
+	}
+	var targetsPayload struct {
+		Targets []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			Group  string `json:"group"`
+			Series []struct {
+				SeriesKey string `json:"series_key"`
+				ProbeName string `json:"probe_name"`
+			} `json:"series"`
+		} `json:"targets"`
+	}
+	if err := json.Unmarshal(targetsRec.Body.Bytes(), &targetsPayload); err != nil {
+		t.Fatalf("decode targets API: %v", err)
+	}
+	if len(targetsPayload.Targets) != 2 {
+		t.Fatalf("targets API returned %d targets", len(targetsPayload.Targets))
+	}
+	foundKey := false
+	for _, tv := range targetsPayload.Targets {
+		if tv.Group != "Test" || tv.Title == "" {
+			t.Fatalf("targets API option fields missing: %+v", tv)
+		}
+		for _, sv := range tv.Series {
+			if sv.SeriesKey == key && sv.ProbeName == "icmp" {
+				foundKey = true
+			}
+		}
+	}
+	if !foundKey {
+		t.Fatalf("targets API missing selected series %q", key)
+	}
+	plain := doRequest(s, http.MethodGet, "/compare", nil, "", "", false)
+	if plain.Code != http.StatusOK || !strings.Contains(plain.Body.String(), `data-page="compare"`) {
+		t.Fatalf("plain compare shell status = %d body=%s", plain.Code, plain.Body.String())
 	}
 }

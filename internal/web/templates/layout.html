@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}} · SmokePing Go</title>
   <link rel="icon" type="image/png" href="{{asset "favicon.png"}}">
-  <link rel="stylesheet" href="{{asset "uPlot.min.css"}}">
   <link rel="stylesheet" href="{{asset "app.css"}}">
+  {{viteEntry .Page}}
 </head>
 <body>
   <header class="topbar">
@@ -28,7 +28,5 @@
     </span>
     <span>只读监控界面 · 时间以浏览器本地时区显示</span>
   </footer>
-  <script src="{{asset "uPlot.iife.min.js"}}" defer></script>
-  <script src="{{asset "app.js"}}" defer></script>
 </body>
 </html>{{end}}

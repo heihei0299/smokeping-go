@@ -9,7 +9,7 @@ Go 重写的 SmokePing：原生 ICMP `ping`、TCP `tcping`、UDP `udping` 探测
 - **探测**：`ping`（ICMPv4/6）、`tcping`、`udping`（UDP Echo / Linux closed-port）。
 - **调度**：UTC 对齐、确定性抖动、全局并发上限、同系列不重叠；采集器故障不记为目标丢包。
 - **存储**：SQLite WAL，原始轮次 + 5 分钟 + 1 小时聚合，可配置保留期，显式空桶。
-- **界面**：服务端内嵌模板 / CSS / JS（uPlot），使用原版项目图标；详情图、首页总览小图、`/compare` 多主机对比。
+- **界面**：Go `html/template` 页面壳 + Preact 11 / TypeScript / Vite 页面组件 + uPlot 1.6.32，使用原版项目图标；详情图、首页总览小图、`/compare` 多主机对比。Vite 产物提交在仓库中并嵌入单二进制。
 - **告警**：丢包 / RTT 滞回状态机，Webhook（HMAC）与 SMTP，outbox 重试去重。
 - **分布式**：agent 通过 HTTPS 主动外联同步，独立 token、时间校准、本地 spool。
 - **运维**：`check` / `once`、`SIGHUP` 热重载、优雅停机、`/healthz`、`/metrics`。
@@ -25,6 +25,26 @@ go build -o bin/smokeping ./cmd/smokeping
 ```
 
 打开 `http://127.0.0.1:8080/`。示例配置仅监听回环，数据写入 `./data`。字段与默认值见 [配置参考](docs/configuration.md)，示例见 [examples/config.yaml](examples/config.yaml)。热重载用 `kill -HUP "$(pidof smokeping)"`；修改 `storage`、`server.listen` / `data_dir` / `workers`、TLS 需重启。
+
+浏览器端构建产物已提交到 `internal/web/static/dist/`，因此上面的 `go build`、交叉编译和仅 Go 环境的测试不需要 Node。
+
+## 前端开发
+
+前端源码在 `web/`（Preact 11 + TypeScript + Vite 8 + uPlot 1.6.32，测试使用 Vitest / happy-dom / Playwright）。Go 只负责路由、页面壳、导航、`data-presentation` 和启动参数，三个页面根组件位于 `web/src/entries/`。
+
+```bash
+cd web
+npm ci
+npm run typecheck
+npm run test
+npm run build          # 生成 internal/web/static/dist/ 与 .vite/manifest.json
+npm run test:e2e       # 构建临时 Go 二进制并通过 agent sync API 注入合成数据
+```
+
+- 建议 Node 24 LTS（Vite 8 / Vitest 5 的 engines 要求）；本机 Node 26 也可运行。
+- 修改前端源码后必须重新执行 `npm run build` 并把 `internal/web/static/dist/` 一起提交；CI 会执行 `npm ci && npm run build && git diff --exit-code -- internal/web/static/dist` 检查产物是否过期。
+- Playwright 首次运行需要 `npx playwright install chromium`；浏览器测试的 Go 服务、临时 SQLite 与合成轮次由 `web/test/e2e/start-server.mjs` 启动，不增加生产 seed 命令。
+- 联调 HMR 时先运行 `npm run dev`（Vite dev server 默认 `http://127.0.0.1:5173`，base 为 `/static/dist/`），再用 `SMOKEPING_WEB_DEV_SERVER=http://127.0.0.1:5173 ./bin/smokeping serve --config examples/config.yaml` 启动 Go。只有设置该环境变量时页面模板才加载 Vite dev client/入口并把 CSP 放行到该来源；生产模式只读取嵌入的 `dist`，不依赖 Node，页面不包含内联脚本。
 
 ### 预编译二进制
 
@@ -95,7 +115,8 @@ make health              # 验证 /healthz
 | `GET /` | 分组、最新状态、最近通知投递、总览小图 |
 | `GET /target/{id}?probe=NAME[&start=...&end=...]` | 目标详情与详情图；带 `start`/`end` 时显示单张 Navigator Graph |
 | `GET /compare?series_key=K...[&range=24h\|&start=...&end=...]` | 多主机对比（≤24 个系列） |
-| `GET /api/v1/targets` | 目标、系列及最新状态 |
+| `GET /api/v1/targets` | 目标、系列及最新状态（总览与对比页选项） |
+| `GET /api/v1/targets/{id}` | 单个目标的系列、状态、告警与 `detail_ranges`（目标详情页） |
 | `GET /api/v1/series?series_key=K&from=...&to=...[&step=][&uptime=0][&smoke=0]` | 单系列时间序列（≤2000 点，默认含 `smoke_us`、`uptime_s`） |
 | `GET /api/v1/graph?series_key=K...&range=24h[&step=][&uptime=0][&smoke=0]` | 多系列数据（也可用 `from`/`to` 替代 `range`）；每系列含 `samples`、`probe_desc`、`interval_seconds`、points（默认含 `smoke_us`、`uptime_s`）与 `stats`（`av_md_ms`/`av_ls_pct`/`av_sd_ms`/`median_sd_ms`/`am_as`，以及整窗 `total_sent`/`total_received`/`total_loss_pct`）；总览小图与 `/compare` 请求带 `uptime=0&smoke=0` 跳过不需要的计算。`/api/v1/series` 顶层同样返回 `total_sent`/`total_received`/`total_loss_pct` |
 | `GET /api/v1/alerts`、`/api/v1/notifications`、`/api/v1/status` | 告警、通知投递、运行状态 |
@@ -109,13 +130,15 @@ make health              # 验证 /healthz
 
 ## 测试
 
-前端图表纯函数使用 Node 单测，需要 Node 18+（当前 32 个用例）。
+Go 测试不需要 Node。前端使用 Vitest + happy-dom 覆盖纯函数与组件 DOM，Playwright 覆盖三个页面的关键浏览器流程：
 
 ```bash
-make test                         # go test ./... + node --test internal/web/jstest/app.test.cjs
-go test -race ./...
+make test                         # go test ./... + web Vitest
+cd web && npm run typecheck && npm run test && npm run build
+cd web && npm run test:e2e        # 临时 Go 服务 + 合成数据 + Chromium
+go test -race ./internal/web ./internal/server -count=1
 go test -count=1 ./e2e            # 构建真实二进制，含 agent / webhook 端到端
-node --test internal/web/jstest/app.test.cjs   # 仅前端纯函数；或 make test-js
+git diff --exit-code -- internal/web/static/dist   # 构建产物新鲜度
 ```
 
 ## 与 Perl 版 SmokePing 的差异
@@ -134,15 +157,18 @@ node --test internal/web/jstest/app.test.cjs   # 仅前端纯函数；或 make t
 cmd/smokeping/     命令行入口与信号处理
 internal/         config、model、probe、resolve、scheduler、storage、
                   alert、notify、agent、agentproto、web、server
+web/              前端工程：src（api/charts/components/entries/lib/pages）、
+                  test/e2e、testdata/fixtures、testdata/baseline、dist 构建配置
 e2e/              真实二进制端到端测试
 examples/         服务端与 agent 示例配置
-docs/             配置参考、部署、原版图表参考素材
+docs/             配置参考、部署、原版图表参考素材、前端技术栈重写计划
 packaging/        systemd 单元示例
 deploy/           Docker / Compose、一键脚本与安装脚本
 ```
 
-前端图表使用随仓库内嵌的 uPlot（MIT，见 [internal/web/static/uPlot.LICENSE](internal/web/static/uPlot.LICENSE)）。
+前端图表使用 uPlot（MIT，见 [internal/web/static/uPlot.LICENSE](internal/web/static/uPlot.LICENSE)）与 Preact（MIT），随二进制分发的第三方许可证见 [web/THIRD_PARTY_LICENSES.md](web/THIRD_PARTY_LICENSES.md)。
+前端技术栈重写方案与执行记录见 [FRONTEND_REWRITE_PLAN.md](FRONTEND_REWRITE_PLAN.md) 和 [FRONTEND_REWRITE_EXECUTION_PLAN.md](FRONTEND_REWRITE_EXECUTION_PLAN.md)。
 
 ## 许可证
 
-本项目采用与 SmokePing 原项目相同的 GNU General Public License v2 或更高版本（GPL-2.0-or-later）。上游 SmokePing 的版权与许可声明见 [COPYRIGHT](COPYRIGHT)，许可证全文见 [LICENSE](LICENSE)。内嵌的 uPlot 仍按其 MIT 许可证分发。
+本项目采用与 SmokePing 原项目相同的 GNU General Public License v2 或更高版本（GPL-2.0-or-later）。上游 SmokePing 的版权与许可声明见 [COPYRIGHT](COPYRIGHT)，许可证全文见 [LICENSE](LICENSE)。内嵌的 uPlot 与 Preact 仍按其 MIT 许可证分发。

@@ -23,8 +23,29 @@ jobs:
           cache: true
       - name: Go tests
         run: go test ./... -count=1
-      - name: Frontend helper tests
-        run: node --test internal/web/jstest/app.test.cjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Frontend typecheck and unit tests
+        working-directory: web
+        run: |
+          npm run typecheck
+          npm run test
+      - name: Frontend build and freshness check
+        run: |
+          (cd web && npm run build)
+          git diff --exit-code -- internal/web/static/dist
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Frontend browser tests
+        working-directory: web
+        run: npm run test:e2e
 
   build:
     needs: verify
@@ -67,11 +88,11 @@ jobs:
           set -euo pipefail
           base="smokeping-go_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
           cp README.md dist/README.md
-          cp LICENSE COPYRIGHT dist/
+          cp LICENSE COPYRIGHT web/THIRD_PARTY_LICENSES.md dist/
           if [ "${GOOS}" = "windows" ]; then
-            (cd dist && zip -q -r "../${base}.zip" smokeping.exe README.md LICENSE COPYRIGHT)
+            (cd dist && zip -q -r "../${base}.zip" smokeping.exe README.md LICENSE COPYRIGHT THIRD_PARTY_LICENSES.md)
           else
-            (cd dist && tar -czf "../${base}.tar.gz" smokeping README.md LICENSE COPYRIGHT)
+            (cd dist && tar -czf "../${base}.tar.gz" smokeping README.md LICENSE COPYRIGHT THIRD_PARTY_LICENSES.md)
           fi
       - name: Upload package
         uses: actions/upload-artifact@v4

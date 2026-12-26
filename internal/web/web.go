@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -73,6 +75,9 @@ type Server struct {
 	assetHash   map[string]string
 	staticData  map[string][]byte
 	staticGzip  map[string][]byte
+	staticFS    fs.FS
+	vite        viteManifest
+	devOrigin   string
 
 	readLimiter  *keyedLimiter
 	agentIPLimit *keyedLimiter
@@ -94,8 +99,50 @@ type Server struct {
 	stampAgentSyncFn  func([]byte, time.Time) ([]byte, error)
 }
 
-//go:embed templates/*.html static/*
+//go:embed templates/*.html static/* all:static/dist
 var assets embed.FS
+
+type viteManifestEntry struct {
+	File    string   `json:"file"`
+	Src     string   `json:"src"`
+	IsEntry bool     `json:"isEntry"`
+	Imports []string `json:"imports"`
+	Css     []string `json:"css"`
+}
+
+type viteManifest map[string]viteManifestEntry
+
+func loadViteManifest(staticFS fs.FS) (viteManifest, error) {
+	data, err := fs.ReadFile(staticFS, "dist/.vite/manifest.json")
+	if err != nil {
+		return nil, fmt.Errorf("read dist/.vite/manifest.json: %w", err)
+	}
+	var manifest viteManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil, fmt.Errorf("parse dist/.vite/manifest.json: %w", err)
+	}
+	for _, page := range []string{"overview", "target", "compare"} {
+		key := "src/entries/" + page + ".tsx"
+		entry, ok := manifest[key]
+		if !ok || !entry.IsEntry || entry.File == "" {
+			return nil, fmt.Errorf("manifest is missing the %s entry", key)
+		}
+	}
+	return manifest, nil
+}
+
+func webDevOrigin() string {
+	raw := strings.TrimSpace(os.Getenv("SMOKEPING_WEB_DEV_SERVER"))
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		panic("web: SMOKEPING_WEB_DEV_SERVER must be an origin like http://127.0.0.1:5173")
+	}
+	return u.Scheme + "://" + u.Host
+}
 
 // New builds the HTTP handler.
 func New(deps Deps) *Server {
@@ -108,6 +155,10 @@ func New(deps Deps) *Server {
 	staticFS, err := fs.Sub(assets, "static")
 	if err != nil {
 		panic(fmt.Sprintf("web: embedded static FS: %v", err))
+	}
+	manifest, err := loadViteManifest(staticFS)
+	if err != nil {
+		panic(fmt.Sprintf("web: embedded Vite manifest: %v", err))
 	}
 	hashes := make(map[string]string)
 	staticData := make(map[string][]byte)
@@ -135,13 +186,14 @@ func New(deps Deps) *Server {
 	s := &Server{
 		deps: deps, mux: http.NewServeMux(), assetHash: hashes,
 		staticData: staticData, staticGzip: staticGzip,
+		staticFS: staticFS, vite: manifest, devOrigin: webDevOrigin(),
 		readLimiter:  newKeyedLimiter(30, 120),
 		agentIPLimit: newKeyedLimiter(20, 60),
 		agentIDLimit: newKeyedLimiter(20, 60),
 		authFailures: newAuthFailureTracker(5, time.Second, 5*time.Minute),
 		syncSem:      make(chan struct{}, 16),
 	}
-	funcs := template.FuncMap{"asset": s.assetURL}
+	funcs := template.FuncMap{"asset": s.assetURL, "viteEntry": s.viteEntry}
 	s.homeTmpl = parseTemplates(funcs, "templates/layout.html", "templates/index.html")
 	s.targetTmpl = parseTemplates(funcs, "templates/layout.html", "templates/target.html")
 	s.compareTmpl = parseTemplates(funcs, "templates/layout.html", "templates/compare.html")
@@ -173,11 +225,74 @@ func (s *Server) assetURL(name string) string {
 	return "/static/" + name
 }
 
+func distAssetURL(file string) string {
+	return "/static/dist/" + strings.TrimPrefix(file, "/")
+}
+
+// viteEntry renders the hashed entry script, its stylesheets and module
+// preloads from the embedded Vite manifest. In development mode it points at
+// the Vite dev server instead, which supplies HMR and on-demand transforms.
+func (s *Server) viteEntry(page string) template.HTML {
+	if s.devOrigin != "" {
+		client := template.HTMLEscapeString(s.devOrigin + "/static/dist/@vite/client")
+		entry := template.HTMLEscapeString(
+			s.devOrigin + "/static/dist/src/entries/" + page + ".tsx")
+		return template.HTML(`<script type="module" src="` + client + `"></script>` + "\n" +
+			`<script type="module" src="` + entry + `"></script>`)
+	}
+	entryKey := "src/entries/" + page + ".tsx"
+	entry, ok := s.vite[entryKey]
+	if !ok {
+		panic(fmt.Sprintf("web: Vite manifest has no entry %q", entryKey))
+	}
+	seen := make(map[string]bool)
+	cssSeen := make(map[string]bool)
+	cssFiles := make([]string, 0, 2)
+	preloadFiles := make([]string, 0, 4)
+	var collect func(key string)
+	collect = func(key string) {
+		if seen[key] {
+			return
+		}
+		chunk, ok := s.vite[key]
+		if !ok {
+			return
+		}
+		seen[key] = true
+		for _, imp := range chunk.Imports {
+			collect(imp)
+		}
+		for _, css := range chunk.Css {
+			if !cssSeen[css] {
+				cssSeen[css] = true
+				cssFiles = append(cssFiles, css)
+			}
+		}
+		if key != entryKey && chunk.File != "" {
+			preloadFiles = append(preloadFiles, chunk.File)
+		}
+	}
+	collect(entryKey)
+	var b strings.Builder
+	for _, css := range cssFiles {
+		fmt.Fprintf(&b, `<link rel="stylesheet" href="%s">`+"\n",
+			template.HTMLEscapeString(distAssetURL(css)))
+	}
+	for _, file := range preloadFiles {
+		fmt.Fprintf(&b, `<link rel="modulepreload" href="%s">`+"\n",
+			template.HTMLEscapeString(distAssetURL(file)))
+	}
+	fmt.Fprintf(&b, `<script type="module" src="%s"></script>`+"\n",
+		template.HTMLEscapeString(distAssetURL(entry.File)))
+	return template.HTML(b.String())
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("GET /target/{id}", s.handleTarget)
 	s.mux.HandleFunc("GET /compare", s.handleCompare)
 	s.mux.HandleFunc("GET /api/v1/targets", s.handleAPITargets)
+	s.mux.HandleFunc("GET /api/v1/targets/{id}", s.handleAPITargetDetail)
 	s.mux.HandleFunc("GET /api/v1/series", s.handleAPISeries)
 	s.mux.HandleFunc("GET /api/v1/graph", s.handleAPIGraph)
 	s.mux.HandleFunc("GET /api/v1/alerts", s.handleAPIAlerts)
@@ -187,7 +302,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /readyz", s.handleReady)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
-	s.mux.HandleFunc("GET /static/{name}", s.handleStatic)
+	s.mux.HandleFunc("GET /static/{path...}", s.handleStatic)
 }
 
 // ServeHTTP applies security headers and routes the request.
@@ -196,7 +311,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	h.Set("Content-Security-Policy", s.contentSecurityPolicy())
 	if requestIsHTTPS(r) {
 		h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
@@ -221,8 +336,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if name == "" || strings.Contains(name, "/") {
+	name := r.PathValue("path")
+	if name == "" || strings.Contains(name, "..") || strings.HasPrefix(name, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasPrefix(name, "dist/") {
+		s.serveDistAsset(w, r, name)
+		return
+	}
+	if strings.Contains(name, "/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -249,6 +372,60 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		data = gz
 	}
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+}
+
+func (s *Server) serveDistAsset(w http.ResponseWriter, r *http.Request, name string) {
+	clean := path.Clean(name)
+	if clean != name {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(s.staticFS, name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasPrefix(name, "dist/assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	ct := mime.TypeByExtension(path.Ext(name))
+	if ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if len(data) >= gzipMinSize && acceptsGzip(r) &&
+		compressibleContentType(mime.TypeByExtension(path.Ext(name))) {
+		if gz, gerr := gzipBytes(data); gerr == nil {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Add("Vary", "Accept-Encoding")
+			data = gz
+		}
+	}
+	http.ServeContent(w, r, path.Base(name), time.Time{}, bytes.NewReader(data))
+}
+
+// contentSecurityPolicy keeps production pages on same-origin scripts. The
+// Vite dev server origin is added only when SMOKEPING_WEB_DEV_SERVER is set
+// for local development.
+func (s *Server) contentSecurityPolicy() string {
+	script := "'self'"
+	style := "'self' 'unsafe-inline'"
+	connect := "'self'"
+	img := "'self' data:"
+	if s.devOrigin != "" {
+		wsOrigin := "ws://" + strings.TrimPrefix(s.devOrigin, "http://")
+		if strings.HasPrefix(s.devOrigin, "https://") {
+			wsOrigin = "wss://" + strings.TrimPrefix(s.devOrigin, "https://")
+		}
+		script += " " + s.devOrigin
+		style += " " + s.devOrigin
+		connect += " " + s.devOrigin + " " + wsOrigin
+		img += " " + s.devOrigin
+	}
+	return fmt.Sprintf(
+		"default-src 'self'; script-src %s; style-src %s; img-src %s; connect-src %s; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+		script, style, img, connect)
 }
 
 // ServeHTTPContext is a convenience for embedding the handler.

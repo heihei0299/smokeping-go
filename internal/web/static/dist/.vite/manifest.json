@@ -1,0 +1,67 @@
+{
+  "_GraphFooter-BCB3OV2t.js": {
+    "file": "assets/GraphFooter-BCB3OV2t.js",
+    "name": "GraphFooter",
+    "imports": [
+      "_presentation-BcieRXXY.js"
+    ]
+  },
+  "_NavigatorForm-PhQmKvHI.js": {
+    "file": "assets/NavigatorForm-PhQmKvHI.js",
+    "name": "NavigatorForm",
+    "imports": [
+      "_presentation-BcieRXXY.js"
+    ]
+  },
+  "_presentation-BcieRXXY.js": {
+    "file": "assets/presentation-BcieRXXY.js",
+    "name": "presentation",
+    "css": [
+      "assets/presentation-CnsZ1jie.css"
+    ]
+  },
+  "_presentation-CnsZ1jie.css": {
+    "file": "assets/presentation-CnsZ1jie.css",
+    "src": "_presentation-CnsZ1jie.css"
+  },
+  "_status-BV0jEBFR.js": {
+    "file": "assets/status-BV0jEBFR.js",
+    "name": "status",
+    "imports": [
+      "_presentation-BcieRXXY.js"
+    ]
+  },
+  "src/entries/compare.tsx": {
+    "file": "assets/compare-gx34sApL.js",
+    "name": "compare",
+    "src": "src/entries/compare.tsx",
+    "isEntry": true,
+    "imports": [
+      "_presentation-BcieRXXY.js",
+      "_GraphFooter-BCB3OV2t.js",
+      "_NavigatorForm-PhQmKvHI.js"
+    ]
+  },
+  "src/entries/overview.tsx": {
+    "file": "assets/overview-DZ-tZpe2.js",
+    "name": "overview",
+    "src": "src/entries/overview.tsx",
+    "isEntry": true,
+    "imports": [
+      "_presentation-BcieRXXY.js",
+      "_GraphFooter-BCB3OV2t.js",
+      "_status-BV0jEBFR.js"
+    ]
+  },
+  "src/entries/target.tsx": {
+    "file": "assets/target-Da-ciMxg.js",
+    "name": "target",
+    "src": "src/entries/target.tsx",
+    "isEntry": true,
+    "imports": [
+      "_presentation-BcieRXXY.js",
+      "_NavigatorForm-PhQmKvHI.js",
+      "_status-BV0jEBFR.js"
+    ]
+  }
+}

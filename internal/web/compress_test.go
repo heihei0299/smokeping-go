@@ -82,7 +82,7 @@ func TestCompressWriterLeavesSmallResponsesPlain(t *testing.T) {
 
 func TestStaticAssetsArePrecompressed(t *testing.T) {
 	s := newTestServer(testRuntime(), nil)
-	req := httptest.NewRequest(http.MethodGet, "/static/app.js?v=abc", nil)
+	req := httptest.NewRequest(http.MethodGet, "/static/app.css?v=abc", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
@@ -100,7 +100,7 @@ func TestStaticAssetsArePrecompressed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "function buildOverlay") {
-		t.Fatal("decoded app.js does not look like the script")
+	if !strings.Contains(string(data), "--bg:") {
+		t.Fatal("decoded app.css does not look like the stylesheet")
 	}
 }

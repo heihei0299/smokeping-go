@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"html"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -270,88 +272,84 @@ func TestPresentationDataAttributeOnPages(t *testing.T) {
 	}
 }
 
-func TestComparePageProvidesFooterAndTitleHooks(t *testing.T) {
-	store, err := storage.Open(filepath.Join(t.TempDir(), "hooks.db"), storage.Retention{
-		Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour,
-	})
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
-	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, PayloadSize: 56}
-	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
-	rt.Targets = []model.TargetSpec{{ID: "alpha", Title: "Alpha", Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}}
-	rt.Assignments = []model.Assignment{model.AssignmentFor(rt.Targets[0], probe)}
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
-
-	rec := doRequest(s, http.MethodGet, "/compare?series_key="+rt.Assignments[0].SeriesKey, nil, "", "", false)
+func TestComparePageShellUsesCompareEntry(t *testing.T) {
+	s := newTestServer(testRuntime(), nil)
+	rec := doRequest(s, http.MethodGet, "/compare?series_key=any", nil, "", "", false)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("compare status = %d body=%s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`id="compare-footer"`, `id="compare-title-range"`} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("compare page missing %q", want)
-		}
-	}
 	for _, want := range []string{
-		`id="navigator-form"`, `id="time-navigator"`, `id="navigator-error"`,
-		`name="start"`, `name="end"`, `id="navigator-start"`, `id="navigator-end"`,
-		`name="series_key" value="` + rt.Assignments[0].SeriesKey + `"`,
+		`id="app" data-page="compare"`,
+		`data-presentation="`,
+		`src="/static/dist/assets/compare-`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("compare page missing navigator markup %q", want)
+			t.Fatalf("compare shell missing %q", want)
+		}
+	}
+	for _, absent := range []string{`id="navigator-form"`, `id="compare-panel"`, `src="/static/app.js"`} {
+		if strings.Contains(body, absent) {
+			t.Fatalf("compare shell still contains client markup %q", absent)
 		}
 	}
 }
 
-func TestEmbeddedAppScriptHasLegendAndAxisContracts(t *testing.T) {
+func TestEmbeddedViteEntryAndDistAssets(t *testing.T) {
 	s := newTestServer(testRuntime(), nil)
-	rec := doRequest(s, http.MethodGet, "/static/app.js", nil, "", "", false)
+	rec := doRequest(s, http.MethodGet, "/", nil, "", "", false)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("app.js status = %d", rec.Code)
+		t.Fatalf("home status = %d body=%s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{
-		"data-presentation",
-		"median RTT from",
-		"med RTT",
-		"av sd",
-		"various probes",
-		"probe_desc",
-		"formatSecondsSI",
-		"Seconds",
-		"rrdAxisValues",
-		"buildFooter",
-		"detail-ranges",
-		"lossPalette",
-		"smokeColor",
-		"detailUpperLimits",
-		"median rtt:",
-		"packet loss:",
-		"loss color:",
-		"probe:",
-		"(Not enough pings to draw any smoke.)",
-		"parseTimeInput",
-		"parseRangeParams",
-		"formatTimeInput",
-		"lcback",
-		"lossBackgroundColor",
-		"lossLegendBins",
-		"uptimePalette",
-		"uptimeBinAt",
-		"Link Up:",
-		"distr: 3",
-		"navigator-form",
-		"navigator-error",
-		"detail-navigator",
-		"data-table-summary",
-		"Navigator Graph",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("app.js missing %q", want)
-		}
+	scriptRe := regexp.MustCompile(`<script type="module" src="(/static/dist/assets/[^"]+\.js)"></script>`)
+	scriptMatches := scriptRe.FindAllStringSubmatch(body, -1)
+	if len(scriptMatches) != 1 {
+		t.Fatalf("home page should have exactly one module entry script, got %d: %s", len(scriptMatches), body)
+	}
+	if strings.Count(body, "<script") != strings.Count(body, `<script type="module" src="`) {
+		t.Fatalf("home page contains an inline or non-module script: %s", body)
+	}
+	if !strings.Contains(body, `rel="modulepreload"`) {
+		t.Fatal("home page is missing modulepreload links")
+	}
+	cssRe := regexp.MustCompile(`<link rel="stylesheet" href="(/static/dist/assets/[^"]+\.css)">`)
+	cssMatches := cssRe.FindAllStringSubmatch(body, -1)
+	if len(cssMatches) == 0 {
+		t.Fatal("home page is missing the bundled stylesheet")
+	}
+
+	scriptPath := scriptMatches[0][1]
+	js := doRequest(s, http.MethodGet, scriptPath, nil, "", "", false)
+	if js.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d", scriptPath, js.Code)
+	}
+	if ct := js.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Fatalf("%s content-type = %q", scriptPath, ct)
+	}
+	if cc := js.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("%s cache-control = %q", scriptPath, cc)
+	}
+	if js.Body.Len() < 1000 {
+		t.Fatalf("%s body is only %d bytes", scriptPath, js.Body.Len())
+	}
+
+	req := httptest.NewRequest(http.MethodGet, scriptPath, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	gzRec := httptest.NewRecorder()
+	s.ServeHTTP(gzRec, req)
+	if gzRec.Code != http.StatusOK || gzRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip %s status=%d encoding=%q", scriptPath, gzRec.Code, gzRec.Header().Get("Content-Encoding"))
+	}
+	if !strings.Contains(gzRec.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("gzip %s missing Vary header", scriptPath)
+	}
+
+	missing := doRequest(s, http.MethodGet, "/static/dist/assets/missing.js", nil, "", "", false)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing dist asset status = %d", missing.Code)
+	}
+	if cc := missing.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("missing dist asset cache-control = %q", cc)
 	}
 }

@@ -9,6 +9,11 @@ data
 e2e
 docs
 examples
+web/node_modules
+web/test
+web/test-results
+web/playwright-report
+web/testdata
 Dockerfile
 docker-compose.yml
 Makefile

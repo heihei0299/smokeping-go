@@ -1,0 +1,71 @@
+{
+  "from": "2026-12-26T12:00:00Z",
+  "to": "2026-12-26T12:02:00Z",
+  "step_seconds": 60,
+  "unit": "ms",
+  "series": [
+    {
+      "series_key": "series-alpha-icmp",
+      "meta": {
+        "series_key": "series-alpha-icmp",
+        "target_id": "alpha",
+        "probe_name": "icmp",
+        "agent_id": "",
+        "host": "192.0.2.1",
+        "probe_type": "ping",
+        "family": "ipv4",
+        "target_title": "Alpha",
+        "group": "Test",
+        "created_at": "2026-12-01T00:00:00Z"
+      },
+      "probe_desc": "ICMP Echo Pings (56 Bytes)",
+      "samples": 5,
+      "interval_seconds": 60,
+      "stats": {
+        "av_md_ms": 2.0,
+        "av_ls_pct": 0,
+        "av_sd_ms": 0.5,
+        "total_sent": 15,
+        "total_received": 15,
+        "total_loss_pct": 0,
+        "median_sd_ms": 0.8,
+        "am_as": 4,
+        "samples": 2
+      },
+      "points": [
+        {
+          "t": 1798286400,
+          "has_data": true,
+          "rtt_median_ms": 2000,
+          "rtt_avg_ms": 2100,
+          "rtt_min_ms": 1900,
+          "rtt_max_ms": 2100,
+          "rtt_stddev_ms": 50,
+          "loss_pct": 0,
+          "smoke_us": [
+            900,
+            1000,
+            1100
+          ],
+          "uptime_s": 3600
+        },
+        {
+          "t": 1798286520,
+          "has_data": true,
+          "rtt_median_ms": 2500,
+          "rtt_avg_ms": 2600,
+          "rtt_min_ms": 2400,
+          "rtt_max_ms": 2600,
+          "rtt_stddev_ms": 50,
+          "loss_pct": 0,
+          "smoke_us": [
+            900,
+            1000,
+            1100
+          ],
+          "uptime_s": 3600
+        }
+      ]
+    }
+  ]
+}

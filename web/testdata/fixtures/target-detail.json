@@ -1,0 +1,57 @@
+{
+  "generated_at": "2026-12-26T12:00:00Z",
+  "freshness_seconds": 600,
+  "target": {
+    "id": "alpha",
+    "title": "Alpha",
+    "group": "Test",
+    "host": "192.0.2.1",
+    "status_class": "ok",
+    "status": "\u6b63\u5e38",
+    "firing": false,
+    "stale": false,
+    "series": [
+      {
+        "series_key": "series-alpha-icmp",
+        "probe_name": "icmp",
+        "probe_type": "ping",
+        "host": "192.0.2.1",
+        "has_data": true,
+        "stale": false,
+        "firing": false,
+        "status_class": "ok",
+        "status": "\u6b63\u5e38",
+        "last_scheduled_at": "2026-12-26T12:00:00Z",
+        "rtt_median_ms": 2.0,
+        "rtt_avg_ms": 2.1,
+        "loss_pct": 0,
+        "sent": 5,
+        "received": 5
+      }
+    ]
+  },
+  "alerts": [
+    {
+      "rule": "loss-high",
+      "series_key": "series-alpha-icmp",
+      "state": "ok",
+      "fail_count": 0,
+      "ok_count": 3,
+      "since": "2026-12-26T11:55:00Z",
+      "updated_at": "2026-12-26T12:00:00Z",
+      "values": {
+        "loss": 0
+      }
+    }
+  ],
+  "detail_ranges": [
+    {
+      "description": "Last 3 Hours",
+      "range_seconds": 10800
+    },
+    {
+      "description": "Last 30 Hours",
+      "range_seconds": 108000
+    }
+  ]
+}

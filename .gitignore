@@ -10,6 +10,11 @@
 # Test
 *.test
 coverage.out
+# Frontend
+/web/node_modules/
+/web/test-results/
+/web/playwright-report/
+/web/blob-report/
 # Env
 .env
 # Deployment secrets

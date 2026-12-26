@@ -12,7 +12,7 @@
 实现入口：
 
 - 配置与校验：`internal/config/presentation.go`；页面数据：`internal/web/presentation.go`
-- 渲染：`internal/web/static/app.js`；模板：`internal/web/templates/target.html`、`index.html`、`compare.html`
+- 渲染：`web/src/entries/*.tsx`、`web/src/pages/*.tsx`、`web/src/charts/*`、`web/src/components/*`（Preact + TypeScript，Vite 构建到 `internal/web/static/dist/`）；Go 页面壳模板：`internal/web/templates/layout.html`、`index.html`、`target.html`、`compare.html`
 - 数据与聚合：`internal/storage/graph.go`、`query.go`；API：`GET /api/v1/series`、`GET /api/v1/graph`
 
 ## 0. Presentation 配置与默认值

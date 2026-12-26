@@ -25,7 +25,7 @@ type SeriesView struct {
 	HasData         bool       `json:"has_data"`
 	Stale           bool       `json:"stale"`
 	Firing          bool       `json:"firing"`
-	StatusClass     string     `json:"-"`
+	StatusClass     string     `json:"status_class"`
 	StatusLabel     string     `json:"status"`
 	ErrorText       string     `json:"error_text,omitempty"`
 	LastScheduledAt *time.Time `json:"last_scheduled_at,omitempty"`
@@ -47,7 +47,7 @@ type TargetView struct {
 	Group       string       `json:"group"`
 	Host        string       `json:"host"`
 	AgentID     string       `json:"agent_id,omitempty"`
-	StatusClass string       `json:"-"`
+	StatusClass string       `json:"status_class"`
 	StatusLabel string       `json:"status"`
 	Firing      bool         `json:"firing"`
 	Stale       bool         `json:"stale"`
@@ -88,8 +88,8 @@ type NotificationRecord struct {
 	Notifier      string     `json:"notifier"`
 	Event         string     `json:"event"`
 	Status        string     `json:"status"`
-	StatusClass   string     `json:"-"`
-	StatusLabel   string     `json:"-"`
+	StatusClass   string     `json:"status_class"`
+	StatusLabel   string     `json:"status_label"`
 	Attempts      int        `json:"attempts"`
 	LastError     string     `json:"last_error,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`

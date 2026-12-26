@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -139,22 +140,24 @@ alerts:
 
 	// UI pages and embedded assets.
 	home := getBody(t, ts.URL+"/", http.StatusOK)
-	if !strings.Contains(home, "Edge Router") || !strings.Contains(home, "监控总览") {
-		t.Fatalf("home page does not contain target/group data")
-	}
-	if !strings.Contains(home, "最近通知投递") {
-		t.Fatalf("home page should show queued alert notification state")
+	if !strings.Contains(home, `data-page="overview"`) || !strings.Contains(home, `type="module" src="/static/dist/assets/`) {
+		t.Fatalf("home page missing Preact shell or module entry")
 	}
 	target := getBody(t, ts.URL+"/target/edge-router?probe=icmp", http.StatusOK)
-	if !strings.Contains(target, "chart-panel") || !strings.Contains(target, "data-series-key=\""+a.SeriesKey+"\"") {
-		t.Fatalf("target page missing chart data attributes")
+	if !strings.Contains(target, `data-target-id="edge-router"`) || !strings.Contains(target, `data-probe="icmp"`) {
+		t.Fatalf("target page missing startup parameters")
 	}
-	if !strings.Contains(target, "loss-high") {
-		t.Fatalf("target page missing alert record")
+	detail := getBody(t, ts.URL+"/api/v1/targets/edge-router", http.StatusOK)
+	if !strings.Contains(detail, "loss-high") || !strings.Contains(detail, a.SeriesKey) {
+		t.Fatalf("target API missing alert record or series data")
 	}
-	js := getBody(t, ts.URL+"/static/app.js", http.StatusOK)
-	if !strings.Contains(js, "/api/v1/graph") {
-		t.Fatal("embedded app.js not served")
+	m := regexp.MustCompile(`src="(/static/dist/assets/[^"]+\.js)"`).FindStringSubmatch(home)
+	if len(m) != 2 {
+		t.Fatalf("home page missing hashed module entry: %s", home)
+	}
+	js := getBody(t, ts.URL+m[1], http.StatusOK)
+	if len(js) < 100 {
+		t.Fatal("embedded Vite entry not served")
 	}
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil {

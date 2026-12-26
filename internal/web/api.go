@@ -33,6 +33,45 @@ func (s *Server) handleAPITargets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleAPITargetDetail returns one target's series/status plus its alert
+// state and configured detail ranges. It shares buildTargetPageView with the
+// detail page path so the API and page display stay on one definition.
+func (s *Server) handleAPITargetDetail(w http.ResponseWriter, r *http.Request) {
+	rt, ok := s.withRuntime(w)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	targetIdx := -1
+	for i := range rt.Targets {
+		if rt.Targets[i].ID == id {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		writeAPIError(w, http.StatusNotFound, "target not found")
+		return
+	}
+	tv, alerts, err := s.buildTargetPageView(r.Context(), rt, rt.Targets[targetIdx])
+	if err != nil {
+		s.deps.Logger.Error("api target detail", "target", id, "err", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to read measurement data")
+		return
+	}
+	if len(tv.Series) == 0 {
+		writeAPIError(w, http.StatusNotFound, "target not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"generated_at":      time.Now().UTC(),
+		"freshness_seconds": int64(rt.Server.Freshness / time.Second),
+		"target":            tv,
+		"alerts":            alerts,
+		"detail_ranges":     detailRangeViews(rt),
+	})
+}
+
 func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 	rt, ok := s.withRuntime(w)
 	if !ok {

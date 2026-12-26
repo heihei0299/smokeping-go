@@ -497,12 +497,12 @@ func TestE2E(t *testing.T) {
 		}
 		t.Logf("GET / -> 200, %d bytes", len(home.Body))
 
-		js := mustGet(t, client, base+"/static/app.js?v=e2e")
-		requireStatus(t, js, http.StatusOK, "GET /static/app.js")
+		js := mustGet(t, client, base+"/static/app.css?v=e2e")
+		requireStatus(t, js, http.StatusOK, "GET /static/app.css")
 		if len(js.Body) < 100 {
-			t.Errorf("static app.js is only %d bytes", len(js.Body))
+			t.Errorf("static app.css is only %d bytes", len(js.Body))
 		}
-		t.Logf("GET /static/app.js -> 200, %d bytes", len(js.Body))
+		t.Logf("GET /static/app.css -> 200, %d bytes", len(js.Body))
 
 		// A transport error would fail mustGet; a 404 is the expected response
 		// (no directory listing) and must not abort the test.

@@ -6,6 +6,8 @@
 
 要求：Docker 24+ 与 `docker compose` 插件。
 
+前端构建产物已提交在 `internal/web/static/dist/`，Docker 镜像构建只需要 Go 1.27.5，不需要 Node。修改前端源码后先在 `web/` 执行 `npm ci && npm run build` 并提交构建产物，再重建镜像。
+
 ```bash
 make up          # 等价于 docker compose up -d --build
 make health      # curl http://127.0.0.1:8080/healthz
