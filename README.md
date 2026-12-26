@@ -110,10 +110,10 @@ make health              # 验证 /healthz
 前端图表纯函数使用 Node 单测，需要 Node 18+（当前 32 个用例）。
 
 ```bash
-make test                         # go test ./... + node --test internal/web/jstest
+make test                         # go test ./... + node --test internal/web/jstest/app.test.cjs
 go test -race ./...
 go test -count=1 ./e2e            # 构建真实二进制，含 agent / webhook 端到端
-node --test internal/web/jstest   # 仅前端纯函数；或 make test-js
+node --test internal/web/jstest/app.test.cjs   # 仅前端纯函数；或 make test-js
 ```
 
 ## 与 Perl 版 SmokePing 的差异

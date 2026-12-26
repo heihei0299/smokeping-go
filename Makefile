@@ -8,10 +8,10 @@ build:
 
 test:
 	go test ./...
-	node --test internal/web/jstest
+	node --test internal/web/jstest/app.test.cjs
 
 test-js:
-	node --test internal/web/jstest
+	node --test internal/web/jstest/app.test.cjs
 
 # One-command Docker deployment (build image, start service, keep data in a volume).
 up:

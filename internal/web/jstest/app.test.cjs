@@ -1,7 +1,7 @@
 "use strict";
 
 // Node self-checks for the pure graph helpers in ../static/app.js.
-// Run with: node --test internal/web/jstest
+// Run with: node --test internal/web/jstest/app.test.cjs
 const test = require("node:test");
 const assert = require("node:assert/strict");
 

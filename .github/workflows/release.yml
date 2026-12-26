@@ -24,7 +24,7 @@ jobs:
       - name: Go tests
         run: go test ./... -count=1
       - name: Frontend helper tests
-        run: node --test internal/web/jstest
+        run: node --test internal/web/jstest/app.test.cjs
 
   build:
     needs: verify
