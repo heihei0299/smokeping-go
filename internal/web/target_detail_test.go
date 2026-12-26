@@ -66,13 +66,20 @@ func TestTargetPageRendersConfiguredDetailRanges(t *testing.T) {
 		`id="navigator-error"`,
 		`id="detail-navigator"`,
 		`data-description="Navigator Graph"`,
+		`id="detail-range-buttons"`,
+		`id="detail-quick"`,
+		`data-range="3h">3 小时`,
+		`data-range="6h">6 小时`,
+		`data-range="24h">24 小时`,
+		`data-range="1w">1 周`,
+		`data-range="30d">30 天`,
 		`id="data-table-summary"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("target page missing %q", want)
 		}
 	}
-	for _, absent := range []string{`data-range="`, `class="range-buttons"`, `Last 360 Days`, `id="chart-stats"`} {
+	for _, absent := range []string{`Last 360 Days`, `id="chart-stats"`} {
 		if strings.Contains(body, absent) {
 			t.Fatalf("target page still contains old detail markup %q", absent)
 		}

@@ -264,8 +264,10 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 var graphRanges = map[string]time.Duration{
 	"1h":  time.Hour,
 	"3h":  3 * time.Hour,
+	"6h":  6 * time.Hour,
 	"24h": 24 * time.Hour,
 	"7d":  7 * 24 * time.Hour,
+	"1w":  7 * 24 * time.Hour,
 	"30d": 30 * 24 * time.Hour,
 	"1y":  365 * 24 * time.Hour,
 }
@@ -303,8 +305,9 @@ const maxGraphSeries = 24
 
 // handleAPIGraph serves one or more series over a shared range for the
 // overview, detail and multihost charts. series_key may be repeated or given
-// as a comma-separated list; range is one of 1h, 3h, 24h, 7d, 30d or 1y and
-// steps are chosen the same way as /api/v1/series unless step is provided.
+// as a comma-separated list; range is one of 1h, 3h, 6h, 24h, 7d, 1w, 30d or
+// 1y and steps are chosen the same way as /api/v1/series unless step is
+// provided.
 func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 	rt, ok := s.withRuntime(w)
 	if !ok {
@@ -447,7 +450,7 @@ func parseGraphRange(q url.Values, now time.Time) (time.Time, time.Time, error) 
 	}
 	dur, ok := graphRanges[name]
 	if !ok {
-		return time.Time{}, time.Time{}, errors.New("range must be one of 1h, 3h, 24h, 7d, 30d, 1y")
+		return time.Time{}, time.Time{}, errors.New("range must be one of 1h, 3h, 6h, 24h, 7d, 1w, 30d, 1y")
 	}
 	to := now.Truncate(time.Second)
 	return to.Add(-dur), to, nil

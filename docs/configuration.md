@@ -101,7 +101,7 @@ presentation:
 
 颜色区间的判定与上游一致：按升序遍历阈值，每行覆盖 `(上一阈值, 当前阈值]`，即 `loss == threshold` 归当前档。自定义 `loss_colors` 不自动补 0 档，第一个阈值行从 0 开始生效；自定义表中阈值大于当前探测样本数的档不绘制（也不出现在图例），超过最后一个阈值的丢包不着色。未配置 `loss_colors` 时，默认分档（`0, per01, per05, per10, per25, per50, p-1, p`；上游默认 `pings=20` 时合并为 8 档）由当前探测的 `samples` 计算，重复阈值按上游覆盖规则处理（例如 `samples=5` 时为 `0/1/2/3/4/5`，4 为 `ff0000`、5 为 `a00000`），超过 `p` 的丢包按最后一档着色；已下线系列没有当前探测配置（API 返回 `samples=0`）时，前端若 `points` 带 `smoke_us` 则用其数组长度推断样本数，推断不到才按 5 近似。`uptime_colors` 的阈值与 uptime 的**秒**值比较，不是天；默认档为 `3600 <1h`、`7200 <2h`、`21600 <6h`、`43200 <12h`、`86400 <1d`、`604800 <1w`、`2592000 <1m`、`1e100 >1m`。
 
-detail 的时间档逐档独立请求 `/api/v1/graph`（按当前时间向前推 `range`），默认 4 档同时堆叠显示；`description` 用作每档标题。`/compare` 复用 `detail.width/height`、`logarithmic` 与 `max_rtt`（纵轴固定，线性 `0..上限`，对数下界同上），不堆叠 detail 时间档，仍使用页面上的 `1h|3h|24h|7d|30d|1y` 时间按钮。
+detail 的时间档逐档独立请求 `/api/v1/graph`（按当前时间向前推 `range`），默认 4 档同时堆叠显示；`description` 用作每档标题。详情页工具栏另有一组快捷按钮 `3h|6h|24h|1w|30d`，点击后改为单张时间窗曲线（与 navigator 一样按 `from`/`to` 取数），再点当前按钮回到配置档位，选择保存在 URL `range`。`/compare` 复用 `detail.width/height`、`logarithmic` 与 `max_rtt`（纵轴固定，线性 `0..上限`，对数下界同上），不堆叠 detail 时间档，仍使用页面上的 `1h|3h|6h|24h|1w|30d|1y` 时间按钮；首页总览小图也提供 `3h|6h|24h|1w|30d` 快捷按钮（URL `range`，`start`/`end` 优先）。
 
 默认时间档：
 
@@ -124,7 +124,7 @@ detail 的时间档逐档独立请求 `/api/v1/graph`（按当前时间向前推
 
 ## 图表时间范围（Navigator）
 
-详情页（`/target/{id}`）和对比页（`/compare`）的 Navigator 表单通过 GET 提交 `start` / `end`；首页总览没有表单，但同样接受 URL 参数 `start` / `end`。参数格式：
+详情页（`/target/{id}`）和对比页（`/compare`）的 Navigator 表单通过 GET 提交 `start` / `end`；首页总览没有表单，但同样接受 URL 参数 `start` / `end`。三个页面还接受 URL `range`（`1h|3h|6h|24h|7d|1w|30d|1y`）作为快捷时间窗：详情页用它选择单张时间窗曲线，首页用它覆盖 `presentation.overview.range`，对比页沿用该参数；`start` / `end` 有效时优先于 `range`。`start` / `end` 参数格式：
 
 | 格式 | 说明 |
 |---|---|
@@ -139,7 +139,7 @@ detail 的时间档逐档独立请求 `/api/v1/graph`（按当前时间向前推
 - 对比页显示错误并使用 `range` 参数（默认 `24h`）的时间范围；
 - 首页忽略无效范围，使用 `presentation.overview.range`。
 
-给了有效的 `start` / `end` 时：详情页不再显示配置的时间档，改为一张 `Navigator Graph`，纵轴上限取所选范围最大中位数 × 1.5（没有有效中位数时按 `1 × 1.5` 兜底）；对比页用该窗口替代 `range`；首页总览小图用该窗口替代 `presentation.overview.range`。时间文本均按浏览器本地时区解释（上游按服务器本地时区），页面上的日期/时间也按浏览器本地时区显示。
+给了有效的 `start` / `end` 时：详情页不再显示配置的时间档，改为一张 `Navigator Graph`，纵轴上限取所选范围最大中位数 × 1.5（没有有效中位数时按 `1 × 1.5` 兜底）；对比页用该窗口替代 `range`；首页总览小图用该窗口替代 `presentation.overview.range`。详情页工具栏的 `3h|6h|24h|1w|30d` 快捷按钮也会生成单张时间窗曲线（纵轴上限沿用 detail 的 `unison_tolerance`/`max_rtt` 规则）；再点当前按钮回到 `presentation.detail.ranges` 档位堆叠。时间文本均按浏览器本地时区解释（上游按服务器本地时区），页面上的日期/时间也按浏览器本地时区显示。
 
 ## probes
 

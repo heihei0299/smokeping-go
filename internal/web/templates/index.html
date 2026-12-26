@@ -6,6 +6,19 @@
   </div>
 </div>
 
+{{if .Groups}}
+<div class="overview-range">
+  <span class="muted">折线图时间范围</span>
+  <div class="range-buttons" id="overview-range-buttons" role="group" aria-label="折线图时间范围">
+    <button type="button" data-range="3h">3 小时</button>
+    <button type="button" data-range="6h">6 小时</button>
+    <button type="button" data-range="24h">24 小时</button>
+    <button type="button" data-range="1w">1 周</button>
+    <button type="button" data-range="30d">30 天</button>
+  </div>
+</div>
+{{end}}
+
 {{if not .Groups}}
 <section class="panel empty">
   <h2>还没有配置目标</h2>

@@ -1154,6 +1154,11 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=bogus&series_key=x", nil, "", "", false); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad range status = %d", rec.Code)
 	}
+	for _, rng := range []string{"1h", "3h", "6h", "24h", "7d", "1w", "30d", "1y"} {
+		if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range="+rng+"&series_key="+a.SeriesKey, nil, "", "", false); rec.Code != http.StatusOK {
+			t.Fatalf("range %s status = %d body=%s", rng, rec.Code, rec.Body.String())
+		}
+	}
 	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key=nope", nil, "", "", false); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown series status = %d", rec.Code)
 	}

@@ -4,24 +4,30 @@
   const RANGES = {
     "1h": 3600,
     "3h": 3 * 3600,
+    "6h": 6 * 3600,
     "24h": 24 * 3600,
     "7d": 7 * 86400,
+    "1w": 7 * 86400,
     "30d": 30 * 86400,
     "1y": 365 * 86400,
   };
   const RANGE_LABELS = {
     "1h": "1 小时",
     "3h": "3 小时",
+    "6h": "6 小时",
     "24h": "24 小时",
     "7d": "7 天",
+    "1w": "1 周",
     "30d": "30 天",
     "1y": "1 年",
   };
   const RANGE_TITLES = {
     "1h": "Last 1 Hour",
     "3h": "Last 3 Hours",
+    "6h": "Last 6 Hours",
     "24h": "Last 24 Hours",
     "7d": "Last 7 Days",
+    "1w": "Last 7 Days",
     "30d": "Last 30 Days",
     "1y": "Last 1 Year",
   };
@@ -1222,9 +1228,9 @@
       plotEl
     );
     if (bounds) plot.setScale("x", { min: bounds[0], max: bounds[1] });
-    plotEl.addEventListener("dblclick", () => {
+    plotEl.ondblclick = () => {
       if (bounds) plot.setScale("x", { min: bounds[0], max: bounds[1] });
-    });
+    };
     return { plot, plotEl, bounds, state };
   }
 
@@ -1293,9 +1299,11 @@
     const tableNote = document.getElementById("table-note");
     const tableSummary = document.getElementById("data-table-summary");
     const rangesEl = document.getElementById("detail-ranges");
+    const quickEl = document.getElementById("detail-quick");
     const navigatorEl = document.getElementById("detail-navigator");
     const navigatorForm = document.getElementById("navigator-form");
     const navigatorError = document.getElementById("navigator-error");
+    const rangeButtons = panel.querySelectorAll("#detail-range-buttons button");
     const nav = parseRangeParams(window.location.search);
     prefillNavigatorForm(navigatorForm, nav);
     if (nav.active && navigatorForm) {
@@ -1308,7 +1316,7 @@
       if (details) details.open = true;
     }
 
-    let rangeEls = Array.from(panel.querySelectorAll(".detail-range")).filter((el) => el !== navigatorEl);
+    let rangeEls = Array.from(panel.querySelectorAll("#detail-ranges .detail-range"));
     if (!rangeEls.length && rangesEl) {
       // Fallback when the template has no server-rendered tiers: build them
       // from the Presentation detail table supplied with the page.
@@ -1342,8 +1350,34 @@
       rangeSeconds: Math.max(1, Number(el.dataset.rangeSeconds) || 0),
     }));
     const states = [];
+    // The quick range buttons show a single window (3h/6h/24h/1w/30d) using
+    // the same from/to graph API as the navigator. An empty activeRange keeps
+    // the classic presentation.detail.ranges stack.
+    let activeRange = "";
+    let quickRequest = 0;
+
+    function setActiveRange(range) {
+      activeRange = range || "";
+      for (const button of rangeButtons) {
+        button.classList.toggle("active", button.dataset.range === activeRange);
+      }
+    }
+
+    function resetStates() {
+      for (const st of states) {
+        if (st && st.plot && typeof st.plot.destroy === "function") {
+          try { st.plot.destroy(); } catch (_err) { /* already detached */ }
+        }
+      }
+      states.length = 0;
+    }
 
     function loadStack() {
+      setActiveRange("");
+      quickRequest++;
+      resetStates();
+      const stackRequest = quickRequest;
+      if (quickEl) quickEl.hidden = true;
       if (navigatorEl) navigatorEl.hidden = true;
       if (rangesEl) rangesEl.hidden = false;
       if (tableSummary) tableSummary.textContent = "查看数据表（第一个时间档）";
@@ -1378,6 +1412,7 @@
       };
 
       Promise.all(loading).then((results) => {
+        if (stackRequest !== quickRequest) return;
         // Only tiers that loaded successfully and contain points take part
         // in the unison upper-limit calculation; failed/empty tiers must not
         // contribute a zero maximum to the median/grouping.
@@ -1436,7 +1471,64 @@
       });
     }
 
+    function loadQuickRange(range, updateURL) {
+      const seconds = RANGES[range];
+      if (!quickEl || !seconds) return;
+      setActiveRange(range);
+      quickRequest++;
+      resetStates();
+      if (rangesEl) rangesEl.hidden = true;
+      if (navigatorEl) navigatorEl.hidden = true;
+      quickEl.hidden = false;
+      const title = RANGE_TITLES[range] || RANGE_LABELS[range] || range;
+      quickEl.dataset.description = title;
+      quickEl.dataset.rangeSeconds = String(seconds);
+      if (tableSummary) tableSummary.textContent = `查看数据表（${RANGE_LABELS[range] || title}）`;
+      if (updateURL !== false) {
+        const url = new URL(window.location.href);
+        url.searchParams.set("range", range);
+        url.searchParams.delete("start");
+        url.searchParams.delete("end");
+        window.history.replaceState(null, "", url);
+      }
+      const toSec = Math.floor(Date.now() / 1000);
+      const fromIso = new Date((toSec - seconds) * 1000).toISOString();
+      const toIso = new Date(toSec * 1000).toISOString();
+      if (message) message.textContent = `正在加载 ${title}…`;
+      const request = quickRequest;
+      fetchGraph([seriesKey], { from: fromIso, to: toIso }).then((data) => {
+        if (request !== quickRequest) return;
+        const rows = buildDetailRows(data);
+        const upper = detailUpperLimits(
+          [detailMaxMedian(rows)],
+          PRESENTATION.detail.unison_tolerance,
+          PRESENTATION.detail.max_rtt_seconds
+        )[0];
+        const chart = renderDetailChart(quickEl, data, rows, upper);
+        if (chart) states.push(chart);
+        const series = data.series && data.series[0];
+        renderDetailTable(tableBody, tableNote, (series && series.points) || [], title);
+        if (message) {
+          message.textContent = chart
+            ? `${title}：可框选放大，双击重置。`
+            : `${title}：该时间范围没有数据。`;
+        }
+      }).catch((err) => {
+        if (request !== quickRequest) return;
+        const msgEl = quickEl.querySelector(".detail-message");
+        const plotEl = quickEl.querySelector(".detail-plot");
+        if (plotEl) plotEl.replaceChildren();
+        if (msgEl) msgEl.textContent = `加载失败：${err && err.message ? err.message : "未知错误"}`;
+        if (message) message.textContent = `${title} 加载失败。`;
+      });
+    }
+
     function loadNavigator() {
+      setActiveRange("");
+      quickRequest++;
+      resetStates();
+      const navigatorRequest = quickRequest;
+      if (quickEl) quickEl.hidden = true;
       if (rangesEl) rangesEl.hidden = true;
       if (navigatorEl) navigatorEl.hidden = false;
       if (tableSummary) tableSummary.textContent = "查看数据表（当前 Navigator Graph）";
@@ -1450,6 +1542,7 @@
       }
       if (message) message.textContent = `正在加载 Navigator Graph（${label}）…`;
       fetchGraph([seriesKey], { from: fromIso, to: toIso }).then((data) => {
+        if (navigatorRequest !== quickRequest) return;
         const rows = buildDetailRows(data);
         // Navigator mode uses the maximum median * 1.5 instead of findmax.
         const chart = navigatorEl ? renderDetailChart(navigatorEl, data, rows, navigatorUpper(rows)) : null;
@@ -1464,6 +1557,7 @@
         );
         if (message) message.textContent = `Navigator Graph：${label}，可框选放大，双击重置。`;
       }).catch((err) => {
+        if (navigatorRequest !== quickRequest) return;
         if (navigatorEl) navigatorEl.hidden = true;
         if (rangesEl) rangesEl.hidden = false;
         if (navigatorError) {
@@ -1475,8 +1569,29 @@
       });
     }
 
+    for (const button of rangeButtons) {
+      button.addEventListener("click", () => {
+        const range = button.dataset.range;
+        if (!range || !RANGES[range]) return;
+        if (range === activeRange) {
+          // Clicking the active range returns to the configured tier stack.
+          const url = new URL(window.location.href);
+          url.searchParams.delete("range");
+          url.searchParams.delete("start");
+          url.searchParams.delete("end");
+          window.history.replaceState(null, "", url);
+          loadStack();
+        } else {
+          loadQuickRange(range);
+        }
+      });
+    }
+
+    const requestedRange = new URLSearchParams(window.location.search).get("range") || "";
     if (nav.active && navigatorEl) {
       loadNavigator();
+    } else if (quickEl && Object.prototype.hasOwnProperty.call(RANGES, requestedRange)) {
+      loadQuickRange(requestedRange, false);
     } else {
       loadStack();
     }
@@ -1688,6 +1803,19 @@
   }
 
   function initMinis(minis) {
+    const params = new URLSearchParams(window.location.search);
+    const rawRange = params.get("range") || "";
+    const overviewRange = Object.prototype.hasOwnProperty.call(RANGES, rawRange) ? rawRange : "";
+    for (const button of document.querySelectorAll("#overview-range-buttons button")) {
+      button.classList.toggle("active", button.dataset.range === overviewRange);
+      button.addEventListener("click", () => {
+        const url = new URL(window.location.href);
+        url.searchParams.set("range", button.dataset.range);
+        url.searchParams.delete("start");
+        url.searchParams.delete("end");
+        window.location.assign(url);
+      });
+    }
     const keys = [];
     for (const el of minis) {
       for (const k of (el.dataset.seriesKeys || "").split(",")) {
@@ -1702,7 +1830,8 @@
     const nav = parseRangeParams(window.location.search);
     const nowSec = Math.floor(Date.now() / 1000);
     const toSec = nav.active ? nav.end : nowSec;
-    const fromSec = nav.active ? nav.start : toSec - PRESENTATION.overview.rangeSeconds;
+    const spanSeconds = overviewRange ? RANGES[overviewRange] : PRESENTATION.overview.rangeSeconds;
+    const fromSec = nav.active ? nav.start : toSec - spanSeconds;
     const query = {
       from: new Date(fromSec * 1000).toISOString(),
       to: new Date(toSec * 1000).toISOString(),
@@ -1938,6 +2067,7 @@
     if (comparePanel) initCompare(comparePanel);
     const miniGraphs = Array.from(document.querySelectorAll(".mini-graph[data-series-keys]"));
     if (miniGraphs.length) initMinis(miniGraphs);
+    else if (document.getElementById("overview-range-buttons")) initMinis([]);
   }
 
   // Pure helpers are exported when this file is loaded by Node (used by the

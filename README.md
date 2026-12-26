@@ -76,7 +76,7 @@ make health              # 验证 /healthz
 - **总览小图**：首页每个目标一张，尺寸与默认范围来自 `presentation.overview`（默认 600×50、10h）；纵轴固定线性 `0..上限`（上限按数据最大值 ×1.2 近似），`Seconds` + SI 刻度；`median ± rtt_stddev/2` 带；图例 `av md / av ls / av sd / am/as`（`av sd` 为每轮样本标准差的时间平均，`am/as = av md / av sd`）；单系列标 `med RTT`，多系列标 `median RTT from <source>`；页脚显示探测描述与日期；不使用 `overview.max_rtt`。
 - **多主机对比**（`/compare`）：最多叠加 24 个系列，颜色与尺寸取 `presentation`（默认 12 色）；纵轴固定 `0..上限`（上限按数据最大值 ×1.2 近似，`detail.max_rtt` 在线性与对数模式下都封顶上限，超过上限的绘制值置空）；`median ± rtt_stddev/2` 带；图例 `av md / av ls / sd / am/as`（`sd` 为中位序列总体标准差，`am/as = av md / av sd`）；`logarithmic` 生效，`unison_tolerance` 不作用。
 
-时间范围：详情图由 `presentation.detail.ranges` 决定；`/compare` 的时间按钮为 `1h|3h|24h|7d|30d|1y`。`/target/{id}`、`/compare` 还接受 URL `start` / `end`（纯数字 epoch、`YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DD`、`now`，按浏览器本地时区解析；仅给 `start` 时结束为当前时间，仅给 `end` 时开始为结束前 1 小时）；首页总览小图也接受 URL `start` / `end`，没有导航表单。详见 [配置参考](docs/configuration.md#图表时间范围navigator)。
+时间范围：详情图默认按 `presentation.detail.ranges` 堆叠各档；详情页工具栏的快捷按钮 `3h|6h|24h|1w|30d` 可切换为单张时间窗曲线（再点当前按钮回到配置档位，选择保存在 URL `range`）。首页总览小图也提供同组 `3h|6h|24h|1w|30d` 快捷按钮（URL `range`，`start`/`end` 优先于 `range`）；`/compare` 的时间按钮为 `1h|3h|6h|24h|1w|30d|1y`。`/target/{id}`、`/compare` 还接受 URL `start` / `end`（纯数字 epoch、`YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DD`、`now`，按浏览器本地时区解析；仅给 `start` 时结束为当前时间，仅给 `end` 时开始为结束前 1 小时）；首页总览小图也接受 URL `start` / `end`，没有导航表单。详见 [配置参考](docs/configuration.md#图表时间范围navigator)。
 
 ## 告警与通知
 

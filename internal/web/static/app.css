@@ -322,6 +322,15 @@ button { font: inherit; }
 
 .chart-toolbar h2 { margin: 0 0 3px; font-size: 17px; }
 
+.overview-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  font-size: 12px;
+}
+
 .range-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .range-buttons button {

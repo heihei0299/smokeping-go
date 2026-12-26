@@ -100,12 +100,13 @@
 
 - `logarithmic`、`loss_background`、`nodata_color`、`loss_colors`、`uptime_colors`、`max_rtt`、`width`/`height`、uptime 背景与 `Link Up` 行均已接入。
 - uptime 数据来自按系列记录的规范解析地址集合变更（`address_changes`）。每轮把解析器 `Set` 返回的该族全部可用地址（排序去重）写入 `resolved_set`，变更判定比较集合而不是轮转选中的单个地址，因此多 A 地址轮转不会重置 uptime；旧 agent 没有 `resolved_set` 时回退单地址 `resolved_addr`（限制见 §5）。首次观测记录为基线，单点 uptime 为点时间距最近一次集合变更的秒数；首次观测之前的时间点仍为未知。旧库升级时，旧的按 target 键记录的历史会复制到同 target 的每个系列；升级后的旧时间点仍可能因缺少更早的基线而为未知。`address_changes` 随 `rollup_1h` 保留点清理，并每个系列保留切点之前的最新一条作为锚点。上游在整轮全丢包后删除 `.adr` 使 uptime 归零/未知，本项目未实现该行为（已接受差异）。`loss_background=yes` 时 uptime 背景与 `Link Up` 行都不显示。
+- 快捷时间范围：详情页工具栏按钮 `3h|6h|24h|1w|30d` 把页面切换为单张时间窗曲线（标题如 `Last 3 Hours from <source>`，按当前时间向前取数，URL `range` 保存选择）；再点当前按钮回到配置档位堆叠。这是本项目的便捷入口，不属于上游 detail 交互。
 - Navigator：`/target/{id}?probe=NAME&start=...&end=...` 或页面表单；有效范围时隐藏配置档位，只显示一张 `Navigator Graph`（标题为 `Navigator Graph from <source>`），保留框选缩放与双击重置。`end` 超过当前时间时截断到当前时间后再应用默认 `start` 规则。时间格式与默认值见 [configuration.md](../../configuration.md#图表时间范围navigator)。
 
 ## 2. Overview graph（总览小图）
 
 - 首页每个目标卡片一张迷你图，叠加该目标的所有探测系列；系列按 12 个一批请求 `/api/v1/graph`。
-- 尺寸与默认范围来自 `presentation.overview`（600×50、10h）；URL `start`/`end` 有效时覆盖范围，否则使用 `overview.range`。首页没有 Navigator 表单，无效参数被忽略。
+- 尺寸与默认范围来自 `presentation.overview`（600×50、10h）；URL `start`/`end` 有效时覆盖范围，否则 URL `range`（`3h|6h|24h|1w|30d` 等支持的档位）覆盖，最后回退 `overview.range`。首页没有 Navigator 表单，无效参数被忽略。
 - 纵轴为固定线性 `0..upper`（`upper` 由所绘数据最大 median/带端点 × 1.2 近似；无正值时为 1），`Seconds` + SI 刻度，x 轴刻度同 §1.4 为近似；不使用 `overview.max_rtt`（未实现），也无对数模式。
 - 画法：每条系列 `median` 折线 + `median ± rtt_stddev/2` 带，带填充为线色前 6 位加 `30` alpha；颜色按 `presentation.multihost.colors` 循环。没有 smoke、丢包着色、loss_background/nodata/uptime 背景。
 - 图例列（HTML）：`av md / av ls / av sd / am/as`。
@@ -121,7 +122,7 @@
 - `/compare` 是独立页面：勾选最多 24 个系列，叠加中位线与 `median ± rtt_stddev/2` 带；尺寸取 `presentation.detail.width/height`，颜色按 `multihost.colors` 循环。
 - 图例列：`av md / av ls / sd / am/as`。`sd` 用 `median_sd_ms`（中位序列总体标准差）；`am/as = av md / av sd`（`av sd` 是每轮样本标准差的平均）。两者分母不同，与上游 2.9.0 一致。
 - 页脚：聚合探测描述 + 日期。标题为时间范围标题或 `Navigator Graph`，来自页面按钮/URL，不是 detail 时间档描述。
-- 时间范围：按钮 `1h / 3h / 24h / 7d / 30d / 1y`（默认 `24h`，保存在 URL `range`），以及 Navigator `start`/`end`（有效时覆盖 `range`）。不堆叠 `detail.ranges` 时间档。
+- 时间范围：按钮 `1h / 3h / 6h / 24h / 1w / 30d / 1y`（默认 `24h`，保存在 URL `range`），以及 Navigator `start`/`end`（有效时覆盖 `range`）。不堆叠 `detail.ranges` 时间档。
 - 纵轴与总览共用固定范围：线性 `0..upper`，对数下界按 §1.4；`upper` 由查询数据最大 median/带端点 × 1.2 近似，并受 `detail.max_rtt` 封顶（线性与对数模式都生效）；超过 `upper` 的 median/带端点按 LIMIT 置空，不再只是被视口裁切。`logarithmic` 生效；`unison_tolerance` 不作用于 `/compare`。
 - 无 smoke、丢包着色带、loss_background、uptime 背景、nodata。
 - 与上游的语义差异：原版 multihost 是 target 的 `host = /path1 /path2...` 多路径语法，颜色按目标轮转，标题为 detail 时间档描述；Go 版用独立 `/compare` 页按系列勾选，系列标签为 `group / target_title / probe [@ agent]`。
@@ -147,9 +148,9 @@
 - Presentation 只接受 §0 与 [configuration.md](../../configuration.md#presentation) 列出的本地键；上游 2.9.0 的其它 Presentation 键因严格 YAML 校验会报未知字段并被拒绝（不是忽略）：`template`、`charset`、`htmltitle`、`graphborders`、`literalsearch`、`colortext`、`colorborder`、`colorbackground`、`overview.max_rtt`、`overview.median_color`、`overview.strftime`、`detail.strftime`、`charts`、`hierarchies`，以及 `detail` 的两列表 `table`（本地用 `detail.ranges` 映射）。因此 detail 图内标题固定为 `<desc> from <source>`，总览无图内标题，日期固定为本地时间格式。
 - 配置校验比上游更严格：颜色（`nodata_color`、`loss_colors.color`、`uptime_colors.color`、`multihost.colors` 各元素）必须是 6 位小写 hex（不带 `#`；上游部分字段正则更宽，例如 `multihost.colors` 为 `[0-9a-z]{6}`、`loss_colors` 颜色为 `[0-9a-f]+`）；`loss_colors`/`uptime_colors` 的 `label` 与 `ranges.description` 非空且不超过 256 字节、不能含控制字符或非法 UTF-8；阈值必须为不小于 0 的有限数；时间档与 `overview.range` 必须为 `\d+[smhdwy]` 且数值大于 0（上游正则允许 `0`）；`loss_colors`/`uptime_colors`/`ranges`/`multihost.colors` 若显式给出空列表会被拒绝；`detail.max_rtt`/`unison_tolerance` 必须为有限数且分别 `> 0`/`> 1`。
 - uptime/nodata/loss_background 用按点区间矩形近似，没有 `HRULE:0`，也没有 RRDtool `AREA`/`STACK` 在未知值上的精确传播。
-- `/compare` 仍是独立页面：不是原版 `host =` 多主机语法，不堆叠 detail 时间档，仍用 `range` 按钮（`1h…1y`）并手选最多 24 个系列；`max_rtt` 封顶与过滤语义、`unison_tolerance` 不作用等见 §3。
+- `/compare` 仍是独立页面：不是原版 `host =` 多主机语法，不堆叠 detail 时间档，仍用 `range` 按钮（`1h|3h|6h|24h|1w|30d|1y`）并手选最多 24 个系列；`max_rtt` 封顶与过滤语义、`unison_tolerance` 不作用等见 §3。
 - 限制：旧 agent 不发送 `resolved_set`，多地址轮转时 uptime 按单个 `resolved_addr` 的变化可能误判为频繁换址；旧服务端使用 `DisallowUnknownFields`，会拒绝带 `pings_us`/`resolved_set` 的 agent 载荷，因此升级顺序必须是先服务端后 agent。
-- 总览没有 Navigator 表单，但接受 URL `start`/`end`；无效参数静默回退到 `overview.range`。
+- 总览没有 Navigator 表单，但接受 URL `start`/`end` 与 `range`（首页快捷按钮 `3h|6h|24h|1w|30d`）；无效参数静默回退到 `overview.range`。
 - Navigator 文本时间按浏览器本地时区解析（上游按服务器本地时区），只支持纯数字 epoch、`now`、`YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DD`，不支持上游 JS 的相对时间；`end` 超过当前时间会截到当前时间；标题为 `Navigator Graph from <source>`，没有上游的 `as seen from <slave>` 拼法；没有 `epoch_start`/`epoch_end` 与 cropper 交互。
 - 总览系列名用 agent/probe 来源（`median RTT from <source>`），不是上游的 `General.display_name || hostname` 或 slave display_name；`/compare` 系列名为 `group / target_title / probe [@ agent]`；不提供 `overview.median_color`。
 - 原版 `Presentation.charts` Top-N 榜单页未实现。

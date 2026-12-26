@@ -44,7 +44,14 @@
   <div class="chart-toolbar">
     <div>
       <h2>{{.Selected.ProbeName}} 延迟详情</h2>
-      <p class="muted">按原版 SmokePing detail 图绘制：多层烟雾灰带、按每轮丢包个数着色的中位带、固定 Seconds 纵轴；每个时间档独立取数与缩放，可框选放大，双击重置。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
+      <p class="muted">按原版 SmokePing detail 图绘制：多层烟雾灰带、按每轮丢包个数着色的中位带、固定 Seconds 纵轴；每个时间档独立取数与缩放，可框选放大，双击重置。右侧按钮可快速切换 3 小时 / 6 小时 / 24 小时 / 1 周 / 30 天单张曲线，再点当前按钮回到配置档位。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
+    </div>
+    <div class="range-buttons" id="detail-range-buttons" role="group" aria-label="快速时间范围">
+      <button type="button" data-range="3h">3 小时</button>
+      <button type="button" data-range="6h">6 小时</button>
+      <button type="button" data-range="24h">24 小时</button>
+      <button type="button" data-range="1w">1 周</button>
+      <button type="button" data-range="30d">30 天</button>
     </div>
   </div>
   <div id="chart-message" class="chart-message" role="status" aria-live="polite"></div>
@@ -62,6 +69,13 @@
     </form>
     <p class="navigator-error" id="navigator-error" role="alert"></p>
   </details>
+  <article class="detail-range range-quick" id="detail-quick"
+    data-range-seconds="0" data-description="" hidden>
+    <h3 class="detail-title"></h3>
+    <div class="detail-message" role="status" aria-live="polite"></div>
+    <div class="detail-plot"></div>
+    <div class="detail-legend" aria-label="图例"></div>
+  </article>
   <article class="detail-range navigator-range" id="detail-navigator"
     data-range-seconds="0" data-description="Navigator Graph" hidden>
     <h3 class="detail-title">Navigator Graph</h3>
