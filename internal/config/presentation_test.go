@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/heihei0299/smokeping-go/internal/settings"
 )
 
 func presentationDoc(block string) []byte {
@@ -38,7 +40,7 @@ func TestPresentationDefaults(t *testing.T) {
 		p.Detail.UptimeColors[7].Threshold != 1e100 || p.Detail.UptimeColors[7].Label != ">1m" {
 		t.Fatalf("unexpected uptime colour defaults: %+v", p.Detail.UptimeColors)
 	}
-	wantRanges := []DetailRange{
+	wantRanges := []settings.DetailRange{
 		{Description: "Last 3 Hours", Range: 3 * time.Hour},
 		{Description: "Last 30 Hours", Range: 30 * time.Hour},
 		{Description: "Last 10 Days", Range: 10 * 24 * time.Hour},
@@ -116,7 +118,7 @@ presentation:
 		p.Detail.UptimeColors[0].Color != "ffd3d3" || p.Detail.UptimeColors[0].Label != "<1m" {
 		t.Fatalf("uptime_colors = %+v", p.Detail.UptimeColors)
 	}
-	wantRanges := []DetailRange{
+	wantRanges := []settings.DetailRange{
 		{Description: "Last Hour", Range: time.Hour},
 		{Description: "Last Year", Range: 365 * 24 * time.Hour},
 	}
@@ -317,7 +319,7 @@ func TestDefaultLossColors(t *testing.T) {
 		}},
 	}
 	for _, tc := range cases {
-		got := DefaultLossColors(tc.pings)
+		got := settings.DefaultLossColors(tc.pings)
 		if len(got) != len(tc.want) {
 			t.Fatalf("pings=%d: got %+v, want %+v", tc.pings, got, tc.want)
 		}
@@ -327,7 +329,7 @@ func TestDefaultLossColors(t *testing.T) {
 			}
 		}
 	}
-	if DefaultLossColors(0) != nil {
+	if settings.DefaultLossColors(0) != nil {
 		t.Fatal("DefaultLossColors(0) must be nil")
 	}
 }

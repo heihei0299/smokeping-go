@@ -1,157 +1,20 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"html"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/config"
-	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
+	"github.com/heihei0299/smokeping-go/internal/web/contract"
 )
-
-func TestProbeDescription(t *testing.T) {
-	cases := []struct {
-		name string
-		spec model.ProbeSpec
-		want string
-	}{
-		{"ping", model.ProbeSpec{Type: model.ProbePing, PayloadSize: 56}, "ICMP Echo Pings (56 Bytes)"},
-		{"ping without payload", model.ProbeSpec{Type: model.ProbePing}, "ICMP Echo Pings"},
-		{"tcping", model.ProbeSpec{Type: model.ProbeTCP, Port: 443, PayloadSize: 56}, "TCP Connect"},
-		{"udping echo", model.ProbeSpec{Type: model.ProbeUDP, Mode: model.UDPReply, PayloadSize: 32}, "UDP Echo Pings (32 Bytes)"},
-		{"udping empty mode is echo", model.ProbeSpec{Type: model.ProbeUDP, PayloadSize: 32}, "UDP Echo Pings (32 Bytes)"},
-		{"udping closed", model.ProbeSpec{Type: model.ProbeUDP, Mode: model.UDPClosed, PayloadSize: 48}, "UDP Closed Port (48 Bytes)"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := probeDescription(tc.spec); got != tc.want {
-				t.Fatalf("probeDescription = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestGraphAndSeriesAPIsReturnProbeDesc(t *testing.T) {
-	ctx := context.Background()
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	ret := storage.Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
-	store, err := storage.Open(filepath.Join(t.TempDir(), "probe-desc.db"), ret)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	store.SetClock(func() time.Time { return base })
-
-	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
-	probes := []model.ProbeSpec{
-		{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, PayloadSize: 56},
-		{Name: "tcp", Type: model.ProbeTCP, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, Port: 443},
-		{Name: "echo", Type: model.ProbeUDP, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, Port: 7, Mode: model.UDPReply, PayloadSize: 32},
-		{Name: "closed", Type: model.ProbeUDP, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute, Port: 9, Mode: model.UDPClosed, PayloadSize: 48},
-	}
-	want := map[string]string{
-		"icmp":   "ICMP Echo Pings (56 Bytes)",
-		"tcp":    "TCP Connect",
-		"echo":   "UDP Echo Pings (32 Bytes)",
-		"closed": "UDP Closed Port (48 Bytes)",
-	}
-	var assignments []model.Assignment
-	var keys []string
-	for _, probe := range probes {
-		a := model.AssignmentFor(model.TargetSpec{
-			ID: probe.Name, Title: probe.Name, Group: "Test", Host: "192.0.2.1", Probes: []string{probe.Name},
-		}, probe)
-		assignments = append(assignments, a)
-		keys = append(keys, a.SeriesKey)
-	}
-	if err := store.RegisterAssignments(ctx, assignments); err != nil {
-		t.Fatal(err)
-	}
-	rounds := make([]model.Round, 0, len(assignments))
-	for _, a := range assignments {
-		rounds = append(rounds, model.Round{
-			SeriesKey: a.SeriesKey, ScheduledAt: base, Sent: 5, Received: 5,
-			RTTMinUS: 1000, RTTMedianUS: 2000, RTTAvgUS: 2000, RTTMaxUS: 3000,
-			DurationMS: 10, Resolved: "192.0.2.1",
-		})
-	}
-	if _, err := store.IngestRounds(ctx, rounds); err != nil {
-		t.Fatal(err)
-	}
-	rt.Assignments = assignments
-	rt.Probes = map[string]model.ProbeSpec{}
-	for _, probe := range probes {
-		rt.Probes[probe.Name] = probe
-	}
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
-
-	from := url.QueryEscape(base.Format(time.RFC3339))
-	to := url.QueryEscape(base.Add(time.Minute).Format(time.RFC3339))
-	q := url.Values{}
-	for _, key := range keys {
-		q.Add("series_key", key)
-	}
-	q.Set("from", base.Format(time.RFC3339))
-	q.Set("to", base.Add(time.Minute).Format(time.RFC3339))
-	q.Set("step", "1m")
-	rec := doRequest(s, http.MethodGet, "/api/v1/graph?"+q.Encode(), nil, "", "", false)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("graph status = %d body=%s", rec.Code, rec.Body.String())
-	}
-	var graphPayload struct {
-		Series []struct {
-			SeriesKey       string `json:"series_key"`
-			ProbeDesc       string `json:"probe_desc"`
-			IntervalSeconds int64  `json:"interval_seconds"`
-		} `json:"series"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &graphPayload); err != nil {
-		t.Fatalf("decode graph: %v", err)
-	}
-	if len(graphPayload.Series) != len(assignments) {
-		t.Fatalf("got %d series, want %d", len(graphPayload.Series), len(assignments))
-	}
-	byKey := make(map[string]string, len(graphPayload.Series))
-	intervalByKey := make(map[string]int64, len(graphPayload.Series))
-	for _, series := range graphPayload.Series {
-		byKey[series.SeriesKey] = series.ProbeDesc
-		intervalByKey[series.SeriesKey] = series.IntervalSeconds
-	}
-	for i, probe := range probes {
-		if got := byKey[assignments[i].SeriesKey]; got != want[probe.Name] {
-			t.Fatalf("%s probe_desc = %q, want %q", probe.Name, got, want[probe.Name])
-		}
-		if got := intervalByKey[assignments[i].SeriesKey]; got != 60 {
-			t.Fatalf("%s interval_seconds = %d, want 60", probe.Name, got)
-		}
-	}
-
-	seriesRec := doRequest(s, http.MethodGet,
-		"/api/v1/series?series_key="+assignments[0].SeriesKey+"&from="+from+"&to="+to+"&step=1m",
-		nil, "", "", false)
-	if seriesRec.Code != http.StatusOK {
-		t.Fatalf("series status = %d body=%s", seriesRec.Code, seriesRec.Body.String())
-	}
-	var seriesPayload struct {
-		ProbeDesc string `json:"probe_desc"`
-	}
-	if err := json.Unmarshal(seriesRec.Body.Bytes(), &seriesPayload); err != nil {
-		t.Fatalf("decode series: %v", err)
-	}
-	if seriesPayload.ProbeDesc != want["icmp"] {
-		t.Fatalf("series probe_desc = %q, want %q", seriesPayload.ProbeDesc, want["icmp"])
-	}
-}
 
 type renderedPresentation struct {
 	Overview struct {
@@ -214,8 +77,8 @@ func TestPresentationDataAttributeOnPages(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
-	p := config.DefaultPresentation()
+	rt.Storage = settings.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	p := settings.DefaultPresentation()
 	p.Overview.Width = 640
 	p.Overview.Height = 60
 	p.Overview.Range = 2 * time.Hour
@@ -225,13 +88,13 @@ func TestPresentationDataAttributeOnPages(t *testing.T) {
 	p.Detail.LossBackground = true
 	p.Detail.UptimeBackground = true
 	p.Detail.NodataColor = "aabbcc"
-	p.Detail.LossColors = []config.ColorThreshold{
+	p.Detail.LossColors = []settings.ColorThreshold{
 		{Threshold: 0, Color: "112233", Label: "zero"},
 		{Threshold: 2, Color: "445566", Label: "two"},
 	}
 	p.Multihost.Colors = []string{"abcdef", "123456"}
 	rt.Presentation = p
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+	s := New(Deps{Store: store, Config: func() *contract.Snapshot { return rt }, Version: "test", Logger: testLogger()})
 
 	for _, path := range []string{"/", "/compare"} {
 		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
@@ -273,7 +136,7 @@ func TestPresentationDataAttributeOnPages(t *testing.T) {
 }
 
 func TestComparePageShellUsesCompareEntry(t *testing.T) {
-	s := newTestServer(testRuntime(), nil)
+	s := newTestServer(testRuntime())
 	rec := doRequest(s, http.MethodGet, "/compare?series_key=any", nil, "", "", false)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("compare status = %d body=%s", rec.Code, rec.Body.String())
@@ -297,7 +160,7 @@ func TestComparePageShellUsesCompareEntry(t *testing.T) {
 }
 
 func TestEmbeddedViteEntryAndDistAssets(t *testing.T) {
-	s := newTestServer(testRuntime(), nil)
+	s := newTestServer(testRuntime())
 	rec := doRequest(s, http.MethodGet, "/", nil, "", "", false)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("home status = %d body=%s", rec.Code, rec.Body.String())

@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
-func alertTestSetup(t *testing.T, base time.Time, rules []config.AlertRule) (*storage.Store, *Engine, *config.Runtime, model.SeriesMeta, model.Assignment) {
+func alertTestSetup(t *testing.T, base time.Time, rules []settings.AlertRule) (*storage.Store, *Engine, Config, model.SeriesMeta, model.Assignment) {
 	t.Helper()
 	s, err := storage.Open(t.TempDir()+"/alert.db", storage.Retention{
 		Raw: 48 * time.Hour, Rollup5m: 30 * 24 * time.Hour, Rollup1h: 365 * 24 * time.Hour,
@@ -38,8 +38,8 @@ func alertTestSetup(t *testing.T, base time.Time, rules []config.AlertRule) (*st
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := &config.Runtime{
-		Server: config.ServerConfig{Freshness: 10 * time.Minute},
+	rt := Config{
+		Server: settings.ServerConfig{Freshness: 10 * time.Minute},
 		Alerts: rules,
 	}
 	engine := New(s, nil)
@@ -82,17 +82,17 @@ func outboxRuleEvent(t *testing.T, e storage.OutboxEntry) (string, string) {
 func TestAlertHysteresisHoldsAndResolves(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{
+	rules := []settings.AlertRule{
 		{
 			Name:       "loss-high",
-			On:         config.AlertScope{Groups: []string{"Internet/*"}},
-			Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+			On:         settings.AlertScope{Groups: []string{"Internet/*"}},
+			Conditions: []settings.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
 			For:        2, ClearFor: 2, Repeat: time.Hour, Notify: []string{"hook"},
 		},
 		{
 			Name:       "latency-high",
-			On:         config.AlertScope{Targets: []string{"router"}, Probes: []string{"icmp"}},
-			Conditions: []config.Condition{{Field: "rtt_median_ms", Op: "gt", Value: 100}},
+			On:         settings.AlertScope{Targets: []string{"router"}, Probes: []string{"icmp"}},
+			Conditions: []settings.Condition{{Field: "rtt_median_ms", Op: "gt", Value: 100}},
 			For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
 		},
 	}
@@ -192,10 +192,10 @@ func TestAlertHysteresisHoldsAndResolves(t *testing.T) {
 func TestAlertRepeatAndFreshness(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{{
+	rules := []settings.AlertRule{{
 		Name:       "loss-repeat",
-		On:         config.AlertScope{Groups: []string{"Internet/*"}},
-		Conditions: []config.Condition{{Field: "loss_pct", Op: "gt", Value: 0}},
+		On:         settings.AlertScope{Groups: []string{"Internet/*"}},
+		Conditions: []settings.Condition{{Field: "loss_pct", Op: "gt", Value: 0}},
 		For:        1, ClearFor: 1, Repeat: 30 * time.Minute, Notify: []string{"hook"},
 	}}
 	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
@@ -241,9 +241,9 @@ func TestAlertRepeatAndFreshness(t *testing.T) {
 func TestAlertScopeDoesNotMatchOtherGroup(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{{
-		Name: "scoped", On: config.AlertScope{Groups: []string{"Other/*"}},
-		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 1}},
+	rules := []settings.AlertRule{{
+		Name: "scoped", On: settings.AlertScope{Groups: []string{"Other/*"}},
+		Conditions: []settings.Condition{{Field: "loss_pct", Op: "gte", Value: 1}},
 		For:        1, ClearFor: 1, Notify: []string{"hook"},
 	}}
 	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
@@ -258,9 +258,9 @@ func TestAlertScopeDoesNotMatchOtherGroup(t *testing.T) {
 func TestAlertIgnoresOutOfOrderLateRounds(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{{
+	rules := []settings.AlertRule{{
 		Name:       "loss-high",
-		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+		Conditions: []settings.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
 		For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
 	}}
 	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
@@ -299,9 +299,9 @@ func TestAlertIgnoresOutOfOrderLateRounds(t *testing.T) {
 func TestAlertMissingMetricDoesNotResolveFiringRule(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{{
+	rules := []settings.AlertRule{{
 		Name: "loss-low-high-rtt",
-		Conditions: []config.Condition{
+		Conditions: []settings.Condition{
 			{Field: "loss_pct", Op: "lt", Value: 50},
 			{Field: "rtt_avg_ms", Op: "gt", Value: 100},
 		},
@@ -341,9 +341,9 @@ func TestAlertMissingMetricDoesNotResolveFiringRule(t *testing.T) {
 func TestQueuedEvaluationBypassesFreshness(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{{
+	rules := []settings.AlertRule{{
 		Name:       "loss-high",
-		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+		Conditions: []settings.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
 		For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
 	}}
 	s, engine, rt, meta, a := alertTestSetup(t, base, rules)
@@ -364,10 +364,10 @@ func TestQueuedEvaluationBypassesFreshness(t *testing.T) {
 func TestAlertTransitionLogOnlyOnChange(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	rules := []config.AlertRule{{
+	rules := []settings.AlertRule{{
 		Name:       "loss-high",
-		On:         config.AlertScope{Groups: []string{"Internet/*"}},
-		Conditions: []config.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
+		On:         settings.AlertScope{Groups: []string{"Internet/*"}},
+		Conditions: []settings.Condition{{Field: "loss_pct", Op: "gte", Value: 50}},
 		For:        1, ClearFor: 1, Repeat: time.Hour, Notify: []string{"hook"},
 	}}
 	_, engine, rt, meta, a := alertTestSetup(t, base, rules)

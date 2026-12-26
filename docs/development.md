@@ -82,8 +82,31 @@ test -z "$(git ls-files --others --exclude-standard -- internal/web/static/dist)
 
 ```text
 cmd/smokeping/      命令行入口、参数解析与信号处理
-internal/          config、model、scheduler、resolve、probe、storage、
-                   alert、notify、agent、agentproto、server、web
+internal/          后端代码与嵌入资源：
+  admin/           管理子命令使用的配置与凭据操作
+  agent/           轮询中心的远程探测 agent 与本地 spool
+  agentapi/        agent 登记、同步与续签 HTTP 接口
+  agentauth/       agent Ed25519 请求签名、重放防护与密钥存储
+  agentproto/      中心与 agent 的版本化 JSON 协议
+  alert/           告警规则求值、状态迁移与通知出队记录
+  config/          严格 YAML 配置解析、校验、默认值与热重载
+  graph/           图表 API 的步长与范围选择、窗口统计和丢包计算
+  httplimit/       HTTP 客户端识别、限流、认证失败退避与响应辅助
+  model/           运行时共享的不可变数据类型
+  notify/          队列化告警通知与重试投递
+  probe/           原生 ICMP、TCP、UDP 探测引擎
+  resolve/         目标域名解析缓存与多地址轮转
+  scheduler/       探测轮次对齐、并发控制与结果派发
+  server/          配置、调度、探测、存储、告警与 HTTP 服务的进程装配
+  settings/        配置加载器与消费者共享的只读领域类型
+  storage/         SQLite 时序存储、聚合与查询
+  web/             只读 Web UI、路由表、安全中间件、页面壳与嵌入资源
+  web/api/         /api/v1 JSON 接口
+  web/assets/      嵌入静态文件、Vite 构建产物与响应压缩
+  web/contract/    Web 层及其子包共享的只读类型
+  web/views/       HTML 页面壳与 JSON API 共用的 SSR 视图模型
+  web/static/      静态资源与 Vite 构建产物（dist/）
+  web/templates/   页面壳 HTML 模板
 web/               前端源码、测试、构建配置和测试数据
 e2e/               真实二进制端到端测试
 examples/          服务端与 agent 示例配置

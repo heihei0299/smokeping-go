@@ -8,9 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/httplimit"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
+	"github.com/heihei0299/smokeping-go/internal/web/contract"
+	"github.com/heihei0299/smokeping-go/internal/web/views"
 )
 
 func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
@@ -23,7 +26,7 @@ func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	rt.Storage = settings.StorageConfig{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
 	probe := model.ProbeSpec{
 		Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4,
 		Samples: 5, Interval: time.Minute, PayloadSize: 56,
@@ -35,14 +38,14 @@ func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
 	}
 	assignment := model.AssignmentFor(rt.Targets[0], probe)
 	rt.Assignments = []model.Assignment{assignment}
-	p := config.DefaultPresentation()
+	p := settings.DefaultPresentation()
 	p.Detail.UnisonTolerance = 3
-	p.Detail.Ranges = []config.DetailRange{
+	p.Detail.Ranges = []settings.DetailRange{
 		{Description: "Last 6 Hours", Range: 6 * time.Hour},
 		{Description: "Last 45 Days", Range: 45 * 24 * time.Hour},
 	}
 	rt.Presentation = p
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+	s := New(Deps{Store: store, Config: func() *contract.Snapshot { return rt }, Version: "test", Logger: testLogger()})
 	if err := store.RegisterAssignments(t.Context(), []model.Assignment{assignment}); err != nil {
 		t.Fatal(err)
 	}
@@ -103,10 +106,10 @@ func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
 				Status      string `json:"status"`
 			} `json:"series"`
 		} `json:"target"`
-		Alerts       []AlertRecord     `json:"alerts"`
-		DetailRanges []DetailRangeView `json:"detail_ranges"`
-		Freshness    int64             `json:"freshness_seconds"`
-		GeneratedAt  time.Time         `json:"generated_at"`
+		Alerts       []views.AlertRecord     `json:"alerts"`
+		DetailRanges []views.DetailRangeView `json:"detail_ranges"`
+		Freshness    int64                   `json:"freshness_seconds"`
+		GeneratedAt  time.Time               `json:"generated_at"`
 	}
 	if err := json.Unmarshal(apiRec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode target API: %v", err)
@@ -145,12 +148,12 @@ func TestTargetDetailAPIInternalErrorAndRateLimit(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	rt.Storage = settings.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
 	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute}
 	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
 	rt.Targets = []model.TargetSpec{{ID: "alpha", Title: "Alpha", Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}}
 	rt.Assignments = []model.Assignment{model.AssignmentFor(rt.Targets[0], probe)}
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+	s := New(Deps{Store: store, Config: func() *contract.Snapshot { return rt }, Version: "test", Logger: testLogger()})
 
 	if err := store.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
@@ -165,8 +168,8 @@ func TestTargetDetailAPIInternalErrorAndRateLimit(t *testing.T) {
 		t.Fatalf("open second store: %v", err)
 	}
 	t.Cleanup(func() { _ = store2.Close() })
-	s2 := New(Deps{Store: store2, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
-	s2.readLimiter = newKeyedLimiter(1, 1)
+	s2 := New(Deps{Store: store2, Config: func() *contract.Snapshot { return rt }, Version: "test", Logger: testLogger()})
+	s2.readLimiter = httplimit.NewKeyedLimiter(1, 1)
 	if rec := doRequest(s2, http.MethodGet, "/api/v1/targets/alpha", nil, "", "", false); rec.Code != http.StatusOK {
 		t.Fatalf("first target API status = %d body=%s", rec.Code, rec.Body.String())
 	}

@@ -86,7 +86,7 @@ agent:
 	if err != nil {
 		t.Fatalf("agent config: %v", err)
 	}
-	client, err := agent.New(agentCfg, "test", logger)
+	client, err := agent.New(agent.Config{AgentClient: agentCfg.AgentClient, Workers: agentCfg.Server.Workers}, "test", logger)
 	if err != nil {
 		t.Fatalf("new agent: %v", err)
 	}

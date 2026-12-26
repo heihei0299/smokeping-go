@@ -20,3 +20,6 @@ coverage.out
 # Deployment secrets
 deploy/smokeping.env
 deploy/secrets/
+
+# Local plans and execution docs
+.plans/

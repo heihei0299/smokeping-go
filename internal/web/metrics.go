@@ -3,10 +3,12 @@ package web
 import (
 	"fmt"
 	"net/http"
+
+	"github.com/heihei0299/smokeping-go/internal/web/contract"
 )
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	st := Stats{}
+	st := contract.Stats{}
 	if s.deps.Stats != nil {
 		st = s.deps.Stats()
 	}

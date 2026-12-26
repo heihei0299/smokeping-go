@@ -186,35 +186,11 @@ func (s *Scheduler) Run(ctx context.Context, initial []model.Assignment) {
 	s.cancel = cancel
 	s.mu.Unlock()
 
-	var wg sync.WaitGroup
-	for i := 0; i < s.workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range s.jobs {
-				if ctx.Err() != nil {
-					continue
-				}
-				s.execute(ctx, j)
-				select {
-				case s.done <- doneEvent{key: j.asg.SeriesKey}:
-				case <-ctx.Done():
-				}
-			}
-		}()
-	}
+	wg := s.startWorkers(ctx)
 
 	now := s.now()
-	h := make(entryHeap, 0, len(initial))
+	h := s.initialHeap(initial, now)
 	running := make(map[string]bool)
-	for _, a := range initial {
-		if a.AgentID != s.agentID {
-			continue
-		}
-		e := s.makeEntry(a, now)
-		h = append(h, e)
-	}
-	heap.Init(&h)
 	timer := s.newTimer(time.Hour)
 	if !timer.Stop() {
 		select {
@@ -239,48 +215,9 @@ runLoop:
 		// Apply completions before deciding whether a due series is still
 		// running. This closes the race where a timer and completion become
 		// ready together and a finished round would be skipped as an overlap.
-		for {
-			select {
-			case d := <-s.done:
-				delete(running, d.key)
-				inFlight--
-				continue
-			default:
-			}
-			break
-		}
-		if inFlight < 0 {
-			inFlight = 0
-		}
-		dispatched := 0
-		for h.Len() > 0 && !h[0].next.After(now) {
-			e := heap.Pop(&h).(*entry)
-			interval := e.asg.Probe.Interval
-			if interval <= 0 {
-				interval = time.Minute
-			}
-			if running[e.asg.SeriesKey] {
-				s.skipped.Add(1)
-				e.scheduled = e.scheduled.Add(interval)
-				e.next = s.dispatchAt(e)
-				heap.Push(&h, e)
-				continue
-			}
-			if inFlight >= s.workers {
-				heap.Push(&h, e)
-				break
-			}
-			running[e.asg.SeriesKey] = true
-			inFlight++
-			dispatched++
-			s.dispatched.Add(1)
-			if last, ok := s.lastScheduled[e.asg.SeriesKey]; !ok || e.scheduled.After(last) {
-				s.lastScheduled[e.asg.SeriesKey] = e.scheduled
-			}
-			s.jobs <- job{asg: e.asg, scheduled: e.scheduled}
-			s.advanceAfterDispatch(e, now)
-			heap.Push(&h, e)
-		}
+		inFlight = s.drainReadyDone(running, inFlight)
+		var dispatched int
+		inFlight, dispatched = s.dispatchDue(&h, running, inFlight, now)
 		_ = dispatched
 
 		if ctx.Err() != nil {
@@ -334,6 +271,90 @@ shutdown:
 	close(s.jobs)
 	wg.Wait()
 	s.drainDone()
+}
+
+func (s *Scheduler) startWorkers(ctx context.Context) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	for i := 0; i < s.workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range s.jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				s.execute(ctx, j)
+				select {
+				case s.done <- doneEvent{key: j.asg.SeriesKey}:
+				case <-ctx.Done():
+				}
+			}
+		}()
+	}
+	return &wg
+}
+
+func (s *Scheduler) initialHeap(initial []model.Assignment, now time.Time) entryHeap {
+	h := make(entryHeap, 0, len(initial))
+	for _, a := range initial {
+		if a.AgentID != s.agentID {
+			continue
+		}
+		e := s.makeEntry(a, now)
+		h = append(h, e)
+	}
+	heap.Init(&h)
+	return h
+}
+
+func (s *Scheduler) drainReadyDone(running map[string]bool, inFlight int) int {
+	for {
+		select {
+		case d := <-s.done:
+			delete(running, d.key)
+			inFlight--
+			continue
+		default:
+		}
+		break
+	}
+	if inFlight < 0 {
+		inFlight = 0
+	}
+	return inFlight
+}
+
+func (s *Scheduler) dispatchDue(h *entryHeap, running map[string]bool, inFlight int, now time.Time) (int, int) {
+	dispatched := 0
+	for h.Len() > 0 && !(*h)[0].next.After(now) {
+		e := heap.Pop(h).(*entry)
+		interval := e.asg.Probe.Interval
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		if running[e.asg.SeriesKey] {
+			s.skipped.Add(1)
+			e.scheduled = e.scheduled.Add(interval)
+			e.next = s.dispatchAt(e)
+			heap.Push(h, e)
+			continue
+		}
+		if inFlight >= s.workers {
+			heap.Push(h, e)
+			break
+		}
+		running[e.asg.SeriesKey] = true
+		inFlight++
+		dispatched++
+		s.dispatched.Add(1)
+		if last, ok := s.lastScheduled[e.asg.SeriesKey]; !ok || e.scheduled.After(last) {
+			s.lastScheduled[e.asg.SeriesKey] = e.scheduled
+		}
+		s.jobs <- job{asg: e.asg, scheduled: e.scheduled}
+		s.advanceAfterDispatch(e, now)
+		heap.Push(h, e)
+	}
+	return inFlight, dispatched
 }
 
 func (s *Scheduler) drainDone() {

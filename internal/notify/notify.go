@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/alert"
-	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
@@ -73,11 +73,19 @@ type pendingRetry struct {
 	errMsg   string
 }
 
+// OutboxStore is the outbox persistence surface used by the dispatcher.
+type OutboxStore interface {
+	PendingOutbox(ctx context.Context, now time.Time, limit int) ([]storage.OutboxEntry, error)
+	MarkOutboxDelivered(ctx context.Context, id int64, at time.Time) error
+	RetryOutbox(ctx context.Context, id int64, attempts int, next time.Time, errMsg string) error
+	FailOutbox(ctx context.Context, id int64, attempts int, errMsg string) error
+}
+
 // Dispatcher reads the outbox and delivers notifications sequentially. The
 // configuration provider is called for every delivery so reloads take effect.
 type Dispatcher struct {
-	store       *storage.Store
-	config      func() map[string]config.Notifier
+	store       OutboxStore
+	config      func() map[string]settings.Notifier
 	logger      *slog.Logger
 	wake        chan struct{}
 	maxAttempts int
@@ -92,7 +100,7 @@ type Dispatcher struct {
 	deliveredPending map[int64]time.Time
 	failedPending    map[int64]pendingFailure
 	retryPending     map[int64]pendingRetry
-	deliverFn        func(context.Context, config.Notifier, []byte, string) error
+	deliverFn        func(context.Context, settings.Notifier, []byte, string) error
 
 	delivered atomic.Uint64
 	failed    atomic.Uint64
@@ -100,7 +108,7 @@ type Dispatcher struct {
 
 // New creates a dispatcher. conf may return nil, in which case entries are
 // permanently failed because their destination no longer exists.
-func New(store *storage.Store, conf func() map[string]config.Notifier, logger *slog.Logger) *Dispatcher {
+func New(store OutboxStore, conf func() map[string]settings.Notifier, logger *slog.Logger) *Dispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -346,7 +354,7 @@ func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) er
 	return nil
 }
 
-func (d *Dispatcher) deliverNotification(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+func (d *Dispatcher) deliverNotification(ctx context.Context, n settings.Notifier, payload []byte, dedupeKey string) error {
 	if d.deliverFn != nil {
 		return d.deliverFn(ctx, n, payload, dedupeKey)
 	}
@@ -434,23 +442,23 @@ func (d *Dispatcher) clearPendingRetry(id int64) {
 	delete(d.retryPending, id)
 }
 
-func (d *Dispatcher) lookup(name string) (config.Notifier, bool) {
+func (d *Dispatcher) lookup(name string) (settings.Notifier, bool) {
 	if d.config == nil {
-		return config.Notifier{}, false
+		return settings.Notifier{}, false
 	}
 	n, ok := d.config()[name]
 	return n, ok
 }
 
-func deliver(ctx context.Context, n config.Notifier, payload []byte) error {
+func deliver(ctx context.Context, n settings.Notifier, payload []byte) error {
 	return deliverWithKey(ctx, n, payload, "")
 }
 
-func deliverWithKey(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+func deliverWithKey(ctx context.Context, n settings.Notifier, payload []byte, dedupeKey string) error {
 	return deliverWithKeyLogger(ctx, n, payload, dedupeKey, slog.Default())
 }
 
-func deliverWithKeyLogger(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string, logger *slog.Logger) error {
+func deliverWithKeyLogger(ctx context.Context, n settings.Notifier, payload []byte, dedupeKey string, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -472,11 +480,11 @@ type webhookEnvelope struct {
 	Delivered string          `json:"-"`
 }
 
-func deliverWebhook(ctx context.Context, n config.Notifier, payload []byte) error {
+func deliverWebhook(ctx context.Context, n settings.Notifier, payload []byte) error {
 	return deliverWebhookWithKey(ctx, n, payload, "")
 }
 
-func deliverWebhookWithKey(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+func deliverWebhookWithKey(ctx context.Context, n settings.Notifier, payload []byte, dedupeKey string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.URL, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build webhook request: %w", err)
@@ -521,15 +529,15 @@ func deliverWebhookWithKey(ctx context.Context, n config.Notifier, payload []byt
 	return nil
 }
 
-func deliverSMTP(ctx context.Context, n config.Notifier, payload []byte) error {
+func deliverSMTP(ctx context.Context, n settings.Notifier, payload []byte) error {
 	return deliverSMTPWithKey(ctx, n, payload, "")
 }
 
-func deliverSMTPWithKey(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string) error {
+func deliverSMTPWithKey(ctx context.Context, n settings.Notifier, payload []byte, dedupeKey string) error {
 	return deliverSMTPWithKeyLogger(ctx, n, payload, dedupeKey, slog.Default())
 }
 
-func deliverSMTPWithKeyLogger(ctx context.Context, n config.Notifier, payload []byte, dedupeKey string, logger *slog.Logger) error {
+func deliverSMTPWithKeyLogger(ctx context.Context, n settings.Notifier, payload []byte, dedupeKey string, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -638,11 +646,11 @@ func smtpAddress(raw, tlsMode string) (hostPort, host string, err error) {
 	return net.JoinHostPort(h, strconv.Itoa(port)), h, nil
 }
 
-func buildMail(n config.Notifier, ev alert.Payload) []byte {
+func buildMail(n settings.Notifier, ev alert.Payload) []byte {
 	return buildMailWithKey(n, ev, "")
 }
 
-func buildMailWithKey(n config.Notifier, ev alert.Payload, dedupeKey string) []byte {
+func buildMailWithKey(n settings.Notifier, ev alert.Payload, dedupeKey string) []byte {
 	subject := fmt.Sprintf("[SmokePing] %s: %s", strings.ToUpper(ev.Event), ev.Rule)
 	if ev.TargetTitle != "" {
 		subject += " - " + ev.TargetTitle

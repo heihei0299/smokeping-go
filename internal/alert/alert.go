@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
@@ -49,16 +49,31 @@ type Payload struct {
 	Text        string             `json:"text"`
 }
 
+// Store is the storage surface used by the alert engine: watermark and
+// current state reads plus the atomic evaluation commit.
+type Store interface {
+	GetAlertWatermark(ctx context.Context, rule, seriesKey string) (int64, error)
+	GetAlertState(ctx context.Context, rule, key string) (*storage.AlertState, error)
+	SaveAlertEvaluation(ctx context.Context, rule, seriesKey string, scheduledAt int64, st *storage.AlertState, msgs []storage.OutboxMessage) (bool, error)
+}
+
+// Config is the read-only alert configuration view: the compiled rules and
+// the server settings that shape payload links and freshness checks.
+type Config struct {
+	Alerts []settings.AlertRule
+	Server settings.ServerConfig
+}
+
 // Engine serializes state evaluation per rule/series.
 type Engine struct {
-	store  *storage.Store
+	store  Store
 	logger *slog.Logger
 	mu     sync.Mutex
 	now    func() time.Time
 }
 
 // New creates an alert engine over an already opened store.
-func New(store *storage.Store, logger *slog.Logger) *Engine {
+func New(store Store, logger *slog.Logger) *Engine {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -94,24 +109,21 @@ func isQueuedEvaluation(ctx context.Context) bool {
 // EvaluateQueued evaluates a round already admitted to the durable queue,
 // bypassing the wall-clock freshness check that Evaluate applies to newly
 // submitted rounds.
-func (e *Engine) EvaluateQueued(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
-	return e.Evaluate(WithQueuedEvaluation(ctx), rt, meta, round)
+func (e *Engine) EvaluateQueued(ctx context.Context, cfg Config, meta model.SeriesMeta, round model.Round) error {
+	return e.Evaluate(WithQueuedEvaluation(ctx), cfg, meta, round)
 }
 
 // Evaluate advances all matching rules for one newly inserted round. It is
 // safe to call late or duplicate rounds; freshness and state suppress both.
 // Rounds delivered through the durable queue must use WithQueuedEvaluation or
 // EvaluateQueued so freshness is not re-applied to retries.
-func (e *Engine) Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
-	if rt == nil {
-		return nil
-	}
+func (e *Engine) Evaluate(ctx context.Context, cfg Config, meta model.SeriesMeta, round model.Round) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	now := e.now().UTC()
 	if !isQueuedEvaluation(ctx) {
-		freshSince := now.Add(-rt.Server.Freshness)
+		freshSince := now.Add(-cfg.Server.Freshness)
 		if round.ScheduledAt.Before(freshSince) {
 			return nil
 		}
@@ -119,8 +131,8 @@ func (e *Engine) Evaluate(ctx context.Context, rt *config.Runtime, meta model.Se
 	values := metricValues(round)
 	loss := round.LossPct()
 	scheduledAt := round.ScheduledAt.Unix()
-	for i := range rt.Alerts {
-		rule := rt.Alerts[i]
+	for i := range cfg.Alerts {
+		rule := cfg.Alerts[i]
 		if !ruleMatches(rule, meta) {
 			continue
 		}
@@ -143,7 +155,7 @@ func (e *Engine) Evaluate(ctx context.Context, rt *config.Runtime, meta model.Se
 			}
 			continue
 		}
-		if err := e.apply(ctx, rt, rule, meta, round, failing, values, loss, now); err != nil {
+		if err := e.apply(ctx, cfg, rule, meta, round, failing, values, loss, now); err != nil {
 			return err
 		}
 	}
@@ -161,7 +173,7 @@ func metricValues(r model.Round) map[string]float64 {
 	return v
 }
 
-func evalConditions(conditions []config.Condition, values map[string]float64) (failing, complete bool) {
+func evalConditions(conditions []settings.Condition, values map[string]float64) (failing, complete bool) {
 	failing = true
 	for _, c := range conditions {
 		v, ok := values[c.Field]
@@ -194,7 +206,7 @@ func compare(v float64, op string, target float64) bool {
 	}
 }
 
-func ruleMatches(rule config.AlertRule, meta model.SeriesMeta) bool {
+func ruleMatches(rule settings.AlertRule, meta model.SeriesMeta) bool {
 	if len(rule.On.Groups) > 0 && !matchesAny(rule.On.Groups, meta.Group) {
 		return false
 	}
@@ -216,7 +228,7 @@ func matchesAny(patterns []string, value string) bool {
 	return false
 }
 
-func (e *Engine) apply(ctx context.Context, rt *config.Runtime, rule config.AlertRule, meta model.SeriesMeta, round model.Round, failing bool, values map[string]float64, loss float64, now time.Time) error {
+func (e *Engine) apply(ctx context.Context, cfg Config, rule settings.AlertRule, meta model.SeriesMeta, round model.Round, failing bool, values map[string]float64, loss float64, now time.Time) error {
 	prev, err := e.store.GetAlertState(ctx, rule.Name, meta.Key)
 	if err != nil {
 		return err
@@ -233,9 +245,73 @@ func (e *Engine) apply(ctx context.Context, rt *config.Runtime, rule config.Aler
 	}
 
 	oldState, oldFail, oldOK := st.State, st.FailCount, st.OKCount
-	event := ""
-	notify := false
+	event, notify := advanceAlertState(&st, prev, rule, failing, now)
 
+	valJSON, err := json.Marshal(values)
+	if err != nil {
+		return fmt.Errorf("alert: encode values: %w", err)
+	}
+	st.ValueJSON = string(valJSON)
+	st.UpdatedAt = now.Unix()
+
+	changed := prev == nil || oldState != st.State || oldFail != st.FailCount ||
+		oldOK != st.OKCount || notify || prev.ValueJSON != st.ValueJSON
+	persist := changed
+	if !notify && prev == nil && !failing {
+		// First healthy observation with no prior state has no hysteresis
+		// information worth persisting, but the round was evaluated.
+		persist = false
+	}
+	if !persist {
+		if _, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, round.ScheduledAt.Unix(), nil, nil); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	var msgs []storage.OutboxMessage
+	if notify && event != "" {
+		payload := buildPayload(cfg, rule, meta, round, event, values, loss, now)
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("alert: encode payload: %w", err)
+		}
+		for _, notifier := range rule.Notify {
+			dedupeParts := []string{rule.Name, meta.Key, event, fmt.Sprintf("%d", round.ScheduledAt.Unix())}
+			if event == EventFiring && prev != nil && prev.State == StateFiring {
+				dedupeParts = []string{rule.Name, meta.Key, event, fmt.Sprintf("repeat-%d", now.Unix())}
+			}
+			dedupeParts = append(dedupeParts, notifier)
+			msgs = append(msgs, storage.OutboxMessage{
+				DedupeKey: strings.Join(dedupeParts, "|"),
+				Notifier:  notifier,
+				Event:     event,
+				Payload:   string(body),
+				CreatedAt: now.Unix(),
+			})
+		}
+		st.LastNotified = now.Unix()
+	}
+	applied, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, round.ScheduledAt.Unix(), &st, msgs)
+	if err != nil {
+		return err
+	}
+	if !applied {
+		e.logger.Info("alert evaluation skipped by watermark", "rule", rule.Name,
+			"series", meta.Key, "scheduled_at", round.ScheduledAt)
+		return nil
+	}
+	// Count and value updates happen on every round while a rule stays in the
+	// same state; only log when the state actually changes or an event is
+	// emitted, otherwise a sustained alert would emit one INFO line per round.
+	if oldState != st.State || event != "" {
+		e.logger.Info("alert state transition", "rule", rule.Name, "target", meta.TargetID,
+			"probe", meta.ProbeName, "series", meta.Key, "from", oldState, "to", st.State, "event", event)
+	}
+	return nil
+}
+
+func advanceAlertState(st, prev *storage.AlertState, rule settings.AlertRule, failing bool, now time.Time) (event string, notify bool) {
 	if failing {
 		st.FailCount++
 		if st.FailCount > 1_000_000 {
@@ -277,75 +353,13 @@ func (e *Engine) apply(ctx context.Context, rt *config.Runtime, rule config.Aler
 			}
 		}
 	}
-
-	valJSON, err := json.Marshal(values)
-	if err != nil {
-		return fmt.Errorf("alert: encode values: %w", err)
-	}
-	st.ValueJSON = string(valJSON)
-	st.UpdatedAt = now.Unix()
-
-	changed := prev == nil || oldState != st.State || oldFail != st.FailCount ||
-		oldOK != st.OKCount || notify || prev.ValueJSON != st.ValueJSON
-	persist := changed
-	if !notify && prev == nil && !failing {
-		// First healthy observation with no prior state has no hysteresis
-		// information worth persisting, but the round was evaluated.
-		persist = false
-	}
-	if !persist {
-		if _, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, round.ScheduledAt.Unix(), nil, nil); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	var msgs []storage.OutboxMessage
-	if notify && event != "" {
-		payload := buildPayload(rt, rule, meta, round, event, values, loss, now)
-		body, err := json.Marshal(payload)
-		if err != nil {
-			return fmt.Errorf("alert: encode payload: %w", err)
-		}
-		for _, notifier := range rule.Notify {
-			dedupeParts := []string{rule.Name, meta.Key, event, fmt.Sprintf("%d", round.ScheduledAt.Unix())}
-			if event == EventFiring && prev != nil && prev.State == StateFiring {
-				dedupeParts = []string{rule.Name, meta.Key, event, fmt.Sprintf("repeat-%d", now.Unix())}
-			}
-			dedupeParts = append(dedupeParts, notifier)
-			msgs = append(msgs, storage.OutboxMessage{
-				DedupeKey: strings.Join(dedupeParts, "|"),
-				Notifier:  notifier,
-				Event:     event,
-				Payload:   string(body),
-				CreatedAt: now.Unix(),
-			})
-		}
-		st.LastNotified = now.Unix()
-	}
-	applied, err := e.store.SaveAlertEvaluation(ctx, rule.Name, meta.Key, round.ScheduledAt.Unix(), &st, msgs)
-	if err != nil {
-		return err
-	}
-	if !applied {
-		e.logger.Info("alert evaluation skipped by watermark", "rule", rule.Name,
-			"series", meta.Key, "scheduled_at", round.ScheduledAt)
-		return nil
-	}
-	// Count and value updates happen on every round while a rule stays in the
-	// same state; only log when the state actually changes or an event is
-	// emitted, otherwise a sustained alert would emit one INFO line per round.
-	if oldState != st.State || event != "" {
-		e.logger.Info("alert state transition", "rule", rule.Name, "target", meta.TargetID,
-			"probe", meta.ProbeName, "series", meta.Key, "from", oldState, "to", st.State, "event", event)
-	}
-	return nil
+	return event, notify
 }
 
-func buildPayload(rt *config.Runtime, rule config.AlertRule, meta model.SeriesMeta, round model.Round, event string, values map[string]float64, loss float64, now time.Time) Payload {
+func buildPayload(cfg Config, rule settings.AlertRule, meta model.SeriesMeta, round model.Round, event string, values map[string]float64, loss float64, now time.Time) Payload {
 	link := ""
-	if rt.Server.BaseURL != "" {
-		link = strings.TrimRight(rt.Server.BaseURL, "/") + "/target/" + url.PathEscape(meta.TargetID) +
+	if cfg.Server.BaseURL != "" {
+		link = strings.TrimRight(cfg.Server.BaseURL, "/") + "/target/" + url.PathEscape(meta.TargetID) +
 			"?probe=" + url.QueryEscape(meta.ProbeName)
 	}
 	title := meta.TargetTitle

@@ -71,31 +71,73 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 	// concurrent maintenance pass has finished. This keeps validation and the
 	// full-rebuild versus rollup-merge decision on one consistent raw window.
 	now := s.now().UTC().Truncate(time.Second)
-	futureLimit := now.Add(5 * time.Minute)
-	oldLimit := now.Add(-s.retention.Raw)
-	var freshSince time.Time
+	win := ingestWindow{
+		now:         now,
+		futureLimit: now.Add(5 * time.Minute),
+		oldLimit:    now.Add(-s.retention.Raw),
+	}
 	if opts.AlertFreshness > 0 {
-		freshSince = now.Add(-opts.AlertFreshness)
+		win.freshSince = now.Add(-opts.AlertFreshness)
 	}
 
-	type candidate struct {
-		round model.Round
-		ref   seriesRef
+	candidates := collectIngestCandidates(rounds, refs, win, &result)
+	if len(candidates) == 0 {
+		return result, nil
 	}
-	candidates := make([]candidate, 0, len(rounds))
+
+	stmts, err := prepareIngestStatements(ctx, tx)
+	if err != nil {
+		return result, err
+	}
+	defer stmts.close()
+
+	dirty5, dirty1, addrEvents, err := applyIngestCandidates(ctx, &stmts, candidates, win, opts, &result)
+	if err != nil {
+		return result, err
+	}
+	if err := recordAddressChanges(ctx, tx, addrEvents); err != nil {
+		return result, err
+	}
+	if err := recomputeRollups(ctx, tx, dirty5, dirty1); err != nil {
+		return result, err
+	}
+	if err := tx.Commit(); err != nil {
+		return result, fmt.Errorf("storage: commit ingest: %w", err)
+	}
+	return result, nil
+}
+
+// ingestWindow is the retention and freshness window evaluated for one ingest
+// transaction.
+type ingestWindow struct {
+	now         time.Time
+	futureLimit time.Time
+	oldLimit    time.Time
+	freshSince  time.Time
+}
+
+type ingestCandidate struct {
+	round model.Round
+	ref   seriesRef
+}
+
+// collectIngestCandidates validates rounds against the ingest window and
+// records rejections into result.
+func collectIngestCandidates(rounds []model.Round, refs map[string]seriesRef, win ingestWindow, result *IngestResult) []ingestCandidate {
+	candidates := make([]ingestCandidate, 0, len(rounds))
 	for _, raw := range rounds {
 		r := raw
 		r.ScheduledAt = r.ScheduledAt.UTC().Truncate(time.Second)
-		r.ReceivedAt = now
+		r.ReceivedAt = win.now
 		if r.ReceivedAt.IsZero() {
-			r.ReceivedAt = now
+			r.ReceivedAt = win.now
 		}
 		reason := ""
 		if r.ScheduledAt.IsZero() {
 			reason = RejectInvalid
-		} else if r.ScheduledAt.After(futureLimit) {
+		} else if r.ScheduledAt.After(win.futureLimit) {
 			reason = RejectFuture
-		} else if r.ScheduledAt.Before(oldLimit) {
+		} else if r.ScheduledAt.Before(win.oldLimit) {
 			reason = RejectTooOld
 		} else if r.Sent <= 0 || r.Received < 0 || r.Received > r.Sent || r.DurationMS < 0 {
 			reason = RejectInvalid
@@ -116,24 +158,39 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 		}
 		r.Error = clip(r.Error, 64)
 		r.Resolved = clip(r.Resolved, 128)
-		candidates = append(candidates, candidate{round: r, ref: ref})
+		candidates = append(candidates, ingestCandidate{round: r, ref: ref})
 	}
-	if len(candidates) == 0 {
-		return result, nil
-	}
+	return candidates
+}
 
-	stmt, err := tx.PrepareContext(ctx, `
+type ingestStatements struct {
+	insert         *sql.Stmt
+	pending        *sql.Stmt
+	refreshPending *sql.Stmt
+}
+
+func (st *ingestStatements) close() {
+	st.refreshPending.Close()
+	st.pending.Close()
+	st.insert.Close()
+}
+
+// prepareIngestStatements prepares the round insert and alert queue statements
+// on the ingest transaction.
+func prepareIngestStatements(ctx context.Context, tx *sql.Tx) (ingestStatements, error) {
+	var st ingestStatements
+	var err error
+	st.insert, err = tx.PrepareContext(ctx, `
 		INSERT INTO rounds(series_id,scheduled_at,received_at,sent,recv,
 			rtt_min_us,rtt_median_us,rtt_avg_us,rtt_max_us,rtt_stddev_us,
 			error,duration_ms,resolved,pings_us)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(series_id,scheduled_at) DO NOTHING`)
 	if err != nil {
-		return result, fmt.Errorf("storage: prepare round insert: %w", err)
+		return ingestStatements{}, fmt.Errorf("storage: prepare round insert: %w", err)
 	}
-	defer stmt.Close()
 
-	pendingStmt, err := tx.PrepareContext(ctx, `
+	st.pending, err = tx.PrepareContext(ctx, `
 		INSERT INTO alert_pending(series_id,scheduled_at,attempts,next_attempt_at,last_error,generation)
 		VALUES(?,?,0,0,'',0)
 		ON CONFLICT(series_id,scheduled_at) DO UPDATE SET
@@ -142,10 +199,11 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 			last_error='',
 			generation=alert_pending.generation+1`)
 	if err != nil {
-		return result, fmt.Errorf("storage: prepare alert queue insert: %w", err)
+		st.insert.Close()
+		return ingestStatements{}, fmt.Errorf("storage: prepare alert queue insert: %w", err)
 	}
-	defer pendingStmt.Close()
-	refreshPendingStmt, err := tx.PrepareContext(ctx, `
+
+	st.refreshPending, err = tx.PrepareContext(ctx, `
 		UPDATE alert_pending SET
 			attempts=0,
 			next_attempt_at=0,
@@ -153,27 +211,34 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 			generation=generation+1
 		WHERE series_id=? AND scheduled_at=?`)
 	if err != nil {
-		return result, fmt.Errorf("storage: prepare alert queue refresh: %w", err)
+		st.insert.Close()
+		st.pending.Close()
+		return ingestStatements{}, fmt.Errorf("storage: prepare alert queue refresh: %w", err)
 	}
-	defer refreshPendingStmt.Close()
+	return st, nil
+}
 
+// applyIngestCandidates inserts each candidate round, queues alert evaluation,
+// and records the rollup buckets and address changes it touched. Result fields
+// are updated as the loop progresses so a later error keeps partial accounting.
+func applyIngestCandidates(ctx context.Context, st *ingestStatements, candidates []ingestCandidate, win ingestWindow, opts IngestOptions, result *IngestResult) (rollupDirty, rollupDirty, []addressEvent, error) {
 	dirty5 := newRollupDirty()
 	dirty1 := newRollupDirty()
 	var addrEvents []addressEvent
 	for _, c := range candidates {
 		r := c.round
-		res, err := stmt.ExecContext(ctx,
+		res, err := st.insert.ExecContext(ctx,
 			c.ref.id, r.ScheduledAt.Unix(), r.ReceivedAt.Unix(),
 			r.Sent, r.Received, r.RTTMinUS, r.RTTMedianUS, r.RTTAvgUS,
 			r.RTTMaxUS, r.RTTStddevUS, r.Error, r.DurationMS, r.Resolved,
 			encodePingsUS(r.PingsUS),
 		)
 		if err != nil {
-			return result, fmt.Errorf("storage: insert round: %w", err)
+			return dirty5, dirty1, addrEvents, fmt.Errorf("storage: insert round: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return result, fmt.Errorf("storage: round insert result: %w", err)
+			return dirty5, dirty1, addrEvents, fmt.Errorf("storage: round insert result: %w", err)
 		}
 		// Queue the round for alert evaluation in the same transaction as the
 		// round itself, including duplicates: a retry after a failed or
@@ -181,14 +246,14 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 		// Freshness only gates admission of a new queue entry. An already
 		// queued round is reset to immediately due on a duplicate upload, and
 		// stale rounds that were never queued are left out of the queue.
-		fresh := opts.AlertFreshness <= 0 || !r.ScheduledAt.Before(freshSince)
+		fresh := opts.AlertFreshness <= 0 || !r.ScheduledAt.Before(win.freshSince)
 		if fresh {
-			if _, err := pendingStmt.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
-				return result, fmt.Errorf("storage: enqueue alert evaluation: %w", err)
+			if _, err := st.pending.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
+				return dirty5, dirty1, addrEvents, fmt.Errorf("storage: enqueue alert evaluation: %w", err)
 			}
 		} else {
-			if _, err := refreshPendingStmt.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
-				return result, fmt.Errorf("storage: refresh queued alert evaluation: %w", err)
+			if _, err := st.refreshPending.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
+				return dirty5, dirty1, addrEvents, fmt.Errorf("storage: refresh queued alert evaluation: %w", err)
 			}
 		}
 		if n == 0 {
@@ -207,16 +272,7 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 		dirty5.addSeriesBucket(c.ref.id, b5, r)
 		dirty1.addSeriesBucket(c.ref.id, b1, r)
 	}
-	if err := recordAddressChanges(ctx, tx, addrEvents); err != nil {
-		return result, err
-	}
-	if err := recomputeRollups(ctx, tx, dirty5, dirty1); err != nil {
-		return result, err
-	}
-	if err := tx.Commit(); err != nil {
-		return result, fmt.Errorf("storage: commit ingest: %w", err)
-	}
-	return result, nil
+	return dirty5, dirty1, addrEvents, nil
 }
 
 func validRTTFields(r model.Round) bool {

@@ -21,11 +21,11 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
-	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/probe"
 	"github.com/heihei0299/smokeping-go/internal/resolve"
 	"github.com/heihei0299/smokeping-go/internal/scheduler"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 )
 
 const (
@@ -42,7 +42,7 @@ const (
 
 // Client is one remote agent process.
 type Client struct {
-	cfg     config.AgentClientConfig
+	cfg     settings.AgentClientConfig
 	version string
 	logger  *slog.Logger
 	spool   *spool
@@ -72,10 +72,17 @@ type scheduleRunner interface {
 	Realign(ctx context.Context, assignments []model.Assignment) error
 }
 
+// Config is the narrowed agent configuration input: the agent client block and
+// the central server worker limit that bounds the local scheduler.
+type Config struct {
+	AgentClient *settings.AgentClientConfig
+	Workers     int
+}
+
 // New opens the durable spool and prepares the local scheduler. Run starts
 // probing and network synchronization.
-func New(rt *config.Runtime, version string, logger *slog.Logger) (*Client, error) {
-	if rt == nil || rt.AgentClient == nil {
+func New(conf Config, version string, logger *slog.Logger) (*Client, error) {
+	if conf.AgentClient == nil {
 		return nil, errors.New("agent: missing agent client configuration")
 	}
 	if logger == nil {
@@ -84,7 +91,7 @@ func New(rt *config.Runtime, version string, logger *slog.Logger) (*Client, erro
 	if version == "" {
 		version = "dev"
 	}
-	cfg := *rt.AgentClient
+	cfg := *conf.AgentClient
 	sp, err := openSpool(cfg.StateDir)
 	if err != nil {
 		return nil, err
@@ -130,8 +137,8 @@ func New(rt *config.Runtime, version string, logger *slog.Logger) (*Client, erro
 		c.loadAuthState()
 	}
 	workers := 16
-	if rt.Server.Workers > 0 && rt.Server.Workers < workers {
-		workers = rt.Server.Workers
+	if conf.Workers > 0 && conf.Workers < workers {
+		workers = conf.Workers
 	}
 	sched := scheduler.New(workers, cfg.ID, resolve.New(60*time.Second), c, logger)
 	sched.SetClock(func() time.Time {

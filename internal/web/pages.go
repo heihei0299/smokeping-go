@@ -6,31 +6,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/web/contract"
+	"github.com/heihei0299/smokeping-go/internal/web/views"
 )
 
-// DetailRangeView is one configured detail-graph time tier. The browser
-// fetches each tier independently from /api/v1/graph.
-type DetailRangeView struct {
-	Description  string `json:"description"`
-	RangeSeconds int64  `json:"range_seconds"`
-}
-
-// PageData is the minimal view model rendered into the HTML page shells.
-// Page content is rendered client-side by the Vite/Preact bundles; the shell
-// only carries navigation, presentation configuration and startup parameters.
-type PageData struct {
-	Title            string
-	Version          string
-	Page             string
-	TargetID         string
-	ProbeName        string
-	SeriesKey        string
-	PresentationJSON string
-}
-
-func (s *Server) render(w http.ResponseWriter, r *http.Request, tmplName string, data PageData) {
+func (s *Server) render(w http.ResponseWriter, r *http.Request, tmplName string, data contract.PageData) {
 	var buf bytes.Buffer
 	data.Version = s.deps.Version
 	tmpl := s.homeTmpl
@@ -49,24 +30,9 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, tmplName string,
 	_, _ = w.Write(buf.Bytes())
 }
 
-func detailRangeViews(rt *config.Runtime) []DetailRangeView {
-	ranges := rt.Presentation.Detail.Ranges
-	if len(ranges) == 0 {
-		ranges = config.DefaultPresentation().Detail.Ranges
-	}
-	out := make([]DetailRangeView, 0, len(ranges))
-	for _, row := range ranges {
-		out = append(out, DetailRangeView{
-			Description:  row.Description,
-			RangeSeconds: int64(row.Range / time.Second),
-		})
-	}
-	return out
-}
-
 // activeProbes returns the target's probes that resolve to configured probe
-// definitions, matching the series list buildTargetView would produce.
-func activeProbes(rt *config.Runtime, target model.TargetSpec) []string {
+// definitions, matching the series list the views package produces.
+func activeProbes(rt *contract.Snapshot, target model.TargetSpec) []string {
 	out := make([]string, 0, len(target.Probes))
 	for _, pn := range target.Probes {
 		if _, ok := rt.Probes[pn]; ok {
@@ -82,9 +48,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务尚未就绪", http.StatusServiceUnavailable)
 		return
 	}
-	s.render(w, r, "home", PageData{
+	s.render(w, r, "home", contract.PageData{
 		Title: "概览", Page: "overview",
-		PresentationJSON: presentationJSON(rt.Presentation),
+		PresentationJSON: views.PresentationJSON(rt.Presentation),
 	})
 }
 
@@ -128,11 +94,11 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.render(w, r, "target", PageData{
+	s.render(w, r, "target", contract.PageData{
 		Title: target.Title, Page: "target",
 		TargetID: target.ID, ProbeName: selected,
 		SeriesKey:        model.AssignmentFor(target, rt.Probes[selected]).SeriesKey,
-		PresentationJSON: presentationJSON(rt.Presentation),
+		PresentationJSON: views.PresentationJSON(rt.Presentation),
 	})
 }
 
@@ -142,9 +108,9 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务尚未就绪", http.StatusServiceUnavailable)
 		return
 	}
-	s.render(w, r, "compare", PageData{
+	s.render(w, r, "compare", contract.PageData{
 		Title: "多主机对比", Page: "compare",
-		PresentationJSON: presentationJSON(rt.Presentation),
+		PresentationJSON: views.PresentationJSON(rt.Presentation),
 	})
 }
 
@@ -166,14 +132,4 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("ready\n"))
-}
-
-// withRuntime is a tiny helper for handlers that need a non-nil runtime.
-func (s *Server) withRuntime(w http.ResponseWriter) (*config.Runtime, bool) {
-	rt, err := s.runtime()
-	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "configuration unavailable")
-		return nil, false
-	}
-	return rt, true
 }

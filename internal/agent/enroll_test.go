@@ -118,7 +118,7 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent config: %v", err)
 	}
-	client, err := agent.New(rt, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	client, err := agent.New(agent.Config{AgentClient: rt.AgentClient, Workers: rt.Server.Workers}, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("new agent: %v", err)
 	}
@@ -154,6 +154,25 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 	}
 }
 
+// syncBuffer is a goroutine-safe log sink: the agent logs from its Run
+// goroutine while the test polls the captured output.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
 // TestAgentRejectsUnsignedAssignments ensures a pinned server key makes the
 // agent reject a sync response with a bad assignment signature.
 func TestAgentRejectsUnsignedAssignments(t *testing.T) {
@@ -183,7 +202,7 @@ func TestAgentRejectsUnsignedAssignments(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var logs bytes.Buffer
+	var logs syncBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	doc := `agent:
   id: edge1
@@ -198,7 +217,7 @@ func TestAgentRejectsUnsignedAssignments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent config: %v", err)
 	}
-	client, err := agent.New(rt, "test", logger)
+	client, err := agent.New(agent.Config{AgentClient: rt.AgentClient, Workers: rt.Server.Workers}, "test", logger)
 	if err != nil {
 		t.Fatal(err)
 	}

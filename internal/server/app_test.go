@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/alert"
 	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
 )
@@ -28,28 +29,28 @@ func testLogger() *slog.Logger {
 }
 
 type flakyEvaluator struct {
-	inner alertEvaluator
+	inner alert.Evaluator
 	fail  bool
 	calls int
 }
 
-func (f *flakyEvaluator) Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
+func (f *flakyEvaluator) Evaluate(ctx context.Context, cfg alert.Config, meta model.SeriesMeta, round model.Round) error {
 	f.calls++
 	if f.fail {
 		return errors.New("injected evaluation failure")
 	}
-	return f.inner.Evaluate(ctx, rt, meta, round)
+	return f.inner.Evaluate(ctx, cfg, meta, round)
 }
 
 type scheduledFailEvaluator struct {
-	inner  alertEvaluator
+	inner  alert.Evaluator
 	mu     sync.Mutex
 	failAt time.Time
 	failed bool
 	calls  int
 }
 
-func (f *scheduledFailEvaluator) Evaluate(ctx context.Context, rt *config.Runtime, meta model.SeriesMeta, round model.Round) error {
+func (f *scheduledFailEvaluator) Evaluate(ctx context.Context, cfg alert.Config, meta model.SeriesMeta, round model.Round) error {
 	f.mu.Lock()
 	f.calls++
 	fail := !f.failed && round.ScheduledAt.Equal(f.failAt)
@@ -60,7 +61,7 @@ func (f *scheduledFailEvaluator) Evaluate(ctx context.Context, rt *config.Runtim
 	if fail {
 		return errors.New("injected first-round failure")
 	}
-	return f.inner.Evaluate(ctx, rt, meta, round)
+	return f.inner.Evaluate(ctx, cfg, meta, round)
 }
 
 func (f *scheduledFailEvaluator) callCount() int {
@@ -562,6 +563,129 @@ targets:
 	}
 }
 
+// TestReloadPublishesStableWebSnapshots pins the cache contract between the
+// assembly root and the web layer: one runtime yields one Snapshot pointer,
+// and a reload publishes a new pointer whose contents the existing handler
+// serves immediately. The agent config view is published from the same state,
+// so it must follow the same pointer stability rules for agent caches.
+func TestReloadPublishesStableWebSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	write := func(title string) {
+		doc := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  data_dir: %q
+probes:
+  icmp:
+    type: ping
+    samples: 1
+    spacing: 100ms
+    timeout: 1s
+    interval: 30s
+targets:
+  - id: loop
+    title: %s
+    host: 127.0.0.1
+    probes: [icmp]
+`, dir, title)
+		if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Original")
+	rt, err := config.LoadFile(cfgPath, config.ModeServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(cfgPath, rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- app.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Errorf("run returned error on graceful shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("server did not shut down gracefully")
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	handler := app.Handler()
+	targetTitle := func() string {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/targets", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("targets status = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Targets []struct {
+				Title string `json:"title"`
+			} `json:"targets"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode targets: %v", err)
+		}
+		if len(payload.Targets) != 1 {
+			t.Fatalf("targets = %+v", payload.Targets)
+		}
+		return payload.Targets[0].Title
+	}
+
+	first := app.currentSnapshot()
+	if first == nil {
+		t.Fatal("initial web snapshot is nil")
+	}
+	if again := app.currentSnapshot(); again != first {
+		t.Fatalf("snapshot pointer changed without a reload: %p != %p", again, first)
+	}
+	firstAgent := app.currentAgentConfig()
+	if firstAgent == nil {
+		t.Fatal("initial agent config is nil")
+	}
+	if again := app.currentAgentConfig(); again != firstAgent {
+		t.Fatalf("agent config pointer changed without a reload: %p != %p", again, firstAgent)
+	}
+	if got := targetTitle(); got != "Original" {
+		t.Fatalf("initial web title = %q", got)
+	}
+
+	write("Renamed")
+	if err := app.Reload(context.Background()); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	second := app.currentSnapshot()
+	if second == first {
+		t.Fatal("reload reused the previous web snapshot pointer")
+	}
+	if again := app.currentSnapshot(); again != second {
+		t.Fatalf("snapshot pointer changed between reload and request: %p != %p", again, second)
+	}
+	if second.Version == first.Version || second.Version != app.currentRuntime().Version {
+		t.Fatalf("snapshot version = %q, want new runtime version %q", second.Version, app.currentRuntime().Version)
+	}
+	secondAgent := app.currentAgentConfig()
+	if secondAgent == firstAgent {
+		t.Fatal("reload reused the previous agent config pointer")
+	}
+	if again := app.currentAgentConfig(); again != secondAgent {
+		t.Fatalf("agent config pointer changed between reload and access: %p != %p", again, secondAgent)
+	}
+	if secondAgent.Version != second.Version {
+		t.Fatalf("agent config version = %q, want snapshot version %q", secondAgent.Version, second.Version)
+	}
+	if got := targetTitle(); got != "Renamed" {
+		t.Fatalf("web still serves the previous configuration: %q", got)
+	}
+}
+
 func TestReloadPrunesRemovedAlertStateAndIgnoresLateRetiredRounds(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -806,12 +930,12 @@ targets:
 	}
 	t.Cleanup(func() { _ = app.Close() })
 
-	app.scheduleUpdateFn = func(context.Context, []model.Assignment) error {
+	app.hooks.scheduleUpdate = func(context.Context, []model.Assignment) error {
 		return errors.New("scheduler update injected failure")
 	}
-	realRegister := app.registerSeriesFn
+	realRegister := app.hooks.registerSeries
 	calls := 0
-	app.registerSeriesFn = func(ctx context.Context, assignments []model.Assignment) error {
+	app.hooks.registerSeries = func(ctx context.Context, assignments []model.Assignment) error {
 		calls++
 		if calls == 2 {
 			return errors.New("restore injected failure")
@@ -895,9 +1019,9 @@ alerts:
 	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", first.SeriesKey); st == nil || st.State != "firing" {
 		t.Fatalf("expected initial firing state: %+v", st)
 	}
-	realPrune := app.pruneAlertStatesFn
+	realPrune := app.hooks.pruneAlertStates
 	pruneCalls := 0
-	app.pruneAlertStatesFn = func(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
+	app.hooks.pruneAlertStates = func(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
 		pruneCalls++
 		if pruneCalls == 1 {
 			return 0, errors.New("prune injected failure")
@@ -928,7 +1052,7 @@ alerts:
 	if st, _ := app.store.GetAlertState(context.Background(), "loss-high", first.SeriesKey); st != nil {
 		t.Fatalf("prune retry left obsolete state: %+v", st)
 	}
-	if app.pruneRetry.Load() {
+	if app.runtime.pruneRetry.Load() {
 		t.Fatal("prune retry flag was not cleared")
 	}
 }
@@ -1178,7 +1302,7 @@ alerts:
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
-	app.scheduleUpdateFn = func(context.Context, []model.Assignment) error { return nil }
+	app.hooks.scheduleUpdate = func(context.Context, []model.Assignment) error { return nil }
 	first := rt.Assignments[0]
 	app.Round(context.Background(), first, model.Round{
 		SeriesKey: first.SeriesKey, ScheduledAt: time.Now().UTC().Truncate(time.Second),
@@ -1188,7 +1312,7 @@ alerts:
 		t.Fatalf("expected initial firing state: %+v", st)
 	}
 
-	realPrune := app.pruneAlertStatesFn
+	realPrune := app.hooks.pruneAlertStates
 	var mu sync.Mutex
 	var pruneCalls int
 	var keepCalls []map[string]bool
@@ -1197,7 +1321,7 @@ alerts:
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseRetry) }) }
 	defer release()
-	app.pruneAlertStatesFn = func(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
+	app.hooks.pruneAlertStates = func(ctx context.Context, keepRules, keepSeries map[string]bool) (int64, error) {
 		mu.Lock()
 		pruneCalls++
 		call := pruneCalls
@@ -1235,7 +1359,7 @@ alerts:
 	if got := app.currentRuntime().Targets[0].ID; got != "target-two" {
 		t.Fatalf("reload not applied before prune failure: %q", got)
 	}
-	if !app.pruneRetry.Load() {
+	if !app.runtime.pruneRetry.Load() {
 		t.Fatal("prune retry flag not set after reload prune failure")
 	}
 	twoKey := app.currentRuntime().Assignments[0].SeriesKey
@@ -1247,10 +1371,10 @@ alerts:
 	}()
 	<-retryEntered
 
-	realSchedule := app.scheduleUpdateFn
+	realSchedule := app.hooks.scheduleUpdate
 	reloadScheduled := make(chan struct{})
 	var scheduleOnce sync.Once
-	app.scheduleUpdateFn = func(ctx context.Context, assignments []model.Assignment) error {
+	app.hooks.scheduleUpdate = func(ctx context.Context, assignments []model.Assignment) error {
 		scheduleOnce.Do(func() { close(reloadScheduled) })
 		return realSchedule(ctx, assignments)
 	}
@@ -1276,7 +1400,7 @@ alerts:
 	if got := app.currentRuntime().Targets[0].ID; got != "target-three" {
 		t.Fatalf("second reload not applied: %q", got)
 	}
-	if !app.pruneRetry.Load() {
+	if !app.runtime.pruneRetry.Load() {
 		t.Fatal("concurrent reload prune failure flag was lost")
 	}
 	threeKey := app.currentRuntime().Assignments[0].SeriesKey
@@ -1334,7 +1458,7 @@ targets:
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releasePrune) }) }
 	var pruneEnteredOnce sync.Once
-	app.pruneAlertStatesFn = func(ctx context.Context, _ map[string]bool, _ map[string]bool) (int64, error) {
+	app.hooks.pruneAlertStates = func(ctx context.Context, _ map[string]bool, _ map[string]bool) (int64, error) {
 		pruneEnteredOnce.Do(func() { close(pruneEntered) })
 		<-ctx.Done()
 		<-releasePrune
@@ -1469,7 +1593,7 @@ func startBlockedReload(t *testing.T, app *App) *blockedReload {
 		done:         make(chan error, 1),
 	}
 	var enteredOnce sync.Once
-	app.registerSeriesFn = func(ctx context.Context, _ []model.Assignment) error {
+	app.hooks.registerSeries = func(ctx context.Context, _ []model.Assignment) error {
 		enteredOnce.Do(func() { close(b.pruneEntered) })
 		<-ctx.Done()
 		<-b.releaseCh
@@ -1701,7 +1825,7 @@ targets:
 		t.Fatalf("remove pending row: applied=%v err=%v", applied, err)
 	}
 	logBuf.Reset()
-	if !app.evaluatePendingAlertRound(ctx, app.currentRuntime(), missingPr) {
+	if !app.evaluatePendingAlertRound(ctx, app.currentAlertConfig(), missingPr) {
 		t.Fatal("missing queue row must not stall alert evaluation")
 	}
 	logs := logBuf.String()
@@ -1729,7 +1853,7 @@ targets:
 		t.Fatalf("duplicate ingest: %+v err=%v", dup, err)
 	}
 	logBuf.Reset()
-	if !app.evaluatePendingAlertRound(ctx, app.currentRuntime(), supersededPr) {
+	if !app.evaluatePendingAlertRound(ctx, app.currentAlertConfig(), supersededPr) {
 		t.Fatal("superseded queue row must not stall alert evaluation")
 	}
 	logs = logBuf.String()

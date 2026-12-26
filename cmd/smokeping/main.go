@@ -4,30 +4,21 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/admin"
 	"github.com/heihei0299/smokeping-go/internal/agent"
-	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/config"
-	"github.com/heihei0299/smokeping-go/internal/model"
-	"github.com/heihei0299/smokeping-go/internal/probe"
-	"github.com/heihei0299/smokeping-go/internal/resolve"
-	"github.com/heihei0299/smokeping-go/internal/scheduler"
 	"github.com/heihei0299/smokeping-go/internal/server"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
 var version = "dev"
@@ -262,7 +253,7 @@ func runAgent(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	client, err := agent.New(rt, resolveVersion(), logger)
+	client, err := agent.New(agent.Config{AgentClient: rt.AgentClient, Workers: rt.Server.Workers}, resolveVersion(), logger)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -274,6 +265,21 @@ func runAgent(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// exitCode maps admin errors to CLI exit statuses: invocation errors return 2
+// and every other failure returns 1.
+func exitCode(err error) int {
+	if admin.IsUsage(err) {
+		return 2
+	}
+	return 1
+}
+
+// fail prints an error returned by internal/admin and selects its exit status.
+func fail(err error) int {
+	fmt.Fprintln(os.Stderr, err)
+	return exitCode(err)
 }
 
 // runAgentKeygen creates or reads an agent signing key and prints the public
@@ -290,61 +296,15 @@ func runAgentKeygen(args []string) int {
 		fmt.Fprintln(os.Stderr, "agent keygen takes no positional arguments")
 		return 2
 	}
-	path := *keyFile
-	if path == "" && *cfgPath != "" {
-		rt, err := config.LoadFile(*cfgPath, config.ModeAgent)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		if rt.AgentClient == nil {
-			fmt.Fprintln(os.Stderr, "agent keygen: configuration has no agent block")
-			return 1
-		}
-		path = rt.AgentClient.KeyFile
-	}
-	if path == "" {
-		fmt.Fprintln(os.Stderr, "agent keygen requires --key-file PATH or --config PATH")
-		return 2
-	}
-	key, created, err := agentauth.LoadOrCreateKey(path)
+	res, err := admin.Keygen(admin.KeygenOptions{ConfigPath: *cfgPath, KeyFile: *keyFile})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return fail(err)
 	}
-	fmt.Printf("key_file: %s\n", path)
-	fmt.Printf("created: %t\n", created)
-	fmt.Printf("public_key: %s\n", agentauth.EncodePublicKey(key.Public()))
-	fmt.Printf("fingerprint: %s\n", agentauth.Fingerprint(key.Public()))
+	fmt.Printf("key_file: %s\n", res.KeyFile)
+	fmt.Printf("created: %t\n", res.Created)
+	fmt.Printf("public_key: %s\n", res.PublicKey)
+	fmt.Printf("fingerprint: %s\n", res.Fingerprint)
 	return 0
-}
-
-// agentKeyIdentity resolves the agent id and key file from flags and an
-// optional agent configuration.
-func agentKeyIdentity(cfgPath, agentID, keyFile string) (id, path string, ok bool) {
-	if cfgPath != "" {
-		rt, err := config.LoadFile(cfgPath, config.ModeAgent)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return "", "", false
-		}
-		if rt.AgentClient == nil {
-			fmt.Fprintln(os.Stderr, "configuration has no agent block")
-			return "", "", false
-		}
-		id, path = rt.AgentClient.ID, rt.AgentClient.KeyFile
-	}
-	if agentID != "" {
-		id = agentID
-	}
-	if keyFile != "" {
-		path = keyFile
-	}
-	if id == "" || path == "" {
-		fmt.Fprintln(os.Stderr, "requires --config PATH or both --agent-id ID and --key-file PATH")
-		return "", "", false
-	}
-	return id, path, true
 }
 
 // runAgentTPMChallenge prints the qualifying data hex that must be passed to
@@ -362,16 +322,15 @@ func runAgentTPMChallenge(args []string) int {
 		fmt.Fprintln(os.Stderr, "agent tpm-challenge takes no positional arguments")
 		return 2
 	}
-	id, path, ok := agentKeyIdentity(*cfgPath, *agentID, *keyFile)
-	if !ok {
-		return 2
-	}
-	key, err := agentauth.LoadKey(path)
+	res, err := admin.TPMChallenge(admin.TPMChallengeOptions{
+		ConfigPath: *cfgPath,
+		AgentID:    *agentID,
+		KeyFile:    *keyFile,
+	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return fail(err)
 	}
-	fmt.Printf("agent_id: %s\nqualifying_data_hex: %s\n", id, agentauth.TPMQualifyingDataHex(id, key.Public()))
+	fmt.Printf("agent_id: %s\nqualifying_data_hex: %s\n", res.AgentID, res.QualifyingDataHex)
 	return 0
 }
 
@@ -394,72 +353,29 @@ func runAgentTPMAttestation(args []string) int {
 		fmt.Fprintln(os.Stderr, "agent tpm-attestation requires --quote FILE --signature FILE")
 		return 2
 	}
-	id, path, ok := agentKeyIdentity(*cfgPath, *agentID, *keyFile)
-	if !ok {
-		return 2
-	}
-	key, err := agentauth.LoadKey(path)
+	res, err := admin.TPMAttestation(admin.TPMAttestationOptions{
+		ConfigPath:    *cfgPath,
+		AgentID:       *agentID,
+		KeyFile:       *keyFile,
+		QuotePath:     *quotePath,
+		SignaturePath: *sigPath,
+	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return fail(err)
 	}
-	quote, err := readSmallRegularFile(*quotePath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "quote: %v\n", err)
-		return 1
-	}
-	sig, err := readSmallRegularFile(*sigPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "signature: %v\n", err)
-		return 1
-	}
-	if err := agentauth.CheckTPMQuoteBinding(id, key.Public(), quote); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "run tpm2_quote --qual-data with the hex printed by `smokeping agent tpm-challenge`")
-		return 1
-	}
-	env := struct {
-		Quote     string `json:"quote"`
-		Signature string `json:"signature"`
-	}{
-		Quote:     base64.StdEncoding.EncodeToString(quote),
-		Signature: base64.StdEncoding.EncodeToString(sig),
-	}
-	// The attestation file is sent as an HTTP header value, so keep the JSON
-	// compact: embedded newlines would make the header invalid.
-	data, err := json.Marshal(env)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	data = append(data, '\n')
 	if *outPath == "" {
-		if _, err := os.Stdout.Write(data); err != nil {
+		if _, err := os.Stdout.Write(res.Payload); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 		return 0
 	}
-	if err := os.WriteFile(*outPath, data, 0o600); err != nil {
+	if err := os.WriteFile(*outPath, res.Payload, 0o600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	fmt.Printf("attestation_file: %s\n", *outPath)
 	return 0
-}
-
-func readSmallRegularFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
-	}
-	if info.Size() > 64<<10 {
-		return nil, errors.New("file is larger than 64 KiB")
-	}
-	return os.ReadFile(path)
 }
 
 // runAgentJoinToken mints a one-time enrollment token for an agent whose
@@ -477,45 +393,15 @@ func runAgentJoinToken(args []string) int {
 		fmt.Fprintln(os.Stderr, "agent join-token requires --config PATH --agent ID")
 		return 2
 	}
-	rt, err := config.LoadFile(*cfgPath, config.ModeServer)
+	res, err := admin.MintJoinToken(admin.JoinTokenOptions{
+		ConfigPath: *cfgPath,
+		AgentID:    *agentID,
+		TTL:        *ttl,
+	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return fail(err)
 	}
-	reg, ok := rt.Agents[*agentID]
-	if !ok || !reg.Enrollment {
-		fmt.Fprintf(os.Stderr, "agent %q is not enrollment-enabled (set agents.%s.enrollment: true)\n", *agentID, *agentID)
-		return 1
-	}
-	lifetime := *ttl
-	if lifetime == 0 {
-		lifetime = rt.AgentAuth.EnrollmentTTL
-	}
-	if lifetime < time.Minute || lifetime > 24*time.Hour {
-		fmt.Fprintln(os.Stderr, "join token ttl must be between 1m and 24h")
-		return 1
-	}
-	store, err := openServerStore(rt)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer store.Close()
-	var raw [32]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	token := base64.RawURLEncoding.EncodeToString(raw[:])
-	hash := sha256.Sum256([]byte(token))
-	expires := time.Now().Add(lifetime).UTC()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := store.CreateAgentJoinToken(ctx, hash, *agentID, expires); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	fmt.Printf("agent_id: %s\ntoken: %s\nexpires_at: %s\n", *agentID, token, expires.Format(time.RFC3339))
+	fmt.Printf("agent_id: %s\ntoken: %s\nexpires_at: %s\n", res.AgentID, res.Token, res.ExpiresAt.Format(time.RFC3339))
 	return 0
 }
 
@@ -533,46 +419,24 @@ func runAgentRevoke(args []string) int {
 		fmt.Fprintln(os.Stderr, "agent revoke requires --config PATH and exactly one of --agent ID or --host HOST")
 		return 2
 	}
-	rt, err := config.LoadFile(*cfgPath, config.ModeServer)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	store, err := openServerStore(rt)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer store.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	now := time.Now()
 	if *agentID != "" {
-		revoked, err := store.RevokeAgent(ctx, *agentID, now)
+		res, err := admin.RevokeAgent(*cfgPath, *agentID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return fail(err)
 		}
-		if revoked {
-			fmt.Printf("revoked agent: %s\n", *agentID)
+		if res.Revoked {
+			fmt.Printf("revoked agent: %s\n", res.AgentID)
 		} else {
-			fmt.Printf("no active credential for agent: %s\n", *agentID)
+			fmt.Printf("no active credential for agent: %s\n", res.AgentID)
 		}
 		return 0
 	}
-	n, err := store.RevokeAgentHost(ctx, *host, now)
+	res, err := admin.RevokeHost(*cfgPath, *host)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return fail(err)
 	}
-	fmt.Printf("revoked %d credential(s) on host: %s\n", n, *host)
+	fmt.Printf("revoked %d credential(s) on host: %s\n", res.Count, res.Host)
 	return 0
-}
-
-func openServerStore(rt *config.Runtime) (*storage.Store, error) {
-	return storage.Open(filepath.Join(rt.Server.DataDir, "smokeping.db"), storage.Retention{
-		Raw: rt.Storage.Raw, Rollup5m: rt.Storage.Rollup5m, Rollup1h: rt.Storage.Rollup1h,
-	})
 }
 
 func runCheck(args []string) int {
@@ -587,57 +451,18 @@ func runCheck(args []string) int {
 		fmt.Fprintln(os.Stderr, "check requires --config PATH and no positional arguments")
 		return 2
 	}
-	mode := config.ModeServer
-	if *agentMode {
-		mode = config.ModeAgent
-	}
-	rt, err := config.LoadFile(*cfgPath, mode)
+	res, err := admin.CheckConfig(*cfgPath, *agentMode)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return fail(err)
 	}
-	if *agentMode {
-		if rt.AgentClient == nil {
-			fmt.Fprintln(os.Stderr, "agent client configuration is missing")
-			return 1
-		}
+	if res.AgentMode {
 		fmt.Printf("configuration OK (agent)\nsource: %s\nversion: %s\nagent_id: %s\nserver_url: %s\nstate_dir: %s\npoll_interval: %s\nmax_offline: %s\n",
-			rt.Source, rt.Version, rt.AgentClient.ID, rt.AgentClient.ServerURL,
-			rt.AgentClient.StateDir, rt.AgentClient.PollInterval, rt.AgentClient.MaxOffline)
+			res.Source, res.Version, res.AgentID, res.ServerURL, res.StateDir, res.PollInterval, res.MaxOffline)
 		return 0
 	}
-	if err := server.ValidateRuntime(rt, true); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	activeAlerts := len(rt.Alerts)
 	fmt.Printf("configuration OK (server)\nsource: %s\nversion: %s\nlisten: %s\ndata_dir: %s\nworkers: %d\ntargets: %d\nprobes: %d\nseries: %d\nalerts: %d\nnotifiers: %d\nregistered_agents: %d\n",
-		rt.Source, rt.Version, rt.Server.Listen, rt.Server.DataDir, rt.Server.Workers,
-		len(rt.Targets), len(rt.Probes), len(rt.Assignments), activeAlerts,
-		len(rt.Notifiers), len(rt.Agents))
+		res.Source, res.Version, res.Listen, res.DataDir, res.Workers, res.Targets, res.Probes, res.Series, res.Alerts, res.Notifiers, res.RegisteredAgents)
 	return 0
-}
-
-type onceResult struct {
-	SeriesKey   string    `json:"series_key"`
-	TargetID    string    `json:"target_id"`
-	ProbeName   string    `json:"probe_name"`
-	ProbeType   string    `json:"probe_type"`
-	Host        string    `json:"host"`
-	ScheduledAt time.Time `json:"scheduled_at"`
-	Sent        int       `json:"sent"`
-	Received    int       `json:"received"`
-	LossPct     float64   `json:"loss_pct"`
-	RTTMinMS    float64   `json:"rtt_min_ms,omitempty"`
-	RTTMedianMS float64   `json:"rtt_median_ms,omitempty"`
-	RTTAvgMS    float64   `json:"rtt_avg_ms,omitempty"`
-	RTTMaxMS    float64   `json:"rtt_max_ms,omitempty"`
-	StddevMS    float64   `json:"rtt_stddev_ms,omitempty"`
-	Error       string    `json:"error,omitempty"`
-	Resolved    string    `json:"resolved_addr,omitempty"`
-	DurationMS  int64     `json:"duration_ms"`
-	Infra       bool      `json:"infrastructure_failure,omitempty"`
-	Detail      string    `json:"detail,omitempty"`
 }
 
 func runOnce(args []string) int {
@@ -654,79 +479,33 @@ func runOnce(args []string) int {
 		fmt.Fprintln(os.Stderr, "once requires --config PATH --target ID --probe NAME")
 		return 2
 	}
-	pname := *probeName
-	rt, err := config.LoadFile(*cfgPath, config.ModeServer)
+	res, err := admin.Once(admin.OnceOptions{
+		ConfigPath: *cfgPath,
+		TargetID:   *targetID,
+		ProbeName:  *probeName,
+	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	target, ok := rt.TargetByID(*targetID)
-	if !ok {
-		fmt.Fprintf(os.Stderr, "target %q not found\n", *targetID)
-		return 1
-	}
-	found := false
-	for _, name := range target.Probes {
-		if name == pname {
-			found = true
-			break
-		}
-	}
-	if !found {
-		fmt.Fprintf(os.Stderr, "probe %q is not configured on target %q\n", pname, *targetID)
-		return 1
-	}
-	ps, ok := rt.Probes[pname]
-	if !ok {
-		fmt.Fprintf(os.Stderr, "probe %q not found\n", pname)
-		return 1
-	}
-	if err := probe.ValidateSpec(ps); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	asg := model.AssignmentFor(target, ps)
-	timeout := ps.Interval + time.Duration(ps.Samples)*ps.Spacing + 5*time.Second
-	if timeout < 15*time.Second {
-		timeout = 15 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	ex := scheduler.ExecuteRound(ctx, resolve.New(60*time.Second), asg, time.Now().UTC())
-	r := ex.Round
-	out := onceResult{
-		SeriesKey: asg.SeriesKey, TargetID: target.ID, ProbeName: pname,
-		ProbeType: ps.Type, Host: target.Host, ScheduledAt: r.ScheduledAt,
-		Sent: r.Sent, Received: r.Received, LossPct: r.LossPct(),
-		Error: r.Error, Resolved: r.Resolved, DurationMS: r.DurationMS,
-		Infra: ex.Infra, Detail: ex.Detail,
-	}
-	if r.Received > 0 {
-		out.RTTMinMS = r.RTTMinUS / 1000
-		out.RTTMedianMS = r.RTTMedianUS / 1000
-		out.RTTAvgMS = r.RTTAvgUS / 1000
-		out.RTTMaxMS = r.RTTMaxUS / 1000
-		out.StddevMS = r.RTTStddevUS / 1000
+		return fail(err)
 	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
+		_ = enc.Encode(res)
 	} else {
-		if ex.Infra {
-			fmt.Printf("target=%s probe=%s host=%s infrastructure_failure=true detail=%q\n", target.ID, pname, target.Host, ex.Detail)
+		if res.Infra {
+			fmt.Printf("target=%s probe=%s host=%s infrastructure_failure=true detail=%q\n", res.TargetID, res.ProbeName, res.Host, res.Detail)
 		} else {
 			fmt.Printf("target=%s probe=%s host=%s resolved=%s sent=%d received=%d loss=%.1f%% error=%q\n",
-				target.ID, pname, target.Host, r.Resolved, r.Sent, r.Received, out.LossPct, r.Error)
-			if r.Received > 0 {
+				res.TargetID, res.ProbeName, res.Host, res.Resolved, res.Sent, res.Received, res.LossPct, res.Error)
+			if res.Received > 0 {
 				fmt.Printf("rtt_ms min=%.3f median=%.3f avg=%.3f max=%.3f stddev=%.3f\n",
-					out.RTTMinMS, out.RTTMedianMS, out.RTTAvgMS, out.RTTMaxMS, out.StddevMS)
+					res.RTTMinMS, res.RTTMedianMS, res.RTTAvgMS, res.RTTMaxMS, res.StddevMS)
 			}
 		}
 	}
-	if ex.Infra {
-		if ex.Detail != "" && !*asJSON {
-			fmt.Fprintln(os.Stderr, ex.Detail)
+	if res.Infra {
+		if res.Detail != "" && !*asJSON {
+			fmt.Fprintln(os.Stderr, res.Detail)
 		}
 		return 1
 	}

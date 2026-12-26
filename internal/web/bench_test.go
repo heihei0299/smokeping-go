@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
+	"github.com/heihei0299/smokeping-go/internal/web/contract"
 )
 
 func benchmarkGraphServer(b *testing.B, series int) (*Server, string) {
@@ -31,7 +32,7 @@ func benchmarkGraphServer(b *testing.B, series int) (*Server, string) {
 	b.Cleanup(func() { _ = store.Close() })
 	store.SetClock(func() time.Time { return now })
 	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	rt.Storage = settings.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
 	rt.Probes = make(map[string]model.ProbeSpec, series)
 	rt.Targets = make([]model.TargetSpec, 0, series)
 	rt.Assignments = make([]model.Assignment, 0, series)
@@ -70,7 +71,7 @@ func benchmarkGraphServer(b *testing.B, series int) (*Server, string) {
 	if _, err := store.IngestRounds(ctx, rounds); err != nil {
 		b.Fatal(err)
 	}
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "bench", Logger: testLogger()})
+	s := New(Deps{Store: store, Config: func() *contract.Snapshot { return rt }, Version: "bench", Logger: testLogger()})
 	keys := make([]string, 0, len(rt.Assignments))
 	for _, a := range rt.Assignments {
 		keys = append(keys, a.SeriesKey)
@@ -139,7 +140,7 @@ func BenchmarkHome1000Series(b *testing.B) {
 	b.Cleanup(func() { _ = store.Close() })
 	store.SetClock(func() time.Time { return now })
 	rt := testRuntime()
-	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	rt.Storage = settings.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
 	rt.Probes = make(map[string]model.ProbeSpec, series)
 	rt.Targets = make([]model.TargetSpec, 0, series)
 	rt.Assignments = make([]model.Assignment, 0, series)
@@ -160,7 +161,7 @@ func BenchmarkHome1000Series(b *testing.B) {
 	if err := store.RegisterAssignments(context.Background(), rt.Assignments); err != nil {
 		b.Fatal(err)
 	}
-	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "bench", Logger: testLogger()})
+	s := New(Deps{Store: store, Config: func() *contract.Snapshot { return rt }, Version: "bench", Logger: testLogger()})
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
 		rec := doRequest(s, http.MethodGet, "/", nil, "", "", false)

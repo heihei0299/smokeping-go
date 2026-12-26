@@ -1,4 +1,7 @@
-// JSON contracts mirroring internal/web/views.go, api.go and presentation.go.
+// JSON contracts mirroring the /api/v1 response contracts in
+// internal/web/api (dto.go, api.go) and internal/web/views. The field sets are
+// checked against the Go structs by internal/web/api/contract_test.go, so a
+// rename on either side fails the Go test suite.
 // Go omits empty optional fields, so nullable/optional values stay optional.
 
 export interface SeriesMeta {
@@ -53,16 +56,10 @@ export interface TargetView {
   series: SeriesView[];
 }
 
-export interface GroupView {
-  name: string;
-  targets: TargetView[];
-}
-
 export interface TargetsResponse {
   generated_at: string;
   freshness_seconds: number;
   targets: TargetView[];
-  groups?: GroupView[];
 }
 
 export interface DetailRangeView {

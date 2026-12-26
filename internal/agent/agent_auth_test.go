@@ -72,7 +72,7 @@ agent:
 		t.Fatalf("agent config: %v", err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	client, err := agent.New(rt, "test", logger)
+	client, err := agent.New(agent.Config{AgentClient: rt.AgentClient, Workers: rt.Server.Workers}, "test", logger)
 	if err != nil {
 		t.Fatalf("new agent: %v", err)
 	}

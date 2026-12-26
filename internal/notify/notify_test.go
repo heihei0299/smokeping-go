@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/alert"
-	"github.com/heihei0299/smokeping-go/internal/config"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
@@ -76,7 +76,7 @@ func TestWebhookDeliverySignatureAndHeaders(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	n := config.Notifier{
+	n := settings.Notifier{
 		Name: "hook", Type: "webhook", URL: srv.URL, Secret: secret,
 		Headers: map[string]string{"X-Custom": "yes"}, Timeout: 2 * time.Second,
 	}
@@ -99,7 +99,7 @@ func TestWebhookRetryThenSuccessAndPermanentFailure(t *testing.T) {
 	now := base
 	s := notifyStore(t)
 	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
-	conf := map[string]config.Notifier{
+	conf := map[string]settings.Notifier{
 		"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
 	}
 	var calls atomic.Int32
@@ -111,9 +111,9 @@ func TestWebhookRetryThenSuccessAndPermanentFailure(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	conf["hook"] = config.Notifier{Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second}
+	conf["hook"] = settings.Notifier{Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second}
 
-	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d := New(s, func() map[string]settings.Notifier { return conf }, nil)
 	d.SetClock(func() time.Time { return now })
 	d.SetRetryPolicy(3, 10*time.Millisecond)
 
@@ -144,13 +144,13 @@ func TestWebhookRetryThenSuccessAndPermanentFailure(t *testing.T) {
 	// Permanent failure: always 500, max one attempt.
 	calls.Store(0)
 	enqueue(t, s, now.Add(time.Second), "bad", `{"event":"firing","rule":"loss","text":"down"}`)
-	conf["bad"] = config.Notifier{Name: "bad", Type: "webhook", URL: srv.URL, Timeout: time.Second}
+	conf["bad"] = settings.Notifier{Name: "bad", Type: "webhook", URL: srv.URL, Timeout: time.Second}
 	srvFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		http.Error(w, "nope", http.StatusInternalServerError)
 	}))
 	defer srvFail.Close()
-	conf["bad"] = config.Notifier{Name: "bad", Type: "webhook", URL: srvFail.URL, Timeout: time.Second}
+	conf["bad"] = settings.Notifier{Name: "bad", Type: "webhook", URL: srvFail.URL, Timeout: time.Second}
 	d.SetRetryPolicy(1, time.Millisecond)
 	now = now.Add(2 * time.Second)
 	entries := pendingAt(t, s, now)
@@ -173,7 +173,7 @@ func TestMissingNotifierFailsPermanently(t *testing.T) {
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	s := notifyStore(t)
 	enqueue(t, s, base, "gone", `{}`)
-	d := New(s, func() map[string]config.Notifier { return map[string]config.Notifier{} }, nil)
+	d := New(s, func() map[string]settings.Notifier { return map[string]settings.Notifier{} }, nil)
 	d.SetClock(func() time.Time { return base })
 	entries := pendingAt(t, s, base)
 	if len(entries) != 1 {
@@ -257,7 +257,7 @@ func TestSMTPDelivery(t *testing.T) {
 		TargetID: "router", Host: "127.0.0.1", Probe: "icmp", LossPct: 100,
 		Text: "[FIRING] alert loss-high for Core Router: loss 100.0%",
 	})
-	n := config.Notifier{
+	n := settings.Notifier{
 		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
 		From: "monitor@example.test", To: []string{"ops@example.test"},
 		TLS: "none", Timeout: 3 * time.Second,
@@ -308,7 +308,7 @@ func TestWebhookTimeoutAndRedirectNotFollowed(t *testing.T) {
 		http.Redirect(w, r, "/elsewhere", http.StatusFound)
 	}))
 	defer srv.Close()
-	n := config.Notifier{Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second}
+	n := settings.Notifier{Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second}
 	if err := deliver(context.Background(), n, []byte("{}")); err == nil {
 		t.Fatal("redirect response should not count as success")
 	}
@@ -348,7 +348,7 @@ func TestPassCountsOnlyAdvancedStateAndRetriesWithoutResending(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	conf := map[string]config.Notifier{
+	conf := map[string]settings.Notifier{
 		"hook": {Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second},
 	}
 	now := base.Add(2 * time.Second)
@@ -362,7 +362,7 @@ func TestPassCountsOnlyAdvancedStateAndRetriesWithoutResending(t *testing.T) {
 		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'update failed'); END;`, secondID)); err != nil {
 		t.Fatal(err)
 	}
-	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d := New(s, func() map[string]settings.Notifier { return conf }, nil)
 	d.SetClock(func() time.Time { return now })
 
 	processed, err := d.pass(context.Background())
@@ -458,7 +458,7 @@ func TestSMTPQuitFailureAfterAcceptedDataIsSuccess(t *testing.T) {
 		}
 	}()
 	payload, _ := json.Marshal(alert.Payload{Event: "firing", Rule: "loss", Text: "down"})
-	n := config.Notifier{
+	n := settings.Notifier{
 		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
 		From: "monitor@example.test", To: []string{"ops@example.test"},
 		TLS: "none", Timeout: 3 * time.Second,
@@ -546,7 +546,7 @@ func TestSMTPPartialRecipientFailureStillDelivers(t *testing.T) {
 		}
 	}()
 	payload, _ := json.Marshal(alert.Payload{Event: "firing", Rule: "loss", Text: "down"})
-	n := config.Notifier{
+	n := settings.Notifier{
 		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
 		From: "monitor@example.test", To: []string{"bad@example.test", "good@example.test"},
 		TLS: "none", Timeout: 3 * time.Second,
@@ -572,7 +572,7 @@ func TestWebhookCannotOverrideSystemIdempotencyHeader(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	n := config.Notifier{
+	n := settings.Notifier{
 		Name: "hook", Type: "webhook", URL: srv.URL, Timeout: time.Second,
 		Headers: map[string]string{
 			"Idempotency-Key": "forged-by-config",
@@ -598,14 +598,14 @@ func TestDeliveredStateCommitSurvivesContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	d := New(s, func() map[string]config.Notifier {
-		return map[string]config.Notifier{
+	d := New(s, func() map[string]settings.Notifier {
+		return map[string]settings.Notifier{
 			"hook": {Name: "hook", Type: "webhook", URL: "http://invalid.test", Timeout: time.Second},
 		}
 	}, nil)
 	d.SetClock(func() time.Time { return base })
 	calls := 0
-	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+	d.deliverFn = func(context.Context, settings.Notifier, []byte, string) error {
 		calls++
 		cancel() // shutdown cancels the parent immediately after delivery succeeds
 		return nil
@@ -639,10 +639,10 @@ func TestTerminalFailureStateMemoryPreventsResendAfterDBError(t *testing.T) {
 		http.Error(w, "nope", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	conf := map[string]config.Notifier{
+	conf := map[string]settings.Notifier{
 		"bad": {Name: "bad", Type: "webhook", URL: srv.URL, Timeout: time.Second},
 	}
-	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d := New(s, func() map[string]settings.Notifier { return conf }, nil)
 	d.SetClock(func() time.Time { return base })
 	d.SetRetryPolicy(1, time.Millisecond)
 
@@ -686,14 +686,14 @@ func TestTransientRetryStateWriteFailurePreventsResend(t *testing.T) {
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	s := notifyStore(t)
 	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"down"}`)
-	conf := map[string]config.Notifier{
+	conf := map[string]settings.Notifier{
 		"hook": {Name: "hook", Type: "webhook", URL: "http://invalid.test", Timeout: time.Second},
 	}
-	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d := New(s, func() map[string]settings.Notifier { return conf }, nil)
 	d.SetClock(func() time.Time { return base })
 	d.SetRetryPolicy(5, time.Hour)
 	var calls atomic.Int32
-	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+	d.deliverFn = func(context.Context, settings.Notifier, []byte, string) error {
 		calls.Add(1)
 		return fmt.Errorf("temporary delivery failure")
 	}
@@ -745,14 +745,14 @@ func TestConsecutiveRetryStateWriteFailuresDoNotResendOrBlockOtherEntries(t *tes
 	enqueue(t, s, base, "hook", `{"event":"firing","rule":"loss","text":"first"}`)
 	enqueue(t, s, base.Add(time.Second), "hook", `{"event":"firing","rule":"loss","text":"second"}`)
 	enqueue(t, s, base.Add(2*time.Second), "hook", `{"event":"firing","rule":"loss","text":"third"}`)
-	conf := map[string]config.Notifier{
+	conf := map[string]settings.Notifier{
 		"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
 	}
-	d := New(s, func() map[string]config.Notifier { return conf }, nil)
+	d := New(s, func() map[string]settings.Notifier { return conf }, nil)
 	d.SetClock(func() time.Time { return now })
 	d.SetRetryPolicy(5, 10*time.Minute)
 	var calls atomic.Int32
-	d.deliverFn = func(_ context.Context, _ config.Notifier, payload []byte, _ string) error {
+	d.deliverFn = func(_ context.Context, _ settings.Notifier, payload []byte, _ string) error {
 		calls.Add(1)
 		if strings.Contains(string(payload), `"text":"first"`) {
 			return fmt.Errorf("temporary delivery failure")
@@ -910,13 +910,13 @@ func TestRunRescansImmediatelyAfterPartialFailure(t *testing.T) {
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	conf := map[string]config.Notifier{
+	conf := map[string]settings.Notifier{
 		"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
 	}
-	d := New(s, func() map[string]config.Notifier { return conf }, logger)
+	d := New(s, func() map[string]settings.Notifier { return conf }, logger)
 	d.SetClock(func() time.Time { return now })
 	var calls atomic.Int32
-	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+	d.deliverFn = func(context.Context, settings.Notifier, []byte, string) error {
 		calls.Add(1)
 		return nil
 	}
@@ -967,14 +967,14 @@ func TestRunBackoffIsBoundedAndCapped(t *testing.T) {
 		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'update failed'); END;`, entries[0].ID)); err != nil {
 		t.Fatal(err)
 	}
-	d := New(s, func() map[string]config.Notifier {
-		return map[string]config.Notifier{
+	d := New(s, func() map[string]settings.Notifier {
+		return map[string]settings.Notifier{
 			"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
 		}
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetClock(func() time.Time { return base })
 	var calls atomic.Int32
-	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+	d.deliverFn = func(context.Context, settings.Notifier, []byte, string) error {
 		calls.Add(1)
 		return nil
 	}
@@ -1021,15 +1021,15 @@ func TestRunBackoffIsBoundedAndCapped(t *testing.T) {
 func TestRunWakeTriggersImmediateScan(t *testing.T) {
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	s := notifyStore(t)
-	d := New(s, func() map[string]config.Notifier {
-		return map[string]config.Notifier{
+	d := New(s, func() map[string]settings.Notifier {
+		return map[string]settings.Notifier{
 			"hook": {Name: "hook", Type: "webhook", Timeout: time.Second},
 		}
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetClock(func() time.Time { return base.Add(2 * time.Second) })
 	delivered := make(chan struct{}, 1)
 	var calls atomic.Int32
-	d.deliverFn = func(context.Context, config.Notifier, []byte, string) error {
+	d.deliverFn = func(context.Context, settings.Notifier, []byte, string) error {
 		calls.Add(1)
 		delivered <- struct{}{}
 		return nil

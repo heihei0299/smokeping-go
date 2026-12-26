@@ -4,7 +4,7 @@
 
 实现入口：
 
-- 配置与校验：`internal/config/presentation.go`；页面展示数据：`internal/web/presentation.go`；
+- 配置类型与默认值：`internal/settings/presentation.go`；YAML 映射与校验：`internal/config/presentation.go`；页面展示数据：`internal/web/views/presentation.go`；
 - 页面与绘制：`web/src/entries/*.tsx`、`web/src/pages/*.tsx`、`web/src/components/*.tsx`、`web/src/charts/*.ts`、`web/src/lib/*.ts`；
 - 页面壳模板：`internal/web/templates/layout.html`、`index.html`、`target.html`、`compare.html`；
 - 存储与聚合：`internal/storage/graph.go`、`query.go`、`ingest.go`；API：`GET /api/v1/series`、`GET /api/v1/graph`。

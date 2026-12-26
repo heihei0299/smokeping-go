@@ -12,13 +12,13 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
-	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/settings"
 )
 
 func testClient() *Client {
 	return &Client{
-		cfg:    config.AgentClientConfig{ID: "edge1"},
+		cfg:    settings.AgentClientConfig{ID: "edge1"},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
