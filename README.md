@@ -26,6 +26,12 @@ go build -o bin/smokeping ./cmd/smokeping
 
 打开 `http://127.0.0.1:8080/`。示例配置仅监听回环，数据写入 `./data`。字段与默认值见 [配置参考](docs/configuration.md)，示例见 [examples/config.yaml](examples/config.yaml)。热重载用 `kill -HUP "$(pidof smokeping)"`；修改 `storage`、`server.listen` / `data_dir` / `workers`、TLS 需重启。
 
+### 预编译二进制
+
+推送 `v*` 标签（例如 `v0.1.0`）会触发 `.github/workflows/release.yml`：先运行 Go 与前端测试，再交叉编译并发布 GitHub Release 归档（`tar.gz`，Windows 为 `zip`），附带 `SHA256SUMS`。
+
+当前发布目标：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`。归档内含可执行文件与 `README.md`。
+
 ### Docker 一键部署
 
 没有本机 Go 环境时（Docker 24+，含 `docker compose`）：
