@@ -19,6 +19,7 @@ RUN apk add --no-cache ca-certificates tzdata \
  && chown smokeping:smokeping /var/lib/smokeping \
  && chmod 700 /var/lib/smokeping
 COPY --from=build /out/smokeping /usr/local/bin/smokeping
+COPY --from=build /src/LICENSE /src/COPYRIGHT /usr/share/doc/smokeping-go/
 COPY deploy/config.yaml /etc/smokeping/config.yaml
 RUN chmod 0644 /etc/smokeping/config.yaml
 USER smokeping

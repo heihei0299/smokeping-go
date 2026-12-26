@@ -142,3 +142,7 @@ deploy/           Docker / Compose、一键脚本与安装脚本
 ```
 
 前端图表使用随仓库内嵌的 uPlot（MIT，见 [internal/web/static/uPlot.LICENSE](internal/web/static/uPlot.LICENSE)）。
+
+## 许可证
+
+本项目采用与 SmokePing 原项目相同的 GNU General Public License v2 或更高版本（GPL-2.0-or-later）。上游 SmokePing 的版权与许可声明见 [COPYRIGHT](COPYRIGHT)，许可证全文见 [LICENSE](LICENSE)。内嵌的 uPlot 仍按其 MIT 许可证分发。
