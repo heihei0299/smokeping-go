@@ -1,6 +1,6 @@
 # 部署
 
-两种方式任选其一：Docker Compose（推荐，一条命令）或无 Docker 的 systemd 安装脚本。
+三种方式任选其一：Docker Compose（推荐，一条命令，无需本机 Go）、不加 Compose 的纯 `docker run`、无 Docker 的 systemd 安装脚本。
 
 ## 方式一：Docker Compose（推荐）
 
@@ -11,6 +11,14 @@ make up          # 等价于 docker compose up -d --build
 make health      # curl http://127.0.0.1:8080/healthz
 make logs        # 查看日志
 make down        # 停止并移除容器（保留数据卷）
+```
+
+不用 `make` 时可用一键脚本（构建、启动、等待 `/healthz` 并打印地址）或直接调用 Compose：
+
+```bash
+./deploy/docker-up.sh                  # 默认 127.0.0.1:8080
+SMOKEPING_PORT=9090 ./deploy/docker-up.sh
+docker compose up -d --build           # 与脚本第一步等价
 ```
 
 启动后打开 `http://127.0.0.1:8080/`。
@@ -64,7 +72,26 @@ Compose 不再添加 `NET_RAW`：容器以非 root 运行，Docker 不会把 cap
   ```
 - 回滚：恢复旧镜像并指向同一数据卷；`make down` 不会删除数据卷，`docker compose down -v` 会删除。
 
-## 方式二：无 Docker（systemd 裸机）
+## 方式二：纯 `docker run`（不用 Compose）
+
+镜像自带默认配置（与 `deploy/config.yaml` 相同）和健康检查，单容器即可运行：
+
+```bash
+docker build -t smokeping:dev .
+docker run -d --name smokeping --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  --sysctl net.ipv4.ping_group_range="0 2147483647" \
+  -v smokeping-data:/var/lib/smokeping \
+  -v "$PWD/deploy/config.yaml:/etc/smokeping/config.yaml:ro" \
+  smokeping:dev
+```
+
+- 删除 `deploy/config.yaml` 的挂载即使用镜像内 `/etc/smokeping/config.yaml`（内容相同，仅绑定 `0.0.0.0:8080`）。
+- 需要注入 `${ENV}` / `@file:` 密钥时追加 `--env-file deploy/smokeping.env` 或 `-v ./deploy/secrets:/run/secrets:ro`，用法同方式一。
+- 状态：`docker ps --filter name=smokeping`；停止并删除容器：`docker rm -f smokeping`；数据保留在卷 `smokeping-data` 中。
+- `--sysctl` 在宿主机运行时不接受时，按「ICMP 权限」一节的说明改用 root 运行并加 `--cap-add NET_RAW`。
+
+## 方式三：无 Docker（systemd 裸机）
 
 ```bash
 make build       # 在构建机生成 bin/smokeping（也可由脚本自动构建）

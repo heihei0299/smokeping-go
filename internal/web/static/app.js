@@ -637,6 +637,11 @@
     if (window.ResizeObserver && plot) {
       let timer = null;
       const observer = new ResizeObserver(() => {
+        if (!el.isConnected) {
+          clearTimeout(timer);
+          observer.disconnect();
+          return;
+        }
         clearTimeout(timer);
         timer = setTimeout(() => {
           if (!plotEl.isConnected) return;

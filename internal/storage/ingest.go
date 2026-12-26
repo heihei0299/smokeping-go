@@ -320,13 +320,14 @@ func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64
 		defer del.Close()
 		ins, err := tx.PrepareContext(ctx, `
 			INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
-				weighted_avg_sum_us,median_sum_us,stddev_sum_us,valid_rounds)
+				weighted_avg_sum_us,median_sum_us,stddev_sum_us,stddev_known,valid_rounds)
 			SELECT series_id, ?, SUM(sent), SUM(recv),
 				MIN(CASE WHEN recv>0 THEN rtt_min_us END),
 				MAX(CASE WHEN recv>0 THEN rtt_max_us END),
 				SUM(CASE WHEN recv>0 THEN rtt_avg_us*recv ELSE 0 END),
 				SUM(CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END),
 				SUM(CASE WHEN recv>0 THEN rtt_stddev_us ELSE 0 END),
+				1,
 				SUM(CASE WHEN recv>0 THEN 1 ELSE 0 END)
 			FROM rounds WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
 			GROUP BY series_id`)
@@ -346,8 +347,8 @@ func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64
 	if len(dirty.delta) > 0 {
 		up, err := tx.PrepareContext(ctx, `
 			INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
-				weighted_avg_sum_us,median_sum_us,stddev_sum_us,valid_rounds)
-			VALUES(?,?,?,?,?,?,?,?,?,?)
+				weighted_avg_sum_us,median_sum_us,stddev_sum_us,stddev_known,valid_rounds)
+			VALUES(?,?,?,?,?,?,?,?,?,1,?)
 			ON CONFLICT(series_id,bucket) DO UPDATE SET
 				sent_sum=sent_sum+excluded.sent_sum,
 				recv_sum=recv_sum+excluded.recv_sum,

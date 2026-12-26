@@ -303,29 +303,38 @@ func ensureAlertPendingGeneration(ctx context.Context, db *sql.DB) error {
 }
 
 // ensureRollupStddev upgrades databases created before rollup tables carried
-// the stddev aggregate. New databases already get the columns from schema.
-// Rows that predate the aggregate are marked stddev_known=0 so queries report
-// an unknown stddev instead of a fabricated zero; freshly written or rebuilt
-// rollups use the schema default of 1.
+// the stddev aggregate. New databases already get both columns from schema.
+// A database that already has stddev_sum_us (v3) gets stddev_known defaulting
+// to 1 because its aggregate is valid; an older database (v2 and earlier) gets
+// both columns with stddev_known defaulting to 0 so its buckets report an
+// unknown stddev instead of a fabricated zero. An existing stddev_known column
+// is never rewritten. New rollup writes set stddev_known=1 explicitly, while
+// an incremental merge leaves an existing row's flag unchanged.
 func ensureRollupStddev(ctx context.Context, db *sql.DB) error {
 	for _, table := range []string{"rollup_5m", "rollup_1h"} {
-		for _, col := range []struct {
-			name string
-			ddl  string
-		}{
-			{"stddev_sum_us", `ALTER TABLE ` + table + ` ADD COLUMN stddev_sum_us REAL NOT NULL DEFAULT 0`},
-			{"stddev_known", `ALTER TABLE ` + table + ` ADD COLUMN stddev_known INTEGER NOT NULL DEFAULT 0`},
-		} {
-			found, err := tableHasColumn(ctx, db, table, col.name)
-			if err != nil {
-				return err
+		hasSum, err := tableHasColumn(ctx, db, table, "stddev_sum_us")
+		if err != nil {
+			return err
+		}
+		if !hasSum {
+			if _, err := db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN stddev_sum_us REAL NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("storage: add %s stddev_sum_us: %w", table, err)
 			}
-			if found {
-				continue
-			}
-			if _, err := db.ExecContext(ctx, col.ddl); err != nil {
-				return fmt.Errorf("storage: add %s %s: %w", table, col.name, err)
-			}
+		}
+		hasKnown, err := tableHasColumn(ctx, db, table, "stddev_known")
+		if err != nil {
+			return err
+		}
+		if hasKnown {
+			continue
+		}
+		knownDefault := 0
+		if hasSum {
+			knownDefault = 1
+		}
+		ddl := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN stddev_known INTEGER NOT NULL DEFAULT %d`, table, knownDefault)
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("storage: add %s stddev_known: %w", table, err)
 		}
 	}
 	return nil

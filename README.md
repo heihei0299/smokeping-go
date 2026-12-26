@@ -27,6 +27,14 @@ go build -o bin/smokeping ./cmd/smokeping
 
 打开 `http://127.0.0.1:8080/`。示例配置默认只绑定回环地址，数据写入进程工作目录下的 `./data`。
 
+没有本机 Go 环境时可以直接用 Docker（Docker 24+，含 `docker compose` 插件）：
+
+```bash
+./deploy/docker-up.sh   # 构建镜像并启动，宿主仅监听 127.0.0.1:8080
+```
+
+等价于 `make up`；也可按 [docs/deploy.md](docs/deploy.md) 用纯 `docker run` 运行单个容器。
+
 也可以直接运行：
 
 ```bash
@@ -107,7 +115,7 @@ probes:
 - **总览小图**（首页每个目标卡片）：该目标所有探测系列的中位线与 ±标准差带，图例 `av md / av ls / sd / am-as`；步长由服务端按数据保留期自动选择。
 - **多主机对比**（`/compare`）：勾选最多 24 个系列叠加，图例口径同总览。
 - 标注 `av sd` 的每点标准差按时间桶内有效轮次的每轮标准差取平均，`am/as = av md / av sd`；图例 `sd` 是区间内 median 序列的总体标准差（同原版 `get_stddev`）。原版逐样本 smoke 层在 Go 版用 `[min, max]` 带近似；每轮标准差只统计成功样本（原版把丢失样本按 0 计入），有丢包时略小于原版。
-- 从旧 schema 升级的数据库，历史 5 分钟/1 小时聚合桶没有标准差（查询返回 `null`，不是 0）；新写入或重建的桶才有 `rtt_stddev_ms`。
+- 从 v2 及更早 schema 升级的数据库，历史 5 分钟/1 小时聚合桶没有标准差（查询返回 `null`，不是 0）；v3 已有的 stddev 聚合在升级后保留，新写入或由 raw 全量重建的桶正常返回 `rtt_stddev_ms`，旧桶只做增量合并时仍保持未知直到下一次全量重建。
 
 ## 告警与通知
 
@@ -199,10 +207,12 @@ TLS 和请求头安全：页面默认带 CSP、`X-Content-Type-Options`、`X-Fra
 
 ```bash
 make up              # Docker Compose：构建镜像并启动，宿主仅监听 127.0.0.1:8080
+./deploy/docker-up.sh      # 同上（不用 make 的一键脚本，可设 SMOKEPING_PORT）
 make health          # 验证 /healthz
 sudo ./deploy/install.sh   # 无 Docker 的 systemd 裸机安装
 ```
 
+- Docker Compose 方式无需本机 Go 工具链；不用 Compose 时可按 [docs/deploy.md](docs/deploy.md) 的 `docker run` 方式运行单容器。
 - Docker 方式使用命名卷 `<项目名>_smokeping-data` 保存 `/var/lib/smokeping`，容器以非 root 运行，`docker-compose.yml` 只设置 `net.ipv4.ping_group_range` 以启用无特权 ICMP（非 root 进程拿不到 `NET_RAW`，需要 raw socket 兜底时按 docs/deploy.md 以 root 运行）。
 - 裸机方式复用 `packaging/smokeping.service`，配置模板为 `deploy/config.systemd.yaml`；已存在的 `/etc/smokeping/config.yaml` 不会被覆盖。
 - 数据目录应仅服务用户可读写；程序以 WAL 模式打开 SQLite。

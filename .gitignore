@@ -12,3 +12,6 @@
 coverage.out
 # Env
 .env
+# Deployment secrets
+deploy/smokeping.env
+deploy/secrets/

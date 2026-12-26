@@ -55,5 +55,5 @@
 - detail 的 `am/s = 平均中位 / sd`；overview/multihost 的 `am/as = av md / av sd`（`av sd` = 各点 stddev 平均，同原版 `avmed/avsd`）。
 - `av md`、`av ls` 为桶值的算术平均（每个有数据的桶权重相同）。
 - 原版基于 RRDtool 的 AVERAGE/MAX/MIN/LAST 聚合；Go 版聚合表保留 min/max/加权平均/中位/标准差，查询时按所选步长合并。
-- 升级前已有的 5 分钟/1 小时聚合桶没有标准差（schema v4 用 `stddev_known=0` 标记）：查询返回 `null`，不会显示为 0，也不参与 `av sd`/`am-as`；新写入或由 raw 重建的桶正常。
+- 从 v2 及更早 schema 升级的 5 分钟/1 小时聚合桶没有标准差（schema v4 用 `stddev_known=0` 标记）：查询返回 `null`，不会显示为 0，也不参与 `av sd`/`am-as`；v3 已有的 `stddev_sum_us` 升级后保留并视为已知，新写入或由 raw 全量重建的桶正常，旧桶只做增量合并时仍保持未知直到下一次全量重建。
 - 丢包着色使用的每轮样本数 `p` 来自当前探测配置；已下线系列没有该信息时按 `p=5` 近似。

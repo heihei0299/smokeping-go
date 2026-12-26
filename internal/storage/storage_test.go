@@ -44,6 +44,18 @@ func roundAt(a model.Assignment, at time.Time, sent, recv int, min, median, avg,
 	}
 }
 
+func rollupStddevState(t *testing.T, s *Store, table, seriesKey string, bucket int64) (sum float64, valid, known int64) {
+	t.Helper()
+	if err := s.db.QueryRowContext(context.Background(), `
+		SELECT stddev_sum_us, valid_rounds, stddev_known
+		FROM `+table+`
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
+		seriesKey, bucket).Scan(&sum, &valid, &known); err != nil {
+		t.Fatalf("%s stddev state for %s bucket %d: %v", table, seriesKey, bucket, err)
+	}
+	return sum, valid, known
+}
+
 func TestRollupsPreserveWeightedMetricsAndIdempotency(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -196,6 +208,204 @@ func TestUpgradeKeepsLegacyRollupStddevUnknown(t *testing.T) {
 	}
 	if p.RTTStddev != nil {
 		t.Fatalf("legacy stddev must be reported as unknown, got %v", *p.RTTStddev)
+	}
+}
+
+func TestUpgradeFromV2KeepsLegacyBucketUnknownAndNewWritesKnown(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	path := filepath.Join(t.TempDir(), "v2-stddev.db")
+	s, err := Open(path, ret)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	s.SetClock(func() time.Time { return base })
+	a := testAssignment("legacy-v2", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 4, 4, 1000, 2000, 2000, 3000, 500),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// v2 rollup tables had neither stddev column.
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		for _, col := range []string{"stddev_sum_us", "stddev_known"} {
+			if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN `+col); err != nil {
+				t.Fatalf("drop %s.%s: %v", table, col, err)
+			}
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, ret)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		if sd, _, known := rollupStddevState(t, s, table, a.SeriesKey, base.Unix()); sd != 0 || known != 0 {
+			t.Fatalf("%s upgraded v2 bucket stddev=%v known=%d, want 0/0", table, sd, known)
+		}
+	}
+	s.SetClock(func() time.Time { return base.Add(62 * time.Minute) })
+	res, err := s.QueryPoints(ctx, a.SeriesKey, base, base.Add(5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData {
+		t.Fatalf("unexpected v2 rollup points: %+v", res.Points)
+	}
+	if res.Points[0].RTTStddev != nil {
+		t.Fatalf("v2 legacy stddev must be unknown, got %v", *res.Points[0].RTTStddev)
+	}
+
+	// Ingest into a new bucket (full rebuild) and merge a late round into the
+	// old bucket (incremental upsert). The new bucket must be known, while the
+	// old bucket must remain unknown because its stddev_sum_us now holds only
+	// the newly merged round.
+	s.SetClock(func() time.Time { return base.Add(time.Hour + 2*time.Minute) })
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base.Add(3*time.Minute), 2, 2, 4000, 4000, 4000, 4000, 900),
+		roundAt(a, base.Add(time.Hour), 4, 4, 2000, 3000, 3000, 4000, 700),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sd, valid, known := rollupStddevState(t, s, "rollup_5m", a.SeriesKey, base.Unix()); sd != 900 || valid != 2 || known != 0 {
+		t.Fatalf("legacy 5m bucket after delta merge: stddev=%v valid=%d known=%d, want 900/2/0", sd, valid, known)
+	}
+	if sd, valid, known := rollupStddevState(t, s, "rollup_5m", a.SeriesKey, base.Add(time.Hour).Unix()); sd != 700 || valid != 1 || known != 1 {
+		t.Fatalf("new 5m bucket: stddev=%v valid=%d known=%d, want 700/1/1", sd, valid, known)
+	}
+	if _, valid, known := rollupStddevState(t, s, "rollup_1h", a.SeriesKey, base.Unix()); valid != 2 || known != 0 {
+		t.Fatalf("legacy 1h bucket after delta merge: valid=%d known=%d, want 2/0", valid, known)
+	}
+	if sd, valid, known := rollupStddevState(t, s, "rollup_1h", a.SeriesKey, base.Add(time.Hour).Unix()); sd != 700 || valid != 1 || known != 1 {
+		t.Fatalf("new 1h bucket: stddev=%v valid=%d known=%d, want 700/1/1", sd, valid, known)
+	}
+	res, err = s.QueryPoints(ctx, a.SeriesKey, base, base.Add(5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData || res.Points[0].RTTStddev != nil {
+		t.Fatalf("legacy bucket after delta merge must stay unknown: %+v", res.Points)
+	}
+
+	s.SetClock(func() time.Time { return base.Add(2*time.Hour + 10*time.Minute) })
+	res, err = s.QueryPoints(ctx, a.SeriesKey, base.Add(time.Hour), base.Add(time.Hour+5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData || res.Points[0].RTTStddev == nil ||
+		math.Abs(*res.Points[0].RTTStddev-0.7) > 1e-9 {
+		t.Fatalf("new 5m bucket stddev after upgrade = %+v, want 0.7", res.Points)
+	}
+
+	s.SetClock(func() time.Time { return base.Add(3*time.Hour + 10*time.Minute) })
+	res, err = s.QueryPoints(ctx, a.SeriesKey, base, base.Add(time.Hour), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData || res.Points[0].RTTStddev != nil {
+		t.Fatalf("legacy 1h bucket after delta merge must stay unknown: %+v", res.Points)
+	}
+	res, err = s.QueryPoints(ctx, a.SeriesKey, base.Add(time.Hour), base.Add(2*time.Hour), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData || res.Points[0].RTTStddev == nil ||
+		math.Abs(*res.Points[0].RTTStddev-0.7) > 1e-9 {
+		t.Fatalf("new 1h bucket stddev after upgrade = %+v, want 0.7", res.Points)
+	}
+
+	// Reopening an already upgraded database must not rewrite existing
+	// stddev_known flags.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, ret)
+	if err != nil {
+		t.Fatalf("reopen upgraded database: %v", err)
+	}
+	if _, _, known := rollupStddevState(t, s, "rollup_5m", a.SeriesKey, base.Unix()); known != 0 {
+		t.Fatalf("existing stddev_known=0 rewritten to %d on reopen", known)
+	}
+	if _, _, known := rollupStddevState(t, s, "rollup_5m", a.SeriesKey, base.Add(time.Hour).Unix()); known != 1 {
+		t.Fatalf("new bucket stddev_known=%d after reopen, want 1", known)
+	}
+}
+
+func TestUpgradeFromV3PreservesRollupStddev(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	path := filepath.Join(t.TempDir(), "v3-stddev.db")
+	s, err := Open(path, ret)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	s.SetClock(func() time.Time { return base })
+	a := testAssignment("legacy-v3", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 4, 4, 1000, 2000, 2000, 3000, 500),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// v3 carried stddev_sum_us but did not have stddev_known.
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN stddev_known`); err != nil {
+			t.Fatalf("drop %s.stddev_known: %v", table, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, ret)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		if sd, valid, known := rollupStddevState(t, s, table, a.SeriesKey, base.Unix()); sd != 500 || valid != 1 || known != 1 {
+			t.Fatalf("%s upgraded v3 bucket stddev=%v valid=%d known=%d, want 500/1/1", table, sd, valid, known)
+		}
+	}
+	s.SetClock(func() time.Time { return base.Add(62 * time.Minute) })
+	res, err := s.QueryPoints(ctx, a.SeriesKey, base, base.Add(5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData || res.Points[0].RTTStddev == nil ||
+		math.Abs(*res.Points[0].RTTStddev-0.5) > 1e-9 {
+		t.Fatalf("v3 rollup stddev after upgrade = %+v, want 0.5", res.Points)
+	}
+
+	s.SetClock(func() time.Time { return base.Add(time.Hour + 2*time.Minute) })
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base.Add(time.Hour), 4, 4, 2000, 3000, 3000, 4000, 800),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sd, valid, known := rollupStddevState(t, s, "rollup_5m", a.SeriesKey, base.Add(time.Hour).Unix()); sd != 800 || valid != 1 || known != 1 {
+		t.Fatalf("new 5m bucket after v3 upgrade: stddev=%v valid=%d known=%d, want 800/1/1", sd, valid, known)
+	}
+	if sd, valid, known := rollupStddevState(t, s, "rollup_1h", a.SeriesKey, base.Add(time.Hour).Unix()); sd != 800 || valid != 1 || known != 1 {
+		t.Fatalf("new 1h bucket after v3 upgrade: stddev=%v valid=%d known=%d, want 800/1/1", sd, valid, known)
+	}
+	s.SetClock(func() time.Time { return base.Add(2*time.Hour + 10*time.Minute) })
+	res, err = s.QueryPoints(ctx, a.SeriesKey, base.Add(time.Hour), base.Add(time.Hour+5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData || res.Points[0].RTTStddev == nil ||
+		math.Abs(*res.Points[0].RTTStddev-0.8) > 1e-9 {
+		t.Fatalf("new 5m bucket stddev after v3 upgrade = %+v, want 0.8", res.Points)
 	}
 }
 
