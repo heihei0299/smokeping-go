@@ -32,10 +32,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 )
 
 const (
@@ -205,12 +208,13 @@ type webhookPayload struct {
 }
 
 type serverConfigParams struct {
-	httpPort   int
-	dataDir    string
-	tcpPort    int
-	udpPort    int
-	closedPort int
-	webhookURL string
+	httpPort       int
+	dataDir        string
+	tcpPort        int
+	udpPort        int
+	closedPort     int
+	webhookURL     string
+	agentPublicKey string
 }
 
 func buildServerConfig(p serverConfigParams) string {
@@ -302,18 +306,20 @@ alerts:
 agents:
   edge-1:
     token: %q
-`, p.httpPort, p.dataDir, p.tcpPort, p.udpPort, p.closedPort, p.webhookURL, webhookSecret, agentToken)
+    public_key: %q
+    host: host-a
+`, p.httpPort, p.dataDir, p.tcpPort, p.udpPort, p.closedPort, p.webhookURL, webhookSecret, agentToken, p.agentPublicKey)
 }
 
-func buildAgentConfig(httpPort int, stateDir string) string {
+func buildAgentConfig(httpPort int, stateDir, keyFile string) string {
 	return fmt.Sprintf(`agent:
   id: edge-1
   server_url: "http://127.0.0.1:%d"
-  token: %q
+  key_file: %q
   state_dir: %q
   poll_interval: 1s
   max_offline: 1h
-`, httpPort, agentToken, stateDir)
+`, httpPort, keyFile, stateDir)
 }
 
 // validateLatestSeries checks the latest stored round for one target. It is
@@ -381,15 +387,24 @@ func TestE2E(t *testing.T) {
 	base := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
 
 	hook := newWebhookSink(t)
+	agentKey, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate agent key: %v", err)
+	}
+	agentKeyFile := filepath.Join(workDir, "agent.key")
+	if err := agentauth.SaveKey(agentKeyFile, agentKey); err != nil {
+		t.Fatalf("save agent key: %v", err)
+	}
 	serverCfg := buildServerConfig(serverConfigParams{
-		httpPort:   httpPort,
-		dataDir:    dataDir,
-		tcpPort:    tcpPort,
-		udpPort:    udpPort,
-		closedPort: closedPort,
-		webhookURL: hook.URL(),
+		httpPort:       httpPort,
+		dataDir:        dataDir,
+		tcpPort:        tcpPort,
+		udpPort:        udpPort,
+		closedPort:     closedPort,
+		webhookURL:     hook.URL(),
+		agentPublicKey: agentauth.EncodePublicKey(agentKey.Public()),
 	})
-	agentCfg := buildAgentConfig(httpPort, agentStateDir)
+	agentCfg := buildAgentConfig(httpPort, agentStateDir, agentKeyFile)
 	serverYAML := filepath.Join(workDir, "server.yaml")
 	agentYAML := filepath.Join(workDir, "agent.yaml")
 	writeFile(t, serverYAML, serverCfg)
@@ -865,6 +880,36 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("invalid agent token: HTTP %d, want 401; body=%s", resp.Status, snippet(resp.Body))
 		}
 		t.Logf("invalid agent token -> 401, body=%s", snippet(resp.Body))
+	})
+
+	t.Run("agent_signed_replay", func(t *testing.T) {
+		body := []byte(`{"protocol":1,"agent_id":"edge-1","results":[]}`)
+		ts := time.Now().Unix()
+		nonce := "e2e-fixed-nonce"
+		canonical := agentauth.Canonical(http.MethodPost, agentauth.SyncPath, edgeAgentID, ts, nonce, body)
+		headers := map[string]string{
+			"Content-Type":            "application/json",
+			agentauth.ProtocolHeader:  agentauth.ProtocolVersion,
+			agentauth.IDHeader:        edgeAgentID,
+			agentauth.TimestampHeader: strconv.FormatInt(ts, 10),
+			agentauth.NonceHeader:     nonce,
+			agentauth.SignatureHeader: agentauth.Sign(agentKey, canonical),
+		}
+		resp, err := doHTTP(client, http.MethodPost, base+"/api/v1/agent/sync", body, headers)
+		if err != nil {
+			t.Fatalf("signed sync: %v", err)
+		}
+		if resp.Status != http.StatusOK {
+			t.Fatalf("signed sync: HTTP %d, want 200; body=%s", resp.Status, snippet(resp.Body))
+		}
+		resp, err = doHTTP(client, http.MethodPost, base+"/api/v1/agent/sync", body, headers)
+		if err != nil {
+			t.Fatalf("replayed signed sync: %v", err)
+		}
+		if resp.Status != http.StatusUnauthorized {
+			t.Fatalf("replayed signed sync: HTTP %d, want 401; body=%s", resp.Status, snippet(resp.Body))
+		}
+		t.Logf("signed sync accepted once, replayed nonce -> 401")
 	})
 
 	t.Run("counters", func(t *testing.T) {

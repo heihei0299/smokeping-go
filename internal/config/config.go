@@ -4,6 +4,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -21,6 +23,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/model"
 )
 
@@ -47,6 +50,7 @@ type serverYAML struct {
 	Workers             *int      `yaml:"workers"`
 	TLSCert             string    `yaml:"tls_cert"`
 	TLSKey              string    `yaml:"tls_key"`
+	TLSClientCA         string    `yaml:"tls_client_ca"`
 	BaseURL             string    `yaml:"base_url"`
 	Fresh               *Duration `yaml:"freshness"`
 	AllowInsecureAgents bool      `yaml:"allow_insecure_agents"`
@@ -117,17 +121,54 @@ type notifierYAML struct {
 }
 
 type agentRegistrationYAML struct {
-	Token string `yaml:"token"`
+	Token      string `yaml:"token"`
+	PublicKey  string `yaml:"public_key"`
+	Host       string `yaml:"host"`
+	Enrollment bool   `yaml:"enrollment"`
 }
 
 type agentClientYAML struct {
-	ID            string    `yaml:"id"`
-	ServerURL     string    `yaml:"server_url"`
-	Token         string    `yaml:"token"`
-	StateDir      string    `yaml:"state_dir"`
-	PollInterval  *Duration `yaml:"poll_interval"`
-	MaxOffline    *Duration `yaml:"max_offline"`
-	AllowInsecure bool      `yaml:"allow_insecure"`
+	ID              string    `yaml:"id"`
+	ServerURL       string    `yaml:"server_url"`
+	Token           string    `yaml:"token"`
+	EnrollmentToken string    `yaml:"enrollment_token"`
+	KeyFile         string    `yaml:"key_file"`
+	StateDir        string    `yaml:"state_dir"`
+	PollInterval    *Duration `yaml:"poll_interval"`
+	MaxOffline      *Duration `yaml:"max_offline"`
+	AllowInsecure   bool      `yaml:"allow_insecure"`
+	AttestationFile string    `yaml:"attestation_file"`
+	ServerPublicKey string    `yaml:"server_public_key"`
+	ClientCert      string    `yaml:"client_cert"`
+	ClientKey       string    `yaml:"client_key"`
+}
+
+type agentAuthAttestationYAML struct {
+	Mode         string `yaml:"mode"`
+	K8sIssuer    string `yaml:"k8s_issuer"`
+	K8sAudience  string `yaml:"k8s_audience"`
+	K8sJWKSURL   string `yaml:"k8s_jwks_url"`
+	K8sJWKSFile  string `yaml:"k8s_jwks_file"`
+	K8sNamespace string `yaml:"k8s_namespace"`
+
+	CloudIssuer   string `yaml:"cloud_issuer"`
+	CloudAudience string `yaml:"cloud_audience"`
+	CloudJWKSURL  string `yaml:"cloud_jwks_url"`
+	CloudJWKSFile string `yaml:"cloud_jwks_file"`
+	CloudSubject  string `yaml:"cloud_subject"`
+
+	TPMAKPublicKeyFile    string   `yaml:"tpm_ak_public_key_file"`
+	TPMExpectedPCRDigests []string `yaml:"tpm_expected_pcr_digests"`
+}
+
+type agentAuthYAML struct {
+	ClockSkew        *Duration                `yaml:"clock_skew"`
+	MaxNoncePerAgent *int                     `yaml:"max_nonce_per_agent"`
+	RevokedHosts     []string                 `yaml:"revoked_hosts"`
+	SigningKeyFile   string                   `yaml:"signing_key_file"`
+	SessionTTL       *Duration                `yaml:"session_ttl"`
+	EnrollmentTTL    *Duration                `yaml:"enrollment_ttl"`
+	Attestation      agentAuthAttestationYAML `yaml:"attestation"`
 }
 
 type rawConfig struct {
@@ -139,6 +180,7 @@ type rawConfig struct {
 	Notifiers    map[string]notifierYAML          `yaml:"notifiers"`
 	Agents       map[string]agentRegistrationYAML `yaml:"agents"`
 	Agent        *agentClientYAML                 `yaml:"agent"`
+	AgentAuth    agentAuthYAML                    `yaml:"agent_auth"`
 	Presentation presentationYAML                 `yaml:"presentation"`
 }
 
@@ -149,6 +191,7 @@ type ServerConfig struct {
 	Workers             int
 	TLSCert             string
 	TLSKey              string
+	TLSClientCA         string
 	BaseURL             string
 	Freshness           time.Duration
 	AllowInsecureAgents bool
@@ -206,17 +249,64 @@ type Notifier struct {
 // AgentRegistration holds the hash of one agent's bearer token.
 type AgentRegistration struct {
 	TokenHash [32]byte
+	// PublicKey enables protocol v2 request-signature authentication. When it
+	// is set the agent's static token is ignored.
+	PublicKey ed25519.PublicKey
+	// Host groups agents that live on the same machine so one revocation can
+	// disable all of them.
+	Host string
+	// Enrollment allows the agent to bind a public key through the one-time
+	// join token flow instead of configuring public_key up front.
+	Enrollment bool
+}
+
+// AgentAuthConfig tunes server-side agent request-signature verification.
+type AgentAuthConfig struct {
+	ClockSkew        time.Duration
+	MaxNoncePerAgent int
+	RevokedHosts     map[string]bool
+	SigningKeyFile   string
+	SessionTTL       time.Duration
+	EnrollmentTTL    time.Duration
+	Attestation      AttestationConfig
+}
+
+// AttestationConfig enables platform proof during enrollment. Mode "" or
+// "none" disables it; "k8s" verifies a projected ServiceAccount JWT, "cloud"
+// verifies an OIDC workload identity token, and "tpm" verifies a TPM2 quote.
+type AttestationConfig struct {
+	Mode         string
+	K8sIssuer    string
+	K8sAudience  string
+	K8sJWKSURL   string
+	K8sJWKSFile  string
+	K8sNamespace string
+
+	CloudIssuer   string
+	CloudAudience string
+	CloudJWKSURL  string
+	CloudJWKSFile string
+	CloudSubject  string
+
+	TPMAKPublicKeyFile    string
+	TPMExpectedPCRDigests []string
 }
 
 // AgentClientConfig configures an outbound agent.
 type AgentClientConfig struct {
-	ID            string
-	ServerURL     string
-	Token         string
-	StateDir      string
-	PollInterval  time.Duration
-	MaxOffline    time.Duration
-	AllowInsecure bool
+	ID              string
+	ServerURL       string
+	Token           string
+	EnrollmentToken string
+	KeyFile         string
+	StateDir        string
+	PollInterval    time.Duration
+	MaxOffline      time.Duration
+	AllowInsecure   bool
+	AttestationFile string
+	ServerPublicKey ed25519.PublicKey
+	ClientCert      string
+	ClientKey       string
 }
 
 // Runtime is an immutable, validated configuration snapshot.
@@ -233,6 +323,7 @@ type Runtime struct {
 	Notifiers    map[string]Notifier
 	Agents       map[string]AgentRegistration
 	AgentClient  *AgentClientConfig
+	AgentAuth    AgentAuthConfig
 }
 
 // Mode selects which top-level runtime is required.
@@ -294,6 +385,13 @@ func Parse(data []byte, source string, mode Mode) (*Runtime, error) {
 		Targets:   []model.TargetSpec{},
 		Notifiers: make(map[string]Notifier),
 		Agents:    make(map[string]AgentRegistration),
+		AgentAuth: AgentAuthConfig{
+			ClockSkew:        5 * time.Minute,
+			MaxNoncePerAgent: 1024,
+			RevokedHosts:     map[string]bool{},
+			SessionTTL:       time.Hour,
+			EnrollmentTTL:    10 * time.Minute,
+		},
 	}
 	var errs []string
 
@@ -308,6 +406,7 @@ func Parse(data []byte, source string, mode Mode) (*Runtime, error) {
 	}
 	compileProbes(raw.Probes, rt, &errs)
 	compileNotifiers(raw.Notifiers, rt, &errs)
+	compileAgentAuth(raw.AgentAuth, rt, &errs)
 	compileAgents(raw.Agents, rt, &errs)
 	if raw.Agent != nil {
 		compileAgentClient(raw.Agent, rt, &errs)
@@ -378,6 +477,7 @@ func compileServer(y serverYAML, rt *Runtime) error {
 		Workers:             64,
 		TLSCert:             y.TLSCert,
 		TLSKey:              y.TLSKey,
+		TLSClientCA:         y.TLSClientCA,
 		BaseURL:             strings.TrimRight(y.BaseURL, "/"),
 		Freshness:           10 * time.Minute,
 		AllowInsecureAgents: y.AllowInsecureAgents,
@@ -893,18 +993,168 @@ func compileAgents(raw map[string]agentRegistrationYAML, rt *Runtime, errs *[]st
 		if !idPattern.MatchString(id) {
 			problems = append(problems, "invalid agent id")
 		}
-		token, err := resolveSecret("agents."+id+".token", a.Token)
-		if err != nil {
-			problems = append(problems, err.Error())
-		} else if err := validateToken(token); err != nil {
-			problems = append(problems, err.Error())
+		var (
+			reg      AgentRegistration
+			hasKey   bool
+			hasToken bool
+		)
+		if strings.TrimSpace(a.PublicKey) != "" {
+			pub, err := agentauth.ParsePublicKey(a.PublicKey)
+			if err != nil {
+				problems = append(problems, "public_key: "+err.Error())
+			} else {
+				reg.PublicKey = pub
+				hasKey = true
+			}
+		}
+		if strings.TrimSpace(a.Token) != "" {
+			token, err := resolveSecret("agents."+id+".token", a.Token)
+			if err != nil {
+				problems = append(problems, err.Error())
+			} else if err := validateToken(token); err != nil {
+				problems = append(problems, err.Error())
+			} else {
+				reg.TokenHash = sha256.Sum256([]byte(token))
+				hasToken = true
+			}
+		}
+		if !hasKey && !hasToken && !a.Enrollment {
+			problems = append(problems, "token, public_key, or enrollment is required")
+		}
+		reg.Enrollment = a.Enrollment
+		if a.Host != "" {
+			if !idPattern.MatchString(a.Host) {
+				problems = append(problems, "host must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+			} else {
+				reg.Host = a.Host
+			}
 		}
 		if len(problems) > 0 {
 			*errs = append(*errs, fmt.Sprintf("agents.%s: %s", id, strings.Join(problems, ", ")))
 			continue
 		}
-		rt.Agents[id] = AgentRegistration{TokenHash: sha256.Sum256([]byte(token))}
+		rt.Agents[id] = reg
 	}
+}
+
+func compileAgentAuth(y agentAuthYAML, rt *Runtime, errs *[]string) {
+	a := rt.AgentAuth
+	if y.ClockSkew != nil {
+		a.ClockSkew = time.Duration(*y.ClockSkew)
+	}
+	if a.ClockSkew < 10*time.Second || a.ClockSkew > 15*time.Minute {
+		*errs = append(*errs, "agent_auth.clock_skew: must be between 10s and 15m")
+	}
+	if y.MaxNoncePerAgent != nil {
+		a.MaxNoncePerAgent = *y.MaxNoncePerAgent
+	}
+	if a.MaxNoncePerAgent < 16 || a.MaxNoncePerAgent > 65536 {
+		*errs = append(*errs, "agent_auth.max_nonce_per_agent: must be between 16 and 65536")
+	}
+	for _, host := range y.RevokedHosts {
+		if !idPattern.MatchString(host) {
+			*errs = append(*errs, fmt.Sprintf("agent_auth.revoked_hosts: invalid host %q", host))
+			continue
+		}
+		a.RevokedHosts[host] = true
+	}
+	a.SigningKeyFile = y.SigningKeyFile
+	if a.SigningKeyFile == "" {
+		a.SigningKeyFile = filepath.Join(rt.Server.DataDir, "agent-auth.key")
+	} else if !filepath.IsAbs(a.SigningKeyFile) {
+		*errs = append(*errs, "agent_auth.signing_key_file must be an absolute path")
+	}
+	if y.SessionTTL != nil {
+		a.SessionTTL = time.Duration(*y.SessionTTL)
+	}
+	if a.SessionTTL < time.Minute || a.SessionTTL > 7*24*time.Hour {
+		*errs = append(*errs, "agent_auth.session_ttl: must be between 1m and 168h")
+	}
+	if y.EnrollmentTTL != nil {
+		a.EnrollmentTTL = time.Duration(*y.EnrollmentTTL)
+	}
+	if a.EnrollmentTTL < time.Minute || a.EnrollmentTTL > 24*time.Hour {
+		*errs = append(*errs, "agent_auth.enrollment_ttl: must be between 1m and 24h")
+	}
+	att := y.Attestation
+	switch att.Mode {
+	case "", "none":
+		a.Attestation = AttestationConfig{}
+	case "k8s":
+		cfg := AttestationConfig{
+			Mode: "k8s", K8sIssuer: att.K8sIssuer, K8sAudience: att.K8sAudience,
+			K8sJWKSURL: att.K8sJWKSURL, K8sJWKSFile: att.K8sJWKSFile,
+			K8sNamespace: att.K8sNamespace,
+		}
+		if cfg.K8sIssuer == "" {
+			*errs = append(*errs, "agent_auth.attestation.k8s_issuer is required for mode k8s")
+		}
+		if cfg.K8sAudience == "" {
+			*errs = append(*errs, "agent_auth.attestation.k8s_audience is required for mode k8s")
+		}
+		if !idPattern.MatchString(cfg.K8sNamespace) {
+			*errs = append(*errs, "agent_auth.attestation.k8s_namespace: must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+		}
+		if (cfg.K8sJWKSURL == "") == (cfg.K8sJWKSFile == "") {
+			*errs = append(*errs, "agent_auth.attestation: set exactly one of k8s_jwks_url or k8s_jwks_file")
+		}
+		if cfg.K8sJWKSURL != "" {
+			if _, err := parseHTTPURL(cfg.K8sJWKSURL); err != nil {
+				*errs = append(*errs, "agent_auth.attestation.k8s_jwks_url: "+err.Error())
+			}
+		}
+		if cfg.K8sJWKSFile != "" && !filepath.IsAbs(cfg.K8sJWKSFile) {
+			*errs = append(*errs, "agent_auth.attestation.k8s_jwks_file must be an absolute path")
+		}
+		a.Attestation = cfg
+	case "cloud":
+		cfg := AttestationConfig{
+			Mode: "cloud", CloudIssuer: att.CloudIssuer, CloudAudience: att.CloudAudience,
+			CloudJWKSURL: att.CloudJWKSURL, CloudJWKSFile: att.CloudJWKSFile, CloudSubject: att.CloudSubject,
+		}
+		if cfg.CloudIssuer == "" {
+			*errs = append(*errs, "agent_auth.attestation.cloud_issuer is required for mode cloud")
+		}
+		if cfg.CloudAudience == "" {
+			*errs = append(*errs, "agent_auth.attestation.cloud_audience is required for mode cloud")
+		}
+		if !strings.Contains(cfg.CloudSubject, "{agent_id}") {
+			*errs = append(*errs, "agent_auth.attestation.cloud_subject is required for mode cloud and must contain {agent_id}")
+		}
+		if (cfg.CloudJWKSURL == "") == (cfg.CloudJWKSFile == "") {
+			*errs = append(*errs, "agent_auth.attestation: set exactly one of cloud_jwks_url or cloud_jwks_file")
+		}
+		if cfg.CloudJWKSURL != "" {
+			if _, err := parseHTTPURL(cfg.CloudJWKSURL); err != nil {
+				*errs = append(*errs, "agent_auth.attestation.cloud_jwks_url: "+err.Error())
+			}
+		}
+		if cfg.CloudJWKSFile != "" && !filepath.IsAbs(cfg.CloudJWKSFile) {
+			*errs = append(*errs, "agent_auth.attestation.cloud_jwks_file must be an absolute path")
+		}
+		a.Attestation = cfg
+	case "tpm":
+		cfg := AttestationConfig{
+			Mode: "tpm", TPMAKPublicKeyFile: att.TPMAKPublicKeyFile,
+			TPMExpectedPCRDigests: att.TPMExpectedPCRDigests,
+		}
+		if cfg.TPMAKPublicKeyFile == "" || !filepath.IsAbs(cfg.TPMAKPublicKeyFile) {
+			*errs = append(*errs, "agent_auth.attestation.tpm_ak_public_key_file must be an absolute path")
+		}
+		if len(cfg.TPMExpectedPCRDigests) == 0 {
+			*errs = append(*errs, "agent_auth.attestation.tpm_expected_pcr_digests: at least one digest is required for mode tpm")
+		}
+		for i, digest := range cfg.TPMExpectedPCRDigests {
+			raw, err := hex.DecodeString(digest)
+			if err != nil || len(raw) != 32 {
+				*errs = append(*errs, fmt.Sprintf("agent_auth.attestation.tpm_expected_pcr_digests[%d]: must be 64 hex characters", i))
+			}
+		}
+		a.Attestation = cfg
+	default:
+		*errs = append(*errs, fmt.Sprintf("agent_auth.attestation.mode: unsupported mode %q", att.Mode))
+	}
+	rt.AgentAuth = a
 }
 
 func compileAgentClient(y *agentClientYAML, rt *Runtime, errs *[]string) {
@@ -929,14 +1179,60 @@ func compileAgentClient(y *agentClientYAML, rt *Runtime, errs *[]string) {
 			add("server_url: plain HTTP is only allowed for loopback servers unless allow_insecure is true")
 		}
 	}
-	c.Token, err = resolveSecret("agent.token", y.Token)
-	if err != nil {
-		add("token: %v", err)
-	} else if err := validateToken(c.Token); err != nil {
-		add("%v", err)
+	if strings.TrimSpace(y.Token) != "" {
+		c.Token, err = resolveSecret("agent.token", y.Token)
+		if err != nil {
+			add("token: %v", err)
+		} else if err := validateToken(c.Token); err != nil {
+			add("%v", err)
+		}
+	}
+	if strings.TrimSpace(y.EnrollmentToken) != "" {
+		c.EnrollmentToken, err = resolveSecret("agent.enrollment_token", y.EnrollmentToken)
+		if err != nil {
+			add("enrollment_token: %v", err)
+		} else if err := validateToken(c.EnrollmentToken); err != nil {
+			add("enrollment_token: %v", err)
+		}
+	}
+	if y.AttestationFile != "" {
+		if !filepath.IsAbs(y.AttestationFile) {
+			add("attestation_file must be an absolute path")
+		} else {
+			c.AttestationFile = y.AttestationFile
+		}
+	}
+	if strings.TrimSpace(y.ServerPublicKey) != "" {
+		pub, err := agentauth.ParsePublicKey(y.ServerPublicKey)
+		if err != nil {
+			add("server_public_key: %v", err)
+		} else {
+			c.ServerPublicKey = pub
+		}
+	}
+	if (y.ClientCert == "") != (y.ClientKey == "") {
+		add("client_cert and client_key must be set together")
+	}
+	if y.ClientCert != "" {
+		if !filepath.IsAbs(y.ClientCert) || !filepath.IsAbs(y.ClientKey) {
+			add("client_cert and client_key must be absolute paths")
+		} else {
+			c.ClientCert, c.ClientKey = y.ClientCert, y.ClientKey
+		}
+	}
+	if strings.TrimSpace(y.KeyFile) != "" {
+		c.KeyFile = y.KeyFile
 	}
 	if c.StateDir == "" {
 		add("state_dir is required")
+	}
+	// Agents that only configure a token keep using the legacy bearer
+	// protocol; key_file is generated by default only when no token is set.
+	if c.KeyFile == "" && c.Token == "" && c.StateDir != "" {
+		c.KeyFile = filepath.Join(c.StateDir, "agent.key")
+	}
+	if c.KeyFile != "" && !filepath.IsAbs(c.KeyFile) {
+		add("key_file must be an absolute path")
 	}
 	if y.PollInterval != nil {
 		c.PollInterval = time.Duration(*y.PollInterval)
@@ -1097,5 +1393,7 @@ func ReloadSafe(old, new *Runtime) bool {
 		old.Server.Workers == new.Server.Workers &&
 		old.Server.TLSCert == new.Server.TLSCert &&
 		old.Server.TLSKey == new.Server.TLSKey &&
+		old.Server.TLSClientCA == new.Server.TLSClientCA &&
+		old.AgentAuth.SigningKeyFile == new.AgentAuth.SigningKeyFile &&
 		old.Storage == new.Storage
 }

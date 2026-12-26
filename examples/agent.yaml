@@ -1,9 +1,19 @@
-# Outbound remote probe agent. The matching agent id and token must also be
-# configured on the central server under "agents:".
+# Outbound remote probe agent. Run `smokeping agent keygen --config examples/agent.yaml`
+# once to create the key, then register the printed public_key under "agents:" on
+# the central server.
+# Alternative: enable `enrollment: true` for the agent on the server, mint a
+# one-time token with `smokeping agent join-token --config SERVER_CONFIG --agent edge-1`,
+# and set enrollment_token below; the agent then enrolls its own key and renews
+# short-lived sessions automatically.
 agent:
   id: edge-1
   server_url: "https://monitor.example.com"
-  token: "${SMOKEPING_AGENT_TOKEN}"
+  key_file: "/var/lib/smokeping-agent/agent.key"
   state_dir: "/var/lib/smokeping-agent"
   poll_interval: 30s
   max_offline: 24h
+  # enrollment_token: "${SMOKEPING_AGENT_JOIN_TOKEN}"
+  # server_public_key: "BASE64_ED25519_SERVER_PUBLIC_KEY"
+  # attestation_file: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+  # client_cert: "/etc/smokeping/agent.crt"
+  # client_key: "/etc/smokeping/agent.key"

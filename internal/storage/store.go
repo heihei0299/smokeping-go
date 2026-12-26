@@ -187,6 +187,23 @@ CREATE INDEX IF NOT EXISTS alert_pending_due_idx ON alert_pending(next_attempt_a
 
 -- Supports bounded orphan cleanup and range-scoped deletion by scheduled_at.
 CREATE INDEX IF NOT EXISTS alert_pending_scheduled_idx ON alert_pending(scheduled_at, series_id);
+
+CREATE TABLE IF NOT EXISTS agent_credentials (
+	agent_id TEXT PRIMARY KEY,
+	public_key BLOB NOT NULL,
+	host TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	session_expires_at INTEGER NOT NULL DEFAULT 0,
+	enrolled_at INTEGER NOT NULL,
+	revoked_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_join_tokens (
+	token_hash BLOB PRIMARY KEY,
+	agent_id TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	used_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
 `
 
 // Open creates the database, applies the schema, and loads the series cache.

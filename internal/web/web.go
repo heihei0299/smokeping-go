@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/storage"
@@ -40,6 +41,10 @@ type Counters struct {
 	ProbeInfrastructure    uint64
 	AgentSyncRequests      uint64
 	AgentResultsRejected   uint64
+	AgentAuthSuccess       uint64
+	AgentAuthFailures      uint64
+	AgentEnrollments       uint64
+	AgentRenewals          uint64
 	NotificationsDelivered uint64
 	NotificationsFailed    uint64
 }
@@ -63,6 +68,11 @@ type Deps struct {
 	Stats     func() Stats
 	Version   string
 	Logger    *slog.Logger
+	// AgentSigner signs session credentials and assignment responses. Nil
+	// disables the enrollment/renewal endpoints and response signatures.
+	AgentSigner *agentauth.Key
+	// RecordAgentAuth receives one event per agent authentication decision.
+	RecordAgentAuth func(AgentAuditEvent)
 }
 
 // Server implements the HTTP routes.
@@ -91,6 +101,13 @@ type Server struct {
 	authMu     sync.Mutex
 	authRT     *config.Runtime
 	authTokens []agentTokenEntry
+	nonceRT    *config.Runtime
+	nonceCache *agentauth.NonceCache
+
+	attestMu       sync.Mutex
+	attestRT       *config.Runtime
+	attestVerifier agentauth.AttestationVerifier
+	attestErr      error
 
 	viewsMu     sync.Mutex
 	viewsFlight *viewsCall
@@ -367,6 +384,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/notifications", s.handleAPINotifications)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleAPIStatus)
 	s.mux.HandleFunc("POST /api/v1/agent/sync", s.handleAgentSync)
+	s.mux.HandleFunc("POST /api/v1/agent/enroll", s.handleAgentEnroll)
+	s.mux.HandleFunc("POST /api/v1/agent/renew", s.handleAgentRenew)
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /readyz", s.handleReady)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)

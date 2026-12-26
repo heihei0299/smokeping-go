@@ -8,9 +8,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 )
 
@@ -39,6 +41,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	requestID := newAgentRequestID(w, r)
 	if !agentTransportAllowed(r, rt) {
 		writeAPIError(w, http.StatusForbidden, "agent API requires HTTPS or an explicit server.allow_insecure_agents setting")
 		return
@@ -63,37 +66,72 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	agentID, ok := s.authenticateAgent(rt, r.Header.Get("Authorization"))
+	proto, protoOK := agentProtocolVersion(r)
+	if !protoOK {
+		writeAPIError(w, http.StatusBadRequest, "unsupported agent protocol")
+		return
+	}
+	signed := proto == agentauth.ProtocolVersion
+	var (
+		agentID    string
+		body       []byte
+		authIdent  agentIdentity
+		authReason string
+	)
+	if signed {
+		// The signature covers the body, so it must be read before the
+		// request can be authenticated.
+		raw, readErr := readSyncRequestBody(w, r)
+		if readErr != nil {
+			writeSyncDecodeError(w, readErr)
+			return
+		}
+		body = raw
+		authIdent, ok, authReason = s.authenticateAgentV2(r.Context(), rt, r, body, agentauth.SyncPath, time.Now(), true)
+		agentID = authIdent.ID
+	} else {
+		agentID, ok = s.authenticateAgent(rt, r.Header.Get("Authorization"))
+		authIdent = agentIdentity{ID: agentID}
+		if !ok {
+			authReason = "invalid bearer token"
+		}
+	}
 	if !ok {
+		s.auditAgentAuth("sync", "unauthorized", authIdent, agentID, requestID, authReason)
 		if perIPBackoff {
 			if delay := s.authFailures.fail(ipKey); delay > 0 {
 				w.Header().Set("Retry-After", retryAfterSeconds(delay))
 			}
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="smokeping-agent"`)
-		writeAPIError(w, http.StatusUnauthorized, "invalid agent token")
+		if signed {
+			w.Header().Set(agentauth.TimeHintHeader, strconv.FormatInt(time.Now().Unix(), 10))
+			writeAPIError(w, http.StatusUnauthorized, "invalid agent signature")
+		} else {
+			writeAPIError(w, http.StatusUnauthorized, "invalid agent token")
+		}
 		return
 	}
 	if perIPBackoff {
 		s.authFailures.success(ipKey)
 	}
+	s.auditAgentAuth("sync", "ok", authIdent, agentID, requestID, "")
 	if allowed, wait := s.agentIDLimit.allow("agent:" + agentID); !allowed {
 		w.Header().Set("Retry-After", retryAfterSeconds(wait))
 		writeAPIError(w, http.StatusTooManyRequests, "too many requests")
 		return
 	}
-	req, err := decodeSyncRequest(w, r)
+	var (
+		req agentproto.SyncRequest
+		err error
+	)
+	if signed {
+		req, err = decodeSyncBody(r, body)
+	} else {
+		req, err = decodeSyncRequest(w, r)
+	}
 	if err != nil {
-		switch {
-		case errors.Is(err, errSyncBodyTooLarge):
-			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body is too large")
-		case errors.Is(err, errTooManySyncResults):
-			writeAPIError(w, http.StatusRequestEntityTooLarge, "too many results in one sync")
-		case errors.Is(err, errUnsupportedContentType):
-			writeAPIError(w, http.StatusBadRequest, "Content-Type must be application/json")
-		default:
-			writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
-		}
+		writeSyncDecodeError(w, err)
 		return
 	}
 	if req.Protocol != agentproto.ProtocolVersion {
@@ -145,10 +183,19 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	resp.Protocol = agentproto.ProtocolVersion
 	resp.ServerReceivedAt = receivedAt
 	resp.ConfigVersion = rt.Version
+	if signer := s.agentSigner(); signer != nil {
+		sig, err := agentauth.SignAssignments(signer, agentID, resp.ConfigVersion, resp.Config)
+		if err != nil {
+			s.deps.Logger.Error("sign agent assignments", "agent", agentID, "err", err)
+			writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
+			return
+		}
+		resp.AssignmentsSignature = sig
+	}
 	// Encode the full response (including a large assignment list) before
 	// sampling the send timestamp. Serialization time must not bias the
 	// four-timestamp clock estimate reported to the agent.
-	body, err := s.encodeAgentSync(resp)
+	respBody, err := s.encodeAgentSync(resp)
 	if err != nil {
 		s.deps.Logger.Error("encode agent sync", "agent", agentID, "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
@@ -157,7 +204,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	// ServerSentAt is sampled after serialization and immediately before the
 	// response headers are written. Network/socket flush time after this
 	// sample is not modeled and is a known residual in the NTP offset estimate.
-	body, err = s.stampAgentSync(body, time.Now().UTC())
+	respBody, err = s.stampAgentSync(respBody, time.Now().UTC())
 	if err != nil {
 		s.deps.Logger.Error("stamp agent sync", "agent", agentID, "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to process agent sync")
@@ -165,7 +212,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(respBody)
 }
 
 func (s *Server) encodeAgentSync(resp agentproto.SyncResponse) ([]byte, error) {
@@ -245,22 +292,52 @@ func stampAgentSyncTimes(body []byte, sentAt time.Time) ([]byte, error) {
 	return out, nil
 }
 
-// decodeSyncRequest bounds the body, requires JSON, and counts the results
-// array before unmarshalling individual rounds. Error text is deliberately
-// fixed so Go decoder internals are never reflected to clients.
-func decodeSyncRequest(w http.ResponseWriter, r *http.Request) (agentproto.SyncRequest, error) {
-	var req agentproto.SyncRequest
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || !strings.EqualFold(media, "application/json") {
-		return req, errUnsupportedContentType
+// writeSyncDecodeError maps a sync request decoding failure to its response.
+func writeSyncDecodeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errSyncBodyTooLarge):
+		writeAPIError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+	case errors.Is(err, errTooManySyncResults):
+		writeAPIError(w, http.StatusRequestEntityTooLarge, "too many results in one sync")
+	case errors.Is(err, errUnsupportedContentType):
+		writeAPIError(w, http.StatusBadRequest, "Content-Type must be application/json")
+	default:
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
 	}
+}
+
+// readSyncRequestBody bounds and reads the complete sync body. Signed
+// requests need the raw bytes to verify the signature before decoding.
+func readSyncRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, agentproto.MaxBodyBytes))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			return req, errSyncBodyTooLarge
+			return nil, errSyncBodyTooLarge
 		}
-		return req, errInvalidJSONRequest
+		return nil, errInvalidJSONRequest
+	}
+	return body, nil
+}
+
+// decodeSyncRequest bounds the body, requires JSON, and counts the results
+// array before unmarshalling individual rounds. Error text is deliberately
+// fixed so Go decoder internals are never reflected to clients.
+func decodeSyncRequest(w http.ResponseWriter, r *http.Request) (agentproto.SyncRequest, error) {
+	body, err := readSyncRequestBody(w, r)
+	if err != nil {
+		return agentproto.SyncRequest{}, err
+	}
+	return decodeSyncBody(r, body)
+}
+
+// decodeSyncBody requires JSON and counts the results array before
+// unmarshalling individual rounds.
+func decodeSyncBody(r *http.Request, body []byte) (agentproto.SyncRequest, error) {
+	var req agentproto.SyncRequest
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(media, "application/json") {
+		return req, errUnsupportedContentType
 	}
 	var env struct {
 		Protocol int             `json:"protocol"`

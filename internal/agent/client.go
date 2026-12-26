@@ -6,6 +6,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
@@ -44,12 +46,19 @@ type Client struct {
 	version string
 	logger  *slog.Logger
 	spool   *spool
+	key     *agentauth.Key
 	http    *http.Client
 	sched   scheduleRunner
 
 	offsetNS          atomic.Int64
 	offsetInitialized atomic.Bool
 	legacyClockLogged atomic.Bool
+	unsignedWarn      atomic.Bool
+
+	session       string
+	sessionExpiry time.Time
+	sessionTTL    time.Duration
+	serverPub     ed25519.PublicKey
 
 	assigned       []model.Assignment
 	realignPending bool
@@ -80,10 +89,19 @@ func New(rt *config.Runtime, version string, logger *slog.Logger) (*Client, erro
 	if err != nil {
 		return nil, err
 	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.AllowInsecure} //nolint:gosec // explicitly configured per agent
+	if cfg.ClientCert != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.ClientCert, cfg.ClientKey)
+		if err != nil {
+			sp.Close()
+			return nil, fmt.Errorf("agent: load client certificate: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.AllowInsecure}, //nolint:gosec // explicitly configured per agent
+		TLSClientConfig:       tlsCfg,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
@@ -96,6 +114,20 @@ func New(rt *config.Runtime, version string, logger *slog.Logger) (*Client, erro
 		logger:  logger,
 		spool:   sp,
 		http:    &http.Client{Transport: tr},
+	}
+	if cfg.KeyFile != "" {
+		key, created, err := agentauth.LoadOrCreateKey(cfg.KeyFile)
+		if err != nil {
+			sp.Close()
+			return nil, err
+		}
+		c.key = key
+		if created {
+			logger.Info("agent: generated new signing key; register its public key on the server",
+				"agent", cfg.ID, "key_file", cfg.KeyFile,
+				"public_key", agentauth.EncodePublicKey(key.Public()))
+		}
+		c.loadAuthState()
 	}
 	workers := 16
 	if rt.Server.Workers > 0 && rt.Server.Workers < workers {
@@ -245,51 +277,75 @@ func (c *Client) postSyncTimed(ctx context.Context, req agentproto.SyncRequest) 
 	if err != nil {
 		return resp, started, finished, fmt.Errorf("agent: encode sync: %w", err)
 	}
-	url := strings.TrimRight(c.cfg.ServerURL, "/") + "/api/v1/agent/sync"
+	c.ensureSession(ctx)
+	for attempt := 0; attempt < 2; attempt++ {
+		var status int
+		resp, started, finished, status, err = c.doSyncOnce(ctx, body)
+		if status == http.StatusUnauthorized && attempt == 0 && c.key != nil && c.recoverSession(ctx) {
+			continue
+		}
+		if err != nil {
+			return resp, started, finished, err
+		}
+		return resp, started, finished, nil
+	}
+	return resp, started, finished, errors.New("agent: sync unauthorized")
+}
+
+func (c *Client) doSyncOnce(ctx context.Context, body []byte) (agentproto.SyncResponse, time.Time, time.Time, int, error) {
+	var resp agentproto.SyncResponse
+	started, finished := time.Time{}, time.Time{}
+	url := strings.TrimRight(c.cfg.ServerURL, "/") + agentauth.SyncPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return resp, started, finished, fmt.Errorf("agent: build sync request: %w", err)
+		return resp, started, finished, 0, fmt.Errorf("agent: build sync request: %w", err)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-	httpReq.Header.Set("User-Agent", "smokeping-go-agent/"+c.version)
-	ctx, cancel := context.WithTimeout(ctx, syncRequestTimeout)
+	if err := c.setRequestHeaders(httpReq, agentauth.SyncPath, body); err != nil {
+		return resp, started, finished, 0, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, syncRequestTimeout)
 	defer cancel()
-	httpReq = httpReq.WithContext(ctx)
+	httpReq = httpReq.WithContext(rctx)
 	// Time only the network round trip; body encoding/decoding must not bias
 	// the clock offset estimate.
 	started = time.Now()
 	res, err := c.http.Do(httpReq)
 	finished = time.Now()
 	if err != nil {
-		return resp, started, finished, fmt.Errorf("agent: sync request: %w", err)
+		return resp, started, finished, 0, fmt.Errorf("agent: sync request: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
-		return resp, started, finished, fmt.Errorf("agent: sync returned HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(msg)))
+		return resp, started, finished, res.StatusCode, fmt.Errorf("agent: sync returned HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	limited := io.LimitReader(res.Body, maxResponseBytes+1)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
-		return resp, started, finished, fmt.Errorf("agent: read sync response: %w", err)
+		return resp, started, finished, res.StatusCode, fmt.Errorf("agent: read sync response: %w", err)
 	}
 	if len(raw) > maxResponseBytes {
-		return resp, started, finished, errors.New("agent: sync response is too large")
+		return resp, started, finished, res.StatusCode, errors.New("agent: sync response is too large")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := dec.Decode(&resp); err != nil {
-		return resp, started, finished, fmt.Errorf("agent: decode sync response: %w", err)
+		return resp, started, finished, res.StatusCode, fmt.Errorf("agent: decode sync response: %w", err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		return resp, started, finished, errors.New("agent: sync response contains extra JSON documents")
+		return resp, started, finished, res.StatusCode, errors.New("agent: sync response contains extra JSON documents")
 	}
 	if resp.Protocol != agentproto.ProtocolVersion {
-		return resp, started, finished, fmt.Errorf("agent: unsupported server protocol %d", resp.Protocol)
+		return resp, started, finished, res.StatusCode, fmt.Errorf("agent: unsupported server protocol %d", resp.Protocol)
 	}
-	return resp, started, finished, nil
+	if len(c.serverPub) == ed25519.PublicKeySize {
+		if !agentauth.VerifyAssignments(c.serverPub, c.cfg.ID, resp.ConfigVersion, resp.Config, resp.AssignmentsSignature) {
+			return resp, started, finished, res.StatusCode, errors.New("agent: assignment signature verification failed")
+		}
+	} else if c.unsignedWarn.CompareAndSwap(false, true) {
+		c.logger.Warn("agent: server public key is not configured; assignment responses are not verified", "agent", c.cfg.ID)
+	}
+	return resp, started, finished, res.StatusCode, nil
 }
 
 func (c *Client) applyAssignments(ctx context.Context, incoming []model.Assignment) error {

@@ -6,16 +6,19 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 	"github.com/heihei0299/smokeping-go/internal/alert"
 	"github.com/heihei0299/smokeping-go/internal/config"
@@ -66,6 +69,12 @@ type App struct {
 	probeInfrastructure  atomic.Uint64
 	agentSyncRequests    atomic.Uint64
 	agentResultsRejected atomic.Uint64
+	agentAuthSuccess     atomic.Uint64
+	agentAuthFailures    atomic.Uint64
+	agentEnrollments     atomic.Uint64
+	agentRenewals        atomic.Uint64
+
+	agentSigner *agentauth.Key
 }
 
 // alertEvaluator is the alert engine surface used by the server. It is an
@@ -140,6 +149,9 @@ func New(cfgPath string, rt *config.Runtime, version string, logger *slog.Logger
 	if err := ValidateRuntime(rt, true); err != nil {
 		return nil, fmt.Errorf("server: %w", err)
 	}
+	if rt.Server.TLSClientCA != "" && rt.Server.TLSCert == "" {
+		return nil, errors.New("server: tls_client_ca requires tls_cert and tls_key")
+	}
 	dbPath := filepath.Join(rt.Server.DataDir, "smokeping.db")
 	store, err := storage.Open(dbPath, storage.Retention{
 		Raw:      rt.Storage.Raw,
@@ -161,14 +173,26 @@ func New(cfgPath string, rt *config.Runtime, version string, logger *slog.Logger
 		return nil, fmt.Errorf("server: prune alert state: %w", err)
 	}
 	resolver := resolve.New(60 * time.Second)
+	signer, created, err := agentauth.LoadOrCreateKey(rt.AgentAuth.SigningKeyFile)
+	if err != nil {
+		store.Close()
+		return nil, fmt.Errorf("server: load agent signing key: %w", err)
+	}
+	if created {
+		logger.Info("server: generated agent signing key",
+			"file", rt.AgentAuth.SigningKeyFile,
+			"public_key", agentauth.EncodePublicKey(signer.Public()),
+			"fingerprint", agentauth.Fingerprint(signer.Public()))
+	}
 	app := &App{
-		cfgPath:   cfgPath,
-		version:   version,
-		logger:    logger,
-		store:     store,
-		resolver:  resolver,
-		startedAt: time.Now().UTC(),
-		now:       func() time.Time { return time.Now().UTC() },
+		cfgPath:     cfgPath,
+		version:     version,
+		logger:      logger,
+		store:       store,
+		resolver:    resolver,
+		startedAt:   time.Now().UTC(),
+		now:         func() time.Time { return time.Now().UTC() },
+		agentSigner: signer,
 	}
 	app.rt.Store(rt)
 	app.alerts = alert.New(store, logger)
@@ -239,13 +263,44 @@ func (a *App) Close() error {
 // Handler builds the complete HTTP handler (UI, API, health, agent sync).
 func (a *App) Handler() http.Handler {
 	return web.New(web.Deps{
-		Store:     a.store,
-		Config:    a.currentRuntime,
-		SyncAgent: a.SyncAgent,
-		Stats:     a.Stats,
-		Version:   a.version,
-		Logger:    a.logger,
+		Store:           a.store,
+		Config:          a.currentRuntime,
+		SyncAgent:       a.SyncAgent,
+		Stats:           a.Stats,
+		Version:         a.version,
+		Logger:          a.logger,
+		AgentSigner:     a.agentSigner,
+		RecordAgentAuth: a.RecordAgentAuth,
 	})
+}
+
+// RecordAgentAuth logs one agent authentication decision with identity,
+// key fingerprint, host, and request id, and updates its metric.
+func (a *App) RecordAgentAuth(ev web.AgentAuditEvent) {
+	attrs := []any{
+		"operation", ev.Operation, "outcome", ev.Outcome,
+		"agent", ev.AgentID, "host", ev.Host,
+		"key_fingerprint", ev.KeyFingerprint, "request_id", ev.RequestID,
+	}
+	switch ev.Outcome {
+	case "ok":
+		a.agentAuthSuccess.Add(1)
+		switch ev.Operation {
+		case "enroll":
+			a.agentEnrollments.Add(1)
+		case "renew":
+			a.agentRenewals.Add(1)
+		}
+		if ev.Operation == "sync" {
+			a.logger.Debug("agent auth", attrs...)
+		} else {
+			a.logger.Info("agent auth", attrs...)
+		}
+	default:
+		a.agentAuthFailures.Add(1)
+		attrs = append(attrs, "reason", ev.Reason)
+		a.logger.Warn("agent auth rejected", attrs...)
+	}
 }
 
 // Stats returns process counters for health/status/metrics endpoints.
@@ -266,6 +321,10 @@ func (a *App) Stats() web.Stats {
 			ProbeInfrastructure:    a.probeInfrastructure.Load(),
 			AgentSyncRequests:      a.agentSyncRequests.Load(),
 			AgentResultsRejected:   a.agentResultsRejected.Load(),
+			AgentAuthSuccess:       a.agentAuthSuccess.Load(),
+			AgentAuthFailures:      a.agentAuthFailures.Load(),
+			AgentEnrollments:       a.agentEnrollments.Load(),
+			AgentRenewals:          a.agentRenewals.Load(),
 			NotificationsDelivered: delivered,
 			NotificationsFailed:    failed,
 		},
@@ -297,10 +356,29 @@ func (a *App) Run(ctx context.Context) error {
 			a.Close()
 			return fmt.Errorf("server: load TLS certificate: %w", err)
 		}
-		srv.TLSConfig = &tls.Config{
+		tlsCfg := &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS12,
 		}
+		if rt.Server.TLSClientCA != "" {
+			pem, err := os.ReadFile(rt.Server.TLSClientCA)
+			if err != nil {
+				ln.Close()
+				a.Close()
+				return fmt.Errorf("server: read TLS client CA: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pem) {
+				ln.Close()
+				a.Close()
+				return errors.New("server: TLS client CA file contains no certificates")
+			}
+			// Client certificates are optional at the TLS layer so the web UI
+			// still works; the agent API requires a verified chain itself.
+			tlsCfg.ClientCAs = pool
+			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+		srv.TLSConfig = tlsCfg
 	}
 	useTLS := srv.TLSConfig != nil
 

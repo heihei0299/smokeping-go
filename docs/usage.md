@@ -107,11 +107,11 @@ kill -HUP "$(pidof smokeping)"
 
 ## 分布式 agent
 
-中心节点在 `agents` 中注册 agent ID 和 bearer token，再用目标的 `agent` 字段把目标分配给该节点。agent 使用独立配置运行 `smokeping agent --config PATH`，主动轮询 `POST /api/v1/agent/sync`，不需要开放入站端口。
+中心节点在 `agents` 中注册 agent ID 及其认证方式（`public_key` 请求签名、`enrollment: true` 一次性登记，或旧版 bearer `token`），再用目标的 `agent` 字段把目标分配给该节点。agent 使用独立配置运行 `smokeping agent --config PATH`，主动轮询 `POST /api/v1/agent/sync`，不需要开放入站端口。
 
 agent 只接收分配给自己的 assignment，按本地调度执行探测；完成的轮次先写入本地 SQLite spool（默认最多保留最新 10000 条），服务端返回有效同步响应后才删除。服务端按 `(series_key, scheduled_at)` 去重，重复上传不会重复存储。agent 使用同步响应中的服务端接收时间和发送时间进行 NTP 风格时钟校准；小幅偏差平滑处理，大幅偏差会重新对齐调度。
 
-同步协议版本为 1。`pings_us`（逐样本 RTT）和 `resolved_set`（该轮所有可用解析地址的规范集合）是可选字段，但服务端严格解码未知 JSON 字段。升级时必须先升级中心服务端，再升级 agent：旧服务端会拒绝带新字段的 agent 请求。旧 agent 仍可工作，但缺少 `resolved_set` 时 uptime 只能按单个 `resolved_addr` 的变化判断，多地址轮转时可能误判地址变化。
+同步协议版本为 1；请求认证协议 v2 使用每个 agent 独立的 Ed25519 密钥对请求签名，并带时间戳与一次性 nonce 防重放。启用 `enrollment: true` 的 agent 用 `smokeping agent join-token` 签发的一次性 token 调用 `/api/v1/agent/enroll` 登记公钥，之后携带短时 `X-Agent-Session` 并在到期前调用 `/api/v1/agent/renew`；同步响应可用中心签名公钥校验 `assignments_signature`。详见 [配置参考](configuration.md#agents-与-agent)。`pings_us`（逐样本 RTT）和 `resolved_set`（该轮所有可用解析地址的规范集合）是可选字段，但服务端严格解码未知 JSON 字段。升级时必须先升级中心服务端，再升级 agent：旧服务端会拒绝带新字段的 agent 请求。旧 agent 仍可工作，但缺少 `resolved_set` 时 uptime 只能按单个 `resolved_addr` 的变化判断，多地址轮转时可能误判地址变化。
 
 除回环连接外，agent 同步要求 HTTPS；仅在明确设置 `server.allow_insecure_agents: true`（或 agent 侧的 `allow_insecure: true`）后才允许明文 HTTP 或跳过 TLS 证书校验。经回环反向代理部署时，代理必须正确覆盖或追加 `X-Forwarded-For` 并设置 `X-Forwarded-Proto`；服务端只信任来自回环代理的转发头。完整配置见 [配置参考](configuration.md#agents-与-agent)。
 
@@ -131,10 +131,12 @@ Web 界面只读，没有内置登录。默认监听 `127.0.0.1:8080`；需要�
 | `GET /api/v1/alerts` | 全部告警状态 |
 | `GET /api/v1/notifications` | 最近 50 条通知 outbox 记录 |
 | `GET /api/v1/status` | 版本、配置版本、启动时间、目标/系列数量和进程计数器 |
-| `POST /api/v1/agent/sync` | agent 同步接口；Bearer token，协议版本 1 |
+| `POST /api/v1/agent/sync` | agent 同步接口；v1 Bearer token 或 v2 请求签名 + 可选 session |
+| `POST /api/v1/agent/enroll` | 一次性 join token 登记公钥并签发 session 凭据 |
+| `POST /api/v1/agent/renew` | 用 v2 请求签名续签 session 凭据 |
 | `GET /healthz` | 进程存活；返回 `ok` |
 | `GET /readyz` | 配置已加载且 SQLite 可访问；不可用时返回 503 |
-| `GET /metrics` | Prometheus 文本格式指标 |
+| `GET /metrics` | Prometheus 文本格式指标；含 agent 认证成功/失败、登记与续签计数 |
 
 `/api/v1/graph` 的 `range` 可取 `1h`、`3h`、`6h`、`24h`、`7d`、`1w`、`30d`、`1y`（默认 `24h`）。每个系列返回 `meta`、`points`、`probe_desc`、`samples`、`interval_seconds` 和 `stats`。`compact=1` 省略点中的空值可选字段；`fields=overlay` 只允许这一个取值，点只保留 `t`、`has_data`、`rtt_median_ms` 和 `rtt_stddev_ms`（值为空时省略），统计对象仍保持完整。
 

@@ -96,4 +96,30 @@ type SyncResponse struct {
 	Accepted         int                `json:"accepted"`
 	Duplicates       int                `json:"duplicates"`
 	Rejected         []Rejection        `json:"rejected,omitempty"`
+	// AssignmentsSignature is the server's Ed25519 signature over the
+	// assignments and config version (see agentauth.SignAssignments). Older
+	// servers omit it; agents with a pinned server key reject unsigned
+	// assignment lists.
+	AssignmentsSignature string `json:"assignments_signature,omitempty"`
+}
+
+// EnrollRequest binds an agent's public key to its identity using a one-time
+// join token. It is sent before the agent has any server-side credential.
+type EnrollRequest struct {
+	Protocol    int    `json:"protocol"`
+	AgentID     string `json:"agent_id"`
+	PublicKey   string `json:"public_key"`
+	Host        string `json:"host,omitempty"`
+	Attestation string `json:"attestation,omitempty"`
+}
+
+// CredentialResponse returns a short-lived session credential. The same shape
+// is used for enrollment and renewal.
+type CredentialResponse struct {
+	Protocol          int       `json:"protocol"`
+	AgentID           string    `json:"agent_id"`
+	Session           string    `json:"session"`
+	ExpiresAt         time.Time `json:"expires_at"`
+	SessionTTLSeconds int64     `json:"session_ttl_seconds"`
+	ServerPublicKey   string    `json:"server_public_key,omitempty"`
 }

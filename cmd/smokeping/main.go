@@ -4,24 +4,30 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agent"
+	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/config"
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/probe"
 	"github.com/heihei0299/smokeping-go/internal/resolve"
 	"github.com/heihei0299/smokeping-go/internal/scheduler"
 	"github.com/heihei0299/smokeping-go/internal/server"
+	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
 var version = "dev"
@@ -39,6 +45,20 @@ func run(args []string) int {
 	case "serve":
 		return runServe(args[1:])
 	case "agent":
+		if len(args) > 1 {
+			switch args[1] {
+			case "keygen":
+				return runAgentKeygen(args[2:])
+			case "join-token":
+				return runAgentJoinToken(args[2:])
+			case "revoke":
+				return runAgentRevoke(args[2:])
+			case "tpm-challenge":
+				return runAgentTPMChallenge(args[2:])
+			case "tpm-attestation":
+				return runAgentTPMAttestation(args[2:])
+			}
+		}
 		return runAgent(args[1:])
 	case "check":
 		return runCheck(args[1:])
@@ -63,6 +83,11 @@ func printUsage() {
 Usage:
   smokeping serve  --config PATH [--log-level LEVEL]
   smokeping agent  --config PATH [--log-level LEVEL]
+  smokeping agent keygen --key-file PATH | --config PATH
+  smokeping agent join-token --config SERVER_CONFIG --agent ID [--ttl 10m]
+  smokeping agent revoke --config SERVER_CONFIG --agent ID | --host HOST
+  smokeping agent tpm-challenge --config AGENT_CONFIG
+  smokeping agent tpm-attestation --config AGENT_CONFIG --quote FILE --signature FILE [--out FILE]
   smokeping check  --config PATH [--agent]
   smokeping once   --config PATH --target ID --probe NAME [--json]
   smokeping version
@@ -70,6 +95,10 @@ Usage:
 Commands:
   serve     run scheduler, storage, alerts, notifications, web UI and agent API
   agent     run an outbound remote probe worker
+  join-token mint a one-time enrollment token for an agent
+  revoke    revoke an enrolled agent or every agent on a host
+  tpm-challenge  print the TPM qualifying data hex for this agent key
+  tpm-attestation  wrap tpm2_quote output as agent.attestation_file JSON
   check     strictly validate configuration and platform probe requirements
   once      execute one measurement round and print it without storing data
   version   print build version
@@ -245,6 +274,305 @@ func runAgent(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// runAgentKeygen creates or reads an agent signing key and prints the public
+// key to register on the central server.
+func runAgentKeygen(args []string) int {
+	fs := flag.NewFlagSet("smokeping agent keygen", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	keyFile := fs.String("key-file", "", "path of the Ed25519 private key file")
+	cfgPath := fs.String("config", "", "agent configuration file used to locate key_file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "agent keygen takes no positional arguments")
+		return 2
+	}
+	path := *keyFile
+	if path == "" && *cfgPath != "" {
+		rt, err := config.LoadFile(*cfgPath, config.ModeAgent)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if rt.AgentClient == nil {
+			fmt.Fprintln(os.Stderr, "agent keygen: configuration has no agent block")
+			return 1
+		}
+		path = rt.AgentClient.KeyFile
+	}
+	if path == "" {
+		fmt.Fprintln(os.Stderr, "agent keygen requires --key-file PATH or --config PATH")
+		return 2
+	}
+	key, created, err := agentauth.LoadOrCreateKey(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("key_file: %s\n", path)
+	fmt.Printf("created: %t\n", created)
+	fmt.Printf("public_key: %s\n", agentauth.EncodePublicKey(key.Public()))
+	fmt.Printf("fingerprint: %s\n", agentauth.Fingerprint(key.Public()))
+	return 0
+}
+
+// agentKeyIdentity resolves the agent id and key file from flags and an
+// optional agent configuration.
+func agentKeyIdentity(cfgPath, agentID, keyFile string) (id, path string, ok bool) {
+	if cfgPath != "" {
+		rt, err := config.LoadFile(cfgPath, config.ModeAgent)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return "", "", false
+		}
+		if rt.AgentClient == nil {
+			fmt.Fprintln(os.Stderr, "configuration has no agent block")
+			return "", "", false
+		}
+		id, path = rt.AgentClient.ID, rt.AgentClient.KeyFile
+	}
+	if agentID != "" {
+		id = agentID
+	}
+	if keyFile != "" {
+		path = keyFile
+	}
+	if id == "" || path == "" {
+		fmt.Fprintln(os.Stderr, "requires --config PATH or both --agent-id ID and --key-file PATH")
+		return "", "", false
+	}
+	return id, path, true
+}
+
+// runAgentTPMChallenge prints the qualifying data hex that must be passed to
+// `tpm2_quote --qual-data` so the quote is bound to this agent and key.
+func runAgentTPMChallenge(args []string) int {
+	fs := flag.NewFlagSet("smokeping agent tpm-challenge", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "agent configuration file")
+	agentID := fs.String("agent-id", "", "agent id (overrides configuration)")
+	keyFile := fs.String("key-file", "", "Ed25519 private key file (overrides configuration)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "agent tpm-challenge takes no positional arguments")
+		return 2
+	}
+	id, path, ok := agentKeyIdentity(*cfgPath, *agentID, *keyFile)
+	if !ok {
+		return 2
+	}
+	key, err := agentauth.LoadKey(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("agent_id: %s\nqualifying_data_hex: %s\n", id, agentauth.TPMQualifyingDataHex(id, key.Public()))
+	return 0
+}
+
+// runAgentTPMAttestation wraps tpm2_quote output into the JSON envelope that
+// agent.attestation_file expects, after checking the quote is bound to this
+// agent identity and signing key.
+func runAgentTPMAttestation(args []string) int {
+	fs := flag.NewFlagSet("smokeping agent tpm-attestation", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "agent configuration file")
+	agentID := fs.String("agent-id", "", "agent id (overrides configuration)")
+	keyFile := fs.String("key-file", "", "Ed25519 private key file (overrides configuration)")
+	quotePath := fs.String("quote", "", "TPM2B_ATTEST file written by tpm2_quote -m")
+	sigPath := fs.String("signature", "", "TPMT_SIGNATURE file written by tpm2_quote -s")
+	outPath := fs.String("out", "", "output path; defaults to stdout")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 || *quotePath == "" || *sigPath == "" {
+		fmt.Fprintln(os.Stderr, "agent tpm-attestation requires --quote FILE --signature FILE")
+		return 2
+	}
+	id, path, ok := agentKeyIdentity(*cfgPath, *agentID, *keyFile)
+	if !ok {
+		return 2
+	}
+	key, err := agentauth.LoadKey(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	quote, err := readSmallRegularFile(*quotePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "quote: %v\n", err)
+		return 1
+	}
+	sig, err := readSmallRegularFile(*sigPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "signature: %v\n", err)
+		return 1
+	}
+	if err := agentauth.CheckTPMQuoteBinding(id, key.Public(), quote); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "run tpm2_quote --qual-data with the hex printed by `smokeping agent tpm-challenge`")
+		return 1
+	}
+	env := struct {
+		Quote     string `json:"quote"`
+		Signature string `json:"signature"`
+	}{
+		Quote:     base64.StdEncoding.EncodeToString(quote),
+		Signature: base64.StdEncoding.EncodeToString(sig),
+	}
+	// The attestation file is sent as an HTTP header value, so keep the JSON
+	// compact: embedded newlines would make the header invalid.
+	data, err := json.Marshal(env)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	data = append(data, '\n')
+	if *outPath == "" {
+		if _, err := os.Stdout.Write(data); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if err := os.WriteFile(*outPath, data, 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("attestation_file: %s\n", *outPath)
+	return 0
+}
+
+func readSmallRegularFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if info.Size() > 64<<10 {
+		return nil, errors.New("file is larger than 64 KiB")
+	}
+	return os.ReadFile(path)
+}
+
+// runAgentJoinToken mints a one-time enrollment token for an agent whose
+// server registration has enrollment enabled.
+func runAgentJoinToken(args []string) int {
+	fs := flag.NewFlagSet("smokeping agent join-token", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "server configuration file")
+	agentID := fs.String("agent", "", "agent id allowed to enroll")
+	ttl := fs.Duration("ttl", 0, "join token lifetime (default agent_auth.enrollment_ttl)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 || *cfgPath == "" || *agentID == "" {
+		fmt.Fprintln(os.Stderr, "agent join-token requires --config PATH --agent ID")
+		return 2
+	}
+	rt, err := config.LoadFile(*cfgPath, config.ModeServer)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	reg, ok := rt.Agents[*agentID]
+	if !ok || !reg.Enrollment {
+		fmt.Fprintf(os.Stderr, "agent %q is not enrollment-enabled (set agents.%s.enrollment: true)\n", *agentID, *agentID)
+		return 1
+	}
+	lifetime := *ttl
+	if lifetime == 0 {
+		lifetime = rt.AgentAuth.EnrollmentTTL
+	}
+	if lifetime < time.Minute || lifetime > 24*time.Hour {
+		fmt.Fprintln(os.Stderr, "join token ttl must be between 1m and 24h")
+		return 1
+	}
+	store, err := openServerStore(rt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer store.Close()
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw[:])
+	hash := sha256.Sum256([]byte(token))
+	expires := time.Now().Add(lifetime).UTC()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := store.CreateAgentJoinToken(ctx, hash, *agentID, expires); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("agent_id: %s\ntoken: %s\nexpires_at: %s\n", *agentID, token, expires.Format(time.RFC3339))
+	return 0
+}
+
+// runAgentRevoke revokes one enrolled agent or every enrolled agent on a host.
+func runAgentRevoke(args []string) int {
+	fs := flag.NewFlagSet("smokeping agent revoke", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "server configuration file")
+	agentID := fs.String("agent", "", "agent id to revoke")
+	host := fs.String("host", "", "host whose enrolled agents are revoked")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 || *cfgPath == "" || (*agentID == "") == (*host == "") {
+		fmt.Fprintln(os.Stderr, "agent revoke requires --config PATH and exactly one of --agent ID or --host HOST")
+		return 2
+	}
+	rt, err := config.LoadFile(*cfgPath, config.ModeServer)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	store, err := openServerStore(rt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer store.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	now := time.Now()
+	if *agentID != "" {
+		revoked, err := store.RevokeAgent(ctx, *agentID, now)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if revoked {
+			fmt.Printf("revoked agent: %s\n", *agentID)
+		} else {
+			fmt.Printf("no active credential for agent: %s\n", *agentID)
+		}
+		return 0
+	}
+	n, err := store.RevokeAgentHost(ctx, *host, now)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("revoked %d credential(s) on host: %s\n", n, *host)
+	return 0
+}
+
+func openServerStore(rt *config.Runtime) (*storage.Store, error) {
+	return storage.Open(filepath.Join(rt.Server.DataDir, "smokeping.db"), storage.Retention{
+		Raw: rt.Storage.Raw, Rollup5m: rt.Storage.Rollup5m, Rollup1h: rt.Storage.Rollup1h,
+	})
 }
 
 func runCheck(args []string) int {

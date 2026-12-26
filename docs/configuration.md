@@ -67,6 +67,7 @@ targets:
 - `notifiers.<name>.password`（SMTP）；
 - `agents.<id>.token`（中心节点注册 token）；
 - `agent.token`（agent 客户端 token）。
+- `agent.enrollment_token`（一次性登记 token）。
 
 `@file:` 读取的必须是普通文件，大小不超过 64 KiB，内容去除首尾空白后不能为空。相对路径按进程当前工作目录解析。配置错误和日志不会输出解析后的密钥值。token 字段统一要求 24–4096 字节，不能包含空白或控制字符。
 
@@ -81,6 +82,7 @@ targets:
 | `workers` | `64` | 本地探测轮次的最大并发数，1–4096。修改需要重启。 |
 | `freshness` | `10m` | 30s–24h。超过该窗口未见到新轮次的系列会标为过期，新到达的过期轮次也不会进入告警队列。 |
 | `tls_cert`、`tls_key` | 未设置 | 必须同时设置。设置后服务直接使用 TLS（最低 TLS 1.2）。修改需要重启。 |
+| `tls_client_ca` | 未设置 | 客户端证书 CA（PEM 文件）。设置后 `POST /api/v1/agent/*` 还要求已验证的客户端证书，证书 CN、URI SAN 或 DNS SAN 必须等于 agent ID；Web 界面不强制客户端证书。需要同时设置 `tls_cert`/`tls_key`。修改需要重启。 |
 | `base_url` | 未设置 | 告警通知中详情链接的前缀，末尾 `/` 会被去掉。链接格式为 `<base_url>/target/<target-id>?probe=<probe-name>`。 |
 | `allow_insecure_agents` | `false` | 是否允许非回环连接以明文 HTTP 调用 agent 同步接口。通常应保持关闭，由 HTTPS 或带 TLS 的同机反向代理保护。 |
 
@@ -361,9 +363,57 @@ Go 标准库只允许在 TLS 连接或 `localhost` 上使用 PLAIN 认证，因�
 agents:
   edge-1:
     token: "${SMOKEPING_AGENT_TOKEN}"
+    host: host-a
+  edge-2:
+    public_key: "BASE64_ED25519_PUBLIC_KEY"
+    host: host-b
 ```
 
-`agents` 的键是 agent ID，必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`；`token` 为 24–4096 字节，不能包含空白或控制字符。token 字段支持 `${NAME}` 和 `@file:`。服务端运行时只保存 token 的 SHA-256 摘要，并支持通过 `SIGHUP` 热重载 token。目标通过 `agent: edge-1` 分配给该节点；同步接口使用 `Authorization: Bearer <token>`。
+`agents` 的键是 agent ID，必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`。每个 agent 至少配置 `token`、`public_key` 或 `enrollment: true` 之一：
+
+| 字段 | 说明 |
+|---|---|
+| `token` | 旧版静态 bearer token，24–4096 字节，支持 `${NAME}` 和 `@file:`；服务端运行时只保存 SHA-256 摘要。 |
+| `public_key` | base64 编码的 Ed25519 公钥（32 字节）。配置后该 agent 只能用 v2 请求签名认证，bearer token 被拒绝。用 `smokeping agent keygen` 生成密钥对并打印公钥。 |
+| `host` | 主机分组标识，规则同 agent ID；用于按主机批量吊销（`agent_auth.revoked_hosts`）和日志归属。 |
+| `enrollment` | `false`。为 `true` 时允许该 agent 用一次性 join token 登记并绑定自己的公钥，无需预先填写 `public_key`。登记后的公钥保存在 SQLite 的 `agent_credentials` 表中。 |
+
+一次性登记流程：
+
+1. 中心配置为 agent 打开 `enrollment: true` 并重载配置。
+2. 运行 `smokeping agent join-token --config SERVER_CONFIG --agent ID [--ttl 10m]`，把输出的 token 交给 agent 配置的 `agent.enrollment_token`。
+3. agent 首次启动时调用 `POST /api/v1/agent/enroll`（`Authorization: Bearer <join token>`，请求体包含 `agent_id`、`public_key`、可选的 `host`/`attestation`），成功后拿到短时 session 凭据；token 立即作废，过期或重复使用返回 401。
+4. session 到期前 agent 调用 `POST /api/v1/agent/renew`（v2 请求签名，不要求仍持有有效 session）换发新 session；登记后的 agent 在 `/sync` 上必须携带有效的 `X-Agent-Session`。
+5. 吊销：`smokeping agent revoke --config SERVER_CONFIG --agent ID` 或 `--host HOST`；被吊销的 agent 无法续签或重新登记。
+
+`agent_auth` 块控制服务端签名校验与吊销：
+
+```yaml
+agent_auth:
+  clock_skew: 5m
+  max_nonce_per_agent: 1024
+  revoked_hosts: [host-a]
+  session_ttl: 1h
+  enrollment_ttl: 10m
+```
+
+| 字段 | 默认值 | 约束与说明 |
+|---|---|---|
+| `clock_skew` | `5m` | 10s–15m。请求时间戳与中心时钟允许的最大偏差；nonce 缓存窗口为它的两倍。 |
+| `max_nonce_per_agent` | `1024` | 16–65536。单个 agent 在窗口内可缓存的 nonce 数量。 |
+| `revoked_hosts` | 空 | 列出的 host 上全部 agent 的 v2 请求被拒绝。 |
+| `signing_key_file` | `<server.data_dir>/agent-auth.key` | 中心 Ed25519 签名密钥，用于签发 session 凭据和签名 assignment 响应。不存在时自动生成（0600）。修改需要重启。 |
+| `session_ttl` | `1h` | 1m–168h。登记/续签签发的 session 有效期。 |
+| `enrollment_ttl` | `10m` | 1m–24h。`agent join-token` 默认的 join token 有效期。 |
+| `attestation.mode` | `none` | `none`、`k8s`、`cloud` 或 `tpm`。启用后登记与续签都必须携带可验证的平台证明。 |
+| `attestation.k8s_issuer`、`k8s_audience`、`k8s_namespace` | 未设置 | `mode: k8s` 必填；`sub` 必须等于 `system:serviceaccount:<namespace>:<agent_id>`。 |
+| `attestation.k8s_jwks_url` 或 `k8s_jwks_file` | 未设置 | 二选一。JWKS 来源，支持 RSA（RS256）、EC P-256（ES256）和 Ed25519（EdDSA）密钥。 |
+| `attestation.cloud_issuer`、`cloud_audience`、`cloud_subject` | 未设置 | `mode: cloud` 必填。`cloud_subject` 必须包含 `{agent_id}` 占位符，校验 `sub` 与渲染结果完全相等。 |
+| `attestation.cloud_jwks_url` 或 `cloud_jwks_file` | 未设置 | 二选一。OIDC 工作负载身份令牌的 JWKS 来源，算法支持同 `k8s`。 |
+| `attestation.tpm_ak_public_key_file` | 未设置 | `mode: tpm` 必填，绝对路径。TPM 证明密钥（AK）的 PEM 或 base64 DER 公钥，RSA 或 ECDSA。 |
+| `attestation.tpm_expected_pcr_digests` | 未设置 | `mode: tpm` 必填，至少一项。每项为 64 位十六进制 SHA-256 PCR 摘要，必须与 quote 中的 PCR 摘要列表逐项一致。 |
+
+目标通过 `agent: edge-1` 分配给该节点；v1 同步接口使用 `Authorization: Bearer <token>`，v2 使用下一节的请求签名头。`agents` 与 `agent_auth` 都支持通过 `SIGHUP` 热重载。
 
 ### agent 客户端
 
@@ -373,7 +423,7 @@ agent 使用独立配置，只需包含 `agent` 块：
 agent:
   id: edge-1
   server_url: "https://monitor.example.com"
-  token: "${SMOKEPING_AGENT_TOKEN}"
+  key_file: "/var/lib/smokeping-agent/agent.key"
   state_dir: "/var/lib/smokeping-agent"
   poll_interval: 30s
   max_offline: 24h
@@ -383,17 +433,63 @@ agent:
 |---|---|---|
 | `id` | 必填 | 必须与中心注册的 agent ID 一致，字符规则同目标 ID。 |
 | `server_url` | 必填 | 中心地址；支持 `${NAME}`，最多 2048 字符，必须为 `http` 或 `https` 且可包含路径，末尾 `/` 会被去掉。非回环明文 HTTP 必须设置 `allow_insecure: true`。 |
-| `token` | 必填 | 24–4096 字节，不能包含空白或控制字符；支持 `${NAME}` 和 `@file:`。 |
+| `token` | 可选 | 24–4096 字节，不能包含空白或控制字符；支持 `${NAME}` 和 `@file:`。仅在中心仍使用 v1 bearer 认证时需要。 |
+| `key_file` | 未配置 `token` 时默认为 `<state_dir>/agent.key` | Ed25519 私钥文件，必须是绝对路径；不存在时首次启动自动生成（目录 0700、文件 0600），读取时拒绝组/其他用户可读的文件。配置后使用 v2 请求签名。 |
 | `state_dir` | 必填 | 本地 spool 目录，启动时创建 `agent-spool.db`；目录会按 0700 创建。 |
 | `poll_interval` | `30s` | 1s–10m，两次同步轮询之间的等待时间。 |
 | `max_offline` | `24h` | 1m–720h。连续无法同步达到该时长后暂停本地探测，直到下一次同步成功。 |
 | `allow_insecure` | `false` | 允许非回环明文 HTTP，并关闭中心 TLS 证书校验。 |
+| `enrollment_token` | 未设置 | 24–4096 字节，支持 `${NAME}` 和 `@file:`。首次登记和 session 恢复时使用；成功后服务端立即作废该 token。 |
+| `server_public_key` | 未设置 | 中心签名公钥（base64 Ed25519）。配置后校验 assignment 响应签名；未配置时首次登记会固定响应返回的公钥并保存到 `<state_dir>/server.key`。 |
+| `attestation_file` | 未设置 | 绝对路径，登记与续签时作为 `X-Agent-Attestation` 发送。`k8s`/`cloud` 模式存放 JWT（如 projected ServiceAccount token）；`tpm` 模式存放 `{"quote":"<base64 TPM2B_ATTEST>","signature":"<base64 TPMT_SIGNATURE>"}`，由 `smokeping agent tpm-attestation` 生成。 |
+| `client_cert`、`client_key` | 未设置 | 必须同时设置的绝对路径 PEM 文件，用于与 `server.tls_client_ca` 配合的可选 mTLS。 |
+
+agent 把短时 session 保存在 `<state_dir>/agent.session`（0600），到期前 1/3 TTL（最多提前 5 分钟）自动调用 `/api/v1/agent/renew`；同步返回 401 时先尝试续签，失败后再用 `enrollment_token` 重新登记。
 
 agent 只发起出站连接，不需要开放入站端口。同步响应只包含分配给该 agent 的 assignment；agent 会再次检查 ID、系列键、重复项和当前平台支持的探测。本地 spool 最多保留最新 10000 条已完成轮次（正在上传的批次受到保护，不会被截断）；只有服务端返回有效协议响应后才删除对应行。损坏的 spool 行会被丢弃并记录日志。
 
 ### 同步协议
 
-接口：`POST /api/v1/agent/sync`。请求头需要 `Authorization: Bearer <token>` 和 `Content-Type: application/json`；请求体最大 2 MiB，单次最多 500 条结果。请求和结果对象都使用严格 JSON 解码，未知字段会导致请求被拒绝。
+接口：`POST /api/v1/agent/sync`，`Content-Type: application/json`；请求体最大 2 MiB，单次最多 500 条结果。请求和结果对象都使用严格 JSON 解码，未知字段会导致请求被拒绝。
+
+认证有两种协议，由 `X-Agent-Protocol` 选择：
+
+- 省略或 `1`：`Authorization: Bearer <token>`，服务端按注册 token 的 SHA-256 摘要做常数时间比较。
+- `2`：请求签名认证。请求头 `X-Agent-Id`、`X-Agent-Timestamp`（Unix 秒）、`X-Agent-Nonce`（base64url 随机串）、`X-Agent-Signature`（base64 Ed25519 签名）。签名原文为七行：`smokeping-agent-v2`、`POST`、`/api/v1/agent/sync`、agent ID、时间戳、nonce、消息体 SHA-256（十六进制）。服务端依次校验协议头、agent 是否注册了 `public_key`、host 是否被吊销、时间窗、签名、nonce 未被使用；签名通过后才写入 nonce 缓存。认证失败返回 `401`，响应头 `X-Agent-Time` 给出服务端当前 Unix 秒，便于诊断时钟偏差。请求体里的 `agent_id` 必须与 `X-Agent-Id` 一致。
+
+v2 请求还可以携带：
+
+- `X-Agent-Session`：登记得到的短时 session 凭据。通过 `enrollment` 绑定公钥的 agent 必须携带且与会话 ID、公钥指纹、过期时间一致；静态 `public_key` 的 agent 不要求 session。
+- `X-Agent-Attestation`：启用平台证明时登记与续签必需的证明：`k8s`/`cloud` 模式的 JWT，或 `tpm` 模式的 quote 信封。
+
+平台证明格式：
+
+- `k8s`：Kubernetes projected ServiceAccount JWT。校验 JWKS 签名、`iss`、`aud`、`exp`/`nbf`，且 `sub` 等于 `system:serviceaccount:<namespace>:<agent_id>`。
+- `cloud`：任意 OIDC 工作负载身份令牌（云厂商 workload identity、CI OIDC 等）。校验 JWKS 签名、`iss`、`aud`、`exp`/`nbf`，且 `sub` 等于把 `cloud_subject` 中的 `{agent_id}` 替换为 agent ID 后的字符串。
+- `tpm`：TPM2 quote。验证 AK 对 TPMS_ATTEST 的签名、quote 类型、PCR bank 为 SHA-256、PCR 摘要列表与 `tpm_expected_pcr_digests` 一致，并且 `extraData` 等于 `SHA-256("smokeping-agent-attest-v1:<agent_id>:<公钥指纹>")`，从而把 quote 绑定到该 agent 及其签名公钥。操作步骤：
+
+```bash
+# 1. 打印需要传给 tpm2_quote 的 qualifying data（hex）
+smokeping agent tpm-challenge --config /etc/smokeping/agent.yaml
+
+# 2. 在 agent 主机上生成 quote 与签名（示例，PCR 索引按需调整）
+tpm2_quote -c ak.ctx -l sha256:0,7 -q <qualifying_data_hex> -m quote.bin -s sig.bin
+
+# 3. 校验绑定并生成 agent.attestation_file
+smokeping agent tpm-attestation --config /etc/smokeping/agent.yaml \
+  --quote quote.bin --signature sig.bin --out /var/lib/smokeping-agent/attestation.json
+```
+
+`tpm-attestation` 只检查 quote 的原始字段与证明身份的绑定，不校验 TPM 签名或 PCR 预期值；这两项由中心在登记/续签时按中心配置校验。
+
+登记与续签接口：
+
+- `POST /api/v1/agent/enroll`：`Authorization: Bearer <join token>` + JSON `{agent_id, public_key, host?, attestation?}`，返回 `{protocol, agent_id, session, expires_at, session_ttl_seconds, server_public_key}`。
+- `POST /api/v1/agent/renew`：v2 请求签名（`POST /api/v1/agent/renew`），请求体 `{}`，返回同样的凭据结构；续签不要求旧 session 仍有效，但要求公钥签名有效且凭据未被吊销。
+
+同步响应新增可选字段 `assignments_signature`：中心签名密钥对 `agent_id`、`config_version` 与 `assignments` 的规范化 JSON 签名（前缀 `smokeping-center-assignments-v1`）。agent 绑定中心公钥后会拒绝签名缺失或校验失败的响应。
+
+配置 `public_key` 的 agent 只接受 v2；未配置公钥的 agent 继续使用 v1。升级顺序为先中心、后 agent：中心同时支持两种协议。
 
 请求包含 `protocol`、`agent_id`、可选的 `version`，以及可选的 `results`。每个结果包含 `series_key`、`scheduled_at`、`sent`、`received`、RTT 统计字段、`error`、`duration_ms`、`resolved_addr`，以及可选字段：
 
@@ -414,7 +510,7 @@ agent 只发起出站连接，不需要开放入站端口。同步响应只包�
 
 - `probes`、`targets`；
 - `alerts`、`notifiers`；
-- `agents`（包括 token）；
+- `agents`（包括 token、public_key、host）与 `agent_auth`；
 - `server.freshness`、`server.base_url`、`server.allow_insecure_agents`；
 - `presentation`（下一次页面请求使用新快照）。
 
@@ -424,6 +520,8 @@ agent 只发起出站连接，不需要开放入站端口。同步响应只包�
 - `server.data_dir`；
 - `server.workers`；
 - `server.tls_cert` / `server.tls_key`；
+- `server.tls_client_ca`；
+- `agent_auth.signing_key_file`；
 - `storage` 保留策略。
 
 新配置无效、引用无效或平台校验失败时，当前运行配置不会被替换。删除目标会停止后续调度，但历史数据保留到保留期结束；删除告警规则或移除系列后，对应的告警状态和水位线会被清理（清理失败会在后台重试）。`agent` 客户端没有 SIGHUP 热重载，修改其配置后需要重启 agent 进程。
