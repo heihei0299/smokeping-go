@@ -91,6 +91,7 @@
 - `median rtt:  <avg> avg  <max> max  <min> min  <now> now  <sd> ms sd  <am/s> am/s`
   - `avg/max/min/now` 是查询到的中位数序列统计，带 SI 前缀和 `s`；`sd` 为这些中位值的总体标准差（秒 × 1000 显示 ms）；`am/s = 平均中位 / sd`。
 - `packet loss:  <avg> % avg  <max> % max  <min> % min  <now> % now`
+- `packet loss window:  <total> % total  <recv>/<sent> recv/sent`（本地附加行；整窗丢包率为 `1-Σrecv/Σsent`，使用同一查询窗口内所有桶的收发总数，空窗口显示 `— % total  no packets`）。
 - `loss color:` 后接按阈值升序的色块与标签（默认表见 §1.2；自定义表取第 3 列标签）。
 - `samples < 3` 时追加 `(Not enough pings to draw any smoke.)`。
 - `probe:  <samples> <probe_desc> every <interval>s`（`probe_desc` 由探测类型生成，如 `ICMP Echo Pings (56 Bytes)`）；字段间空格与 `probe:` 后的对齐为近似（HTML 文本排版，不保证与 RRDtool GPRINT 的列宽一致）。
@@ -98,8 +99,8 @@
 
 ### 1.7 可选图层与 Navigator
 
-- `logarithmic`、`loss_background`、`nodata_color`、`loss_colors`、`uptime_colors`、`max_rtt`、`width`/`height`、uptime 背景与 `Link Up` 行均已接入。
-- uptime 数据来自按系列记录的规范解析地址集合变更（`address_changes`）。每轮把解析器 `Set` 返回的该族全部可用地址（排序去重）写入 `resolved_set`，变更判定比较集合而不是轮转选中的单个地址，因此多 A 地址轮转不会重置 uptime；旧 agent 没有 `resolved_set` 时回退单地址 `resolved_addr`（限制见 §5）。首次观测记录为基线，单点 uptime 为点时间距最近一次集合变更的秒数；首次观测之前的时间点仍为未知。旧库升级时，旧的按 target 键记录的历史会复制到同 target 的每个系列；升级后的旧时间点仍可能因缺少更早的基线而为未知。`address_changes` 随 `rollup_1h` 保留点清理，并每个系列保留切点之前的最新一条作为锚点。上游在整轮全丢包后删除 `.adr` 使 uptime 归零/未知，本项目未实现该行为（已接受差异）。`loss_background=yes` 时 uptime 背景与 `Link Up` 行都不显示。
+- `logarithmic`、`loss_background`、`nodata_color`、`loss_colors`、`uptime_colors`、`max_rtt`、`width`/`height`、uptime 背景与 `Link Up` 行均已接入；其中 uptime 背景与 `Link Up` 行默认关闭（`presentation.detail.uptime_background: false`），需要与上游默认行为一致时显式设为 `true`。
+- uptime 数据来自按系列记录的规范解析地址集合变更（`address_changes`）。每轮把解析器 `Set` 返回的该族全部可用地址（排序去重）写入 `resolved_set`，变更判定比较集合而不是轮转选中的单个地址，因此多 A 地址轮转不会重置 uptime；旧 agent 没有 `resolved_set` 时回退单地址 `resolved_addr`（限制见 §5）。首次观测记录为基线，单点 uptime 为点时间距最近一次集合变更的秒数；首次观测之前的时间点仍为未知。旧库升级时，旧的按 target 键记录的历史会复制到同 target 的每个系列；升级后的旧时间点仍可能因缺少更早的基线而为未知。`address_changes` 随 `rollup_1h` 保留点清理，并每个系列保留切点之前的最新一条作为锚点。上游在整轮全丢包后删除 `.adr` 使 uptime 归零/未知，本项目未实现该行为（已接受差异）。`uptime_background=false`（默认）、`loss_background=yes` 时 uptime 背景与 `Link Up` 行都不显示。
 - 快捷时间范围：详情页工具栏按钮 `3h|6h|24h|1w|30d` 把页面切换为单张时间窗曲线（标题如 `Last 3 Hours from <source>`，按当前时间向前取数，URL `range` 保存选择）；再点当前按钮回到配置档位堆叠。这是本项目的便捷入口，不属于上游 detail 交互。
 - Navigator：`/target/{id}?probe=NAME&start=...&end=...` 或页面表单；有效范围时隐藏配置档位，只显示一张 `Navigator Graph`（标题为 `Navigator Graph from <source>`），保留框选缩放与双击重置。`end` 超过当前时间时截断到当前时间后再应用默认 `start` 规则。时间格式与默认值见 [configuration.md](../../configuration.md#图表时间范围navigator)。
 
@@ -115,7 +116,7 @@
   - `am/as = av md / av sd`。
 - 系列标签：单系列为 `med RTT`；多系列为 `median RTT from <source>`，`source` 依次尝试唯一的 `agent_id`、唯一的 `probe_name`、`probe @ agent`，仍不唯一时用 `series_key`。
 - 页脚：聚合后的探测描述（不同探测描述为 `various probes`）+ 日期（浏览器本地时间）。
-- 统计字段由 API 基于查询点计算（`computeGraphStats`）：`av_md_ms`、`av_ls_pct`、`av_sd_ms`、`median_sd_ms`（中位序列总体标准差）、`am_as`；`stats.samples` 是有数据点的个数，不是探测每轮样本数。
+- 统计字段由 API 基于查询点计算（`computeGraphStats`）：`av_md_ms`、`av_ls_pct`、`av_sd_ms`、`median_sd_ms`（中位序列总体标准差）、`am_as`；`stats.samples` 是有数据点的个数，不是探测每轮样本数。查询层同时返回整窗收发总数，API 暴露 `total_sent`、`total_received`、`total_loss_pct`（`/api/v1/series` 在顶层，`/api/v1/graph` 在每个系列的 `stats` 内）；`total_loss_pct = (1 - total_received/total_sent) × 100`，只统计返回图点对应的桶，无发送数据时为 `null`。
 
 ## 3. Multihost graph（多主机对比）
 
@@ -131,10 +132,11 @@
 
 - 每轮 RTT 只统计成功回复；Go 版偶数个成功样本的中位数取中间两值平均，上游 `rrdupdate_string` 取 `times[int(entries/2)]`（偶数时取上中位）。
 - Go 版每轮 `stddev` 只对成功样本求总体标准差；上游 `calc_stddev` 把缺失的 ping 当 0 计入均值/方差，分母只计已知样本。有丢包的桶上 Go 版 `av sd` 与 `±sd/2` 带会略小于原版。
-- `av md`、`av ls` 是查询桶值的算术平均（每个有数据的桶权重相同），不是 RRDtool 按时间加权/`AVERAGE` CF 的结果。
+- `av md`、`av ls` 是查询桶值的算术平均（每个有数据的桶权重相同），不是 RRDtool 按时间加权/`AVERAGE` CF 的结果；`total_loss_pct` 则是整窗按收发样本数加权的丢包率，两者在桶内轮次数不均或存在部分桶时可能不同。
 - detail 图例的 `sd` 是查询步长下中位值序列的总体标准差；查询步长变化会影响该数值，和上游 `get_stddev` 对 RRD 数据源的取数不完全一致。
 - detail 丢包分档使用 `loss_pct × 当前 samples / 100` 还原平均丢包个数；历史轮次的样本数与当前探测配置不同时会有近似误差。`/api/v1/graph` 与 `/api/v1/series` 的 `samples`/`interval_seconds` 取当前探测 assignment；已下线系列没有当前配置（`samples=0`），前端先用 `smoke_us` 数组长度推断，推断不到才按 `samples=5` 近似；probe 行中的 interval 同样来自当前 assignment。
 - 原版基于 RRDtool 的 AVERAGE/MAX/MIN/LAST 聚合；Go 版聚合表保留 min/max/加权平均/中位/标准差，查询时按所选步长合并，桶的对齐与步长选择由 API 决定。未显式指定 `step` 时，自动步长会对齐所选系列探测间隔的最小公倍数与存储聚合粒度，使每个查询桶都包含整数个探测轮次，避免 `step < interval` 时规则空桶被前端误判为数据缺口。
+- 上游在存在 uptime 数据时默认绘制 uptime 背景与 `Link Up` 行；本项目默认关闭这两项（`presentation.detail.uptime_background: false`），避免整幅彩色背景覆盖图表。
 - 从更早 schema 升级的 5 分钟/1 小时聚合桶可能没有标准差（`stddev_known=0`）：查询返回 `null`，不会显示为 0，也不参与 `av sd`/`am/as`；旧桶在增量合并时仍保持未知，直到全量重建。
 - 旧轮次（`pings_us` 为 NULL）没有逐样本数据；旧聚合桶行（`rank_known=0`）不贡献 smoke，但其它聚合仍参与，混合新旧行时新行仍可产生 smoke；升级只影响新数据。
 - uptime 来自 Go 版按系列记录的规范地址集合变更，而不是原版的 `<rrd>.adr` 文件。首次观测即记为基线，因此地址从未变化时 uptime 从首次观测起持续增长（不是未知）；首次观测之前的点为未知。上游整轮全丢包后删除 `.adr` 使下次恢复重新计时，本项目不实现（已接受差异）；旧 agent 无 `resolved_set` 时按单地址轮转比较（限制见 §5）。

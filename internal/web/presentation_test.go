@@ -158,12 +158,13 @@ type renderedPresentation struct {
 		RangeSeconds int64 `json:"range_seconds"`
 	} `json:"overview"`
 	Detail struct {
-		Width          int     `json:"width"`
-		Height         int     `json:"height"`
-		Logarithmic    bool    `json:"logarithmic"`
-		LossBackground bool    `json:"loss_background"`
-		NodataColor    *string `json:"nodata_color"`
-		LossColors     []struct {
+		Width            int     `json:"width"`
+		Height           int     `json:"height"`
+		Logarithmic      bool    `json:"logarithmic"`
+		LossBackground   bool    `json:"loss_background"`
+		UptimeBackground bool    `json:"uptime_background"`
+		NodataColor      *string `json:"nodata_color"`
+		LossColors       []struct {
 			Threshold float64 `json:"threshold"`
 			Color     string  `json:"color"`
 			Label     string  `json:"label"`
@@ -220,6 +221,7 @@ func TestPresentationDataAttributeOnPages(t *testing.T) {
 	p.Detail.Height = 220
 	p.Detail.Logarithmic = true
 	p.Detail.LossBackground = true
+	p.Detail.UptimeBackground = true
 	p.Detail.NodataColor = "aabbcc"
 	p.Detail.LossColors = []config.ColorThreshold{
 		{Threshold: 0, Color: "112233", Label: "zero"},
@@ -241,7 +243,7 @@ func TestPresentationDataAttributeOnPages(t *testing.T) {
 		if payload.Detail.Width != 700 || payload.Detail.Height != 220 {
 			t.Fatalf("GET %s detail payload = %+v", path, payload.Detail)
 		}
-		if !payload.Detail.Logarithmic || !payload.Detail.LossBackground {
+		if !payload.Detail.Logarithmic || !payload.Detail.LossBackground || !payload.Detail.UptimeBackground {
 			t.Fatalf("GET %s detail options payload = %+v", path, payload.Detail)
 		}
 		if payload.Detail.NodataColor == nil || *payload.Detail.NodataColor != "#aabbcc" {

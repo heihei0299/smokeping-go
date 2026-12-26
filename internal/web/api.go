@@ -140,6 +140,9 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 		"samples":          samples,
 		"probe_desc":       probeDesc,
 		"unit":             "ms",
+		"total_sent":       res.TotalSent,
+		"total_received":   res.TotalReceived,
+		"total_loss_pct":   windowLossPct(res.TotalSent, res.TotalReceived),
 		"points":           res.Points,
 	})
 }
@@ -359,6 +362,12 @@ type graphStats struct {
 	AvMdMS  *float64 `json:"av_md_ms"`
 	AvLsPct *float64 `json:"av_ls_pct"`
 	AvSdMS  *float64 `json:"av_sd_ms"`
+	// TotalSent/TotalReceived are summed over the same window as the points.
+	// TotalLossPct is the sent-weighted loss of that whole window rather than
+	// the average of the per-point percentages in AvLsPct.
+	TotalSent     int64    `json:"total_sent"`
+	TotalReceived int64    `json:"total_received"`
+	TotalLossPct  *float64 `json:"total_loss_pct"`
 	// MedianSdMS is the population standard deviation of the median series,
 	// which is what the original graph legend prints as "sd".
 	MedianSdMS *float64 `json:"median_sd_ms"`
@@ -472,8 +481,10 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 	omitUptime := q.Get("uptime") == "0"
 	pointOpts := storage.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
 	type queryResult struct {
-		points []model.Point
-		err    error
+		points        []model.Point
+		totalSent     int64
+		totalReceived int64
+		err           error
 	}
 	results := make([]queryResult, len(keys))
 	workers := runtime.GOMAXPROCS(0)
@@ -496,7 +507,12 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			defer func() { <-sem }()
 			res, err := s.deps.Store.QueryPointsForSeries(
 				r.Context(), metas[keys[i]], from, to, step, pointOpts)
-			results[i] = queryResult{points: res.Points, err: err}
+			results[i] = queryResult{
+				points:        res.Points,
+				totalSent:     res.TotalSent,
+				totalReceived: res.TotalReceived,
+				err:           err,
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -524,6 +540,10 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			normalizeSmoke(points, info.samples)
 			smokeValues += countSmoke(points)
 		}
+		st := computeGraphStats(points)
+		st.TotalSent = results[i].totalSent
+		st.TotalReceived = results[i].totalReceived
+		st.TotalLossPct = windowLossPct(results[i].totalSent, results[i].totalReceived)
 		out = append(out, graphSeries{
 			SeriesKey:       key,
 			Meta:            metas[key],
@@ -531,7 +551,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			Samples:         info.samples,
 			ProbeDesc:       info.desc,
 			IntervalSeconds: info.interval,
-			Stats:           computeGraphStats(points),
+			Stats:           st,
 		})
 	}
 	if smokeValues > maxSmokeValues {
@@ -631,4 +651,21 @@ func computeGraphStats(points []model.Point) graphStats {
 		st.AmAs = &v
 	}
 	return st
+}
+
+// windowLossPct returns the loss percentage implied by all received/sent
+// samples in the queried window. A window without sent samples has no loss
+// value instead of reporting zero.
+func windowLossPct(sent, received int64) *float64 {
+	if sent <= 0 {
+		return nil
+	}
+	v := (1 - float64(received)/float64(sent)) * 100
+	if v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	return &v
 }

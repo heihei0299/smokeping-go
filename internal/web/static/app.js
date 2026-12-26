@@ -102,6 +102,7 @@
       ranges,
       logarithmic: dt.logarithmic === true,
       loss_background: dt.loss_background === true,
+      uptime_background: dt.uptime_background === true,
       nodata_color: typeof dt.nodata_color === "string" && dt.nodata_color ? dt.nodata_color : null,
       loss_colors: Array.isArray(dt.loss_colors) ? dt.loss_colors : null,
       uptime_colors: Array.isArray(dt.uptime_colors) ? dt.uptime_colors : [],
@@ -672,6 +673,7 @@
       xs, median, loss, smoke, uptime, min, max, samples, interval, step,
       probeDesc: typeof series.probe_desc === "string" ? series.probe_desc : "",
       meta: series.meta || {},
+      stats: series.stats || {},
     };
   }
 
@@ -917,8 +919,9 @@
     ctx.clip();
 
     // 0. Optional full-height background: loss bins (loss_background) or
-    // uptime bins (when loss_background is off). They are mutually exclusive
-    // upstream and are painted before the smoke layers.
+    // uptime bins (when loss_background is off and uptime_background is
+    // explicitly enabled). They are mutually exclusive upstream and are
+    // painted before the smoke layers.
     let bgColorAt = null;
     if (st.lossBackground) {
       bgColorAt = (i) => {
@@ -1072,9 +1075,10 @@
     el.replaceChildren();
     // Optional Link Up row. Upstream emits @upargs (COMMENT:Link Up... plus
     // the uptime AREA labels) before @median, so this is the first legend
-    // line. It only appears when uptime data exists and loss_background is
-    // off (loss_background suppresses the uptime background).
-    if (!PRESENTATION.detail.loss_background && rows.uptime.some(num)) {
+    // line. It only appears when uptime data exists, loss_background is off,
+    // and uptime_background is explicitly enabled.
+    if (PRESENTATION.detail.uptime_background === true &&
+        !PRESENTATION.detail.loss_background && rows.uptime.some(num)) {
       const up = uptimePalette();
       const lastUp = lastUptimeSeconds(rows);
       if (lastUp !== null && up.keys.length) {
@@ -1127,6 +1131,16 @@
         ]
       : ["— % avg", "— % max", "— % min", "— % now"];
     el.appendChild(detailLegendLine(`packet loss:  ${lossParts.join("  ")}`));
+    const total = rows.stats || {};
+    const totalSent = Number(total.total_sent) || 0;
+    const totalReceived = Number(total.total_received) || 0;
+    const totalParts = totalSent > 0
+      ? [
+          `${num(total.total_loss_pct) ? total.total_loss_pct.toFixed(2) : "—"} % total`,
+          `${totalReceived}/${totalSent} recv/sent`,
+        ]
+      : ["— % total", "no packets"];
+    el.appendChild(detailLegendLine(`packet loss window:  ${totalParts.join("  ")}`));
 
     // "loss color:" swatches, ordered by threshold. The palette is either the
     // built-in default table or the configured detail.loss_colors table.
@@ -1195,7 +1209,8 @@
       logarithmic,
       lower,
       lossBackground: PRESENTATION.detail.loss_background === true,
-      uptimeBg: !PRESENTATION.detail.loss_background && upPalette.keys.length > 0 && rows.uptime.some(num),
+      uptimeBg: PRESENTATION.detail.uptime_background === true &&
+        !PRESENTATION.detail.loss_background && upPalette.keys.length > 0 && rows.uptime.some(num),
       uptimePalette: upPalette,
       nodataColor: normalizeHexColor(PRESENTATION.detail.nodata_color),
     };

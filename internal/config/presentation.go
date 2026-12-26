@@ -43,6 +43,10 @@ type DetailPresentation struct {
 	UnisonTolerance float64
 	Logarithmic     bool
 	LossBackground  bool
+	// UptimeBackground draws the full-height uptime bands and the Link Up
+	// legend row. It is off by default so charts stay free of the coloured
+	// background unless explicitly requested.
+	UptimeBackground bool
 	// MaxRTT is the optional upper limit in seconds; nil means unlimited.
 	MaxRTT *float64
 	// NodataColor is an optional bare six-digit lowercase hex colour.
@@ -86,16 +90,17 @@ type colorThresholdYAML struct {
 }
 
 type detailPresentationYAML struct {
-	Width           *int                 `yaml:"width"`
-	Height          *int                 `yaml:"height"`
-	UnisonTolerance *float64             `yaml:"unison_tolerance"`
-	Logarithmic     bool                 `yaml:"logarithmic"`
-	LossBackground  bool                 `yaml:"loss_background"`
-	MaxRTT          *float64             `yaml:"max_rtt"`
-	NodataColor     *string              `yaml:"nodata_color"`
-	LossColors      []colorThresholdYAML `yaml:"loss_colors"`
-	UptimeColors    []colorThresholdYAML `yaml:"uptime_colors"`
-	Ranges          []detailRangeYAML    `yaml:"ranges"`
+	Width            *int                 `yaml:"width"`
+	Height           *int                 `yaml:"height"`
+	UnisonTolerance  *float64             `yaml:"unison_tolerance"`
+	Logarithmic      bool                 `yaml:"logarithmic"`
+	LossBackground   bool                 `yaml:"loss_background"`
+	UptimeBackground bool                 `yaml:"uptime_background"`
+	MaxRTT           *float64             `yaml:"max_rtt"`
+	NodataColor      *string              `yaml:"nodata_color"`
+	LossColors       []colorThresholdYAML `yaml:"loss_colors"`
+	UptimeColors     []colorThresholdYAML `yaml:"uptime_colors"`
+	Ranges           []detailRangeYAML    `yaml:"ranges"`
 }
 
 type multihostPresentationYAML struct {
@@ -307,6 +312,7 @@ func compilePresentation(y presentationYAML, rt *Runtime) error {
 	}
 	p.Detail.Logarithmic = y.Detail.Logarithmic
 	p.Detail.LossBackground = y.Detail.LossBackground
+	p.Detail.UptimeBackground = y.Detail.UptimeBackground
 	if y.Detail.MaxRTT != nil {
 		v := *y.Detail.MaxRTT
 		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {

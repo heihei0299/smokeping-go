@@ -38,16 +38,17 @@ type webColorThreshold struct {
 }
 
 type webDetailPresentation struct {
-	Width           int                 `json:"width"`
-	Height          int                 `json:"height"`
-	UnisonTolerance float64             `json:"unison_tolerance"`
-	Logarithmic     bool                `json:"logarithmic"`
-	LossBackground  bool                `json:"loss_background"`
-	MaxRTTSec       *float64            `json:"max_rtt_seconds"`
-	NodataColor     *string             `json:"nodata_color"`
-	LossColors      []webColorThreshold `json:"loss_colors"`
-	UptimeColors    []webColorThreshold `json:"uptime_colors"`
-	Ranges          []webDetailRange    `json:"ranges"`
+	Width            int                 `json:"width"`
+	Height           int                 `json:"height"`
+	UnisonTolerance  float64             `json:"unison_tolerance"`
+	Logarithmic      bool                `json:"logarithmic"`
+	LossBackground   bool                `json:"loss_background"`
+	UptimeBackground bool                `json:"uptime_background"`
+	MaxRTTSec        *float64            `json:"max_rtt_seconds"`
+	NodataColor      *string             `json:"nodata_color"`
+	LossColors       []webColorThreshold `json:"loss_colors"`
+	UptimeColors     []webColorThreshold `json:"uptime_colors"`
+	Ranges           []webDetailRange    `json:"ranges"`
 }
 
 type webMultihostPresentation struct {
@@ -81,15 +82,16 @@ func presentationJSON(p config.PresentationConfig) string {
 			RangeSeconds: int64(p.Overview.Range / time.Second),
 		},
 		Detail: webDetailPresentation{
-			Width:           p.Detail.Width,
-			Height:          p.Detail.Height,
-			UnisonTolerance: p.Detail.UnisonTolerance,
-			Logarithmic:     p.Detail.Logarithmic,
-			LossBackground:  p.Detail.LossBackground,
-			MaxRTTSec:       p.Detail.MaxRTT,
-			LossColors:      webColorThresholds(p.Detail.LossColors),
-			UptimeColors:    webColorThresholds(p.Detail.UptimeColors),
-			Ranges:          make([]webDetailRange, 0, len(p.Detail.Ranges)),
+			Width:            p.Detail.Width,
+			Height:           p.Detail.Height,
+			UnisonTolerance:  p.Detail.UnisonTolerance,
+			Logarithmic:      p.Detail.Logarithmic,
+			LossBackground:   p.Detail.LossBackground,
+			UptimeBackground: p.Detail.UptimeBackground,
+			MaxRTTSec:        p.Detail.MaxRTT,
+			LossColors:       webColorThresholds(p.Detail.LossColors),
+			UptimeColors:     webColorThresholds(p.Detail.UptimeColors),
+			Ranges:           make([]webDetailRange, 0, len(p.Detail.Ranges)),
 		},
 		Multihost: webMultihostPresentation{Colors: make([]string, 0, len(p.Multihost.Colors))},
 	}

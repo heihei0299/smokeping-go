@@ -1160,11 +1160,14 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 			SeriesKey string        `json:"series_key"`
 			Points    []model.Point `json:"points"`
 			Stats     struct {
-				AvMdMS  *float64 `json:"av_md_ms"`
-				AvLsPct *float64 `json:"av_ls_pct"`
-				AvSdMS  *float64 `json:"av_sd_ms"`
-				AmAs    *float64 `json:"am_as"`
-				Samples int      `json:"samples"`
+				AvMdMS        *float64 `json:"av_md_ms"`
+				AvLsPct       *float64 `json:"av_ls_pct"`
+				AvSdMS        *float64 `json:"av_sd_ms"`
+				AmAs          *float64 `json:"am_as"`
+				Samples       int      `json:"samples"`
+				TotalSent     int64    `json:"total_sent"`
+				TotalReceived int64    `json:"total_received"`
+				TotalLossPct  *float64 `json:"total_loss_pct"`
 			} `json:"stats"`
 		} `json:"series"`
 	}
@@ -1187,8 +1190,31 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 	if first.Stats.AmAs == nil || *first.Stats.AmAs != 12 {
 		t.Fatalf("am/as = %v, want 12", first.Stats.AmAs)
 	}
+	if first.Stats.TotalSent != 6 || first.Stats.TotalReceived != 4 ||
+		first.Stats.TotalLossPct == nil || math.Abs(*first.Stats.TotalLossPct-100.0/3) > 1e-9 {
+		t.Fatalf("first window loss = sent %d recv %d pct %v, want 6/4 and 33.33%%",
+			first.Stats.TotalSent, first.Stats.TotalReceived, first.Stats.TotalLossPct)
+	}
 	if second := payload.Series[1]; second.SeriesKey != b.SeriesKey || second.Stats.AvMdMS == nil || *second.Stats.AvMdMS != 9 {
 		t.Fatalf("unexpected second series: %+v", second)
+	}
+
+	seriesRec := doRequest(s, http.MethodGet,
+		"/api/v1/series?step=5m&from="+from+"&to="+to+"&series_key="+a.SeriesKey, nil, "", "", false)
+	if seriesRec.Code != http.StatusOK {
+		t.Fatalf("series status = %d body=%s", seriesRec.Code, seriesRec.Body.String())
+	}
+	var seriesPayload struct {
+		TotalSent     int64    `json:"total_sent"`
+		TotalReceived int64    `json:"total_received"`
+		TotalLossPct  *float64 `json:"total_loss_pct"`
+	}
+	if err := json.Unmarshal(seriesRec.Body.Bytes(), &seriesPayload); err != nil {
+		t.Fatalf("decode series response: %v", err)
+	}
+	if seriesPayload.TotalSent != 6 || seriesPayload.TotalReceived != 4 ||
+		seriesPayload.TotalLossPct == nil || math.Abs(*seriesPayload.TotalLossPct-100.0/3) > 1e-9 {
+		t.Fatalf("series window loss = %+v, want 6/4 and 33.33%%", seriesPayload)
 	}
 
 	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h", nil, "", "", false); rec.Code != http.StatusBadRequest {

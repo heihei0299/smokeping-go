@@ -72,7 +72,7 @@ make health              # 验证 /healthz
 
 原版 SmokePing 三类图（口径、参考素材与差异见 [GRAPHS.md](docs/reference/original/GRAPHS.md)）：
 
-- **详情图**（`/target/{id}?probe=NAME`）：按 `presentation.detail.ranges`（默认 3h / 30h / 10d / 360d 四档）逐档独立取数并堆叠（加载失败或无数据的档不绘制，也不参与 unison 上限）；每档画 `floor(samples/2)` 层灰阶 smoke 带（排序样本成对秩，丢包在两端对齐）、中位线（浅色 `#202020` / 深色 `#e5e7eb`）、按每轮丢包分档着色的 `median ± swidth` 带（覆盖中位线），线性时纵轴固定在 `0..上限` 并使用 `Seconds` + SI 刻度；英文图例 `median rtt` / `packet loss` / `loss color` / `probe` / 日期（2.9.0 无 `end:` 前缀）。缺口按查询步长与探测间隔断开；旧数据缺少 smoke 时以桶的 `[min,max]` 浅灰带近似（`samples` 为 1 或 2 时不回退，上界可超纵轴上限并被裁切）。可选 `logarithmic`、`loss_background`、`nodata_color`、自定义 `loss_colors` / `uptime_colors`、uptime 背景与 `Link Up` 行；支持 `start` / `end` 时间范围导航（`end` 超过当前时间会截到当前时间）。
+- **详情图**（`/target/{id}?probe=NAME`）：按 `presentation.detail.ranges`（默认 3h / 30h / 10d / 360d 四档）逐档独立取数并堆叠（加载失败或无数据的档不绘制，也不参与 unison 上限）；每档画 `floor(samples/2)` 层灰阶 smoke 带（排序样本成对秩，丢包在两端对齐）、中位线（浅色 `#202020` / 深色 `#e5e7eb`）、按每轮丢包分档着色的 `median ± swidth` 带（覆盖中位线），线性时纵轴固定在 `0..上限` 并使用 `Seconds` + SI 刻度；英文图例 `median rtt` / `packet loss` / `packet loss window` / `loss color` / `probe` / 日期（2.9.0 无 `end:` 前缀）。`packet loss window` 为本地附加行，显示整窗 `1-Σrecv/Σsent` 丢包率与 `recv/sent` 总数；缺口按查询步长与探测间隔断开；旧数据缺少 smoke 时以桶的 `[min,max]` 浅灰带近似（`samples` 为 1 或 2 时不回退，上界可超纵轴上限并被裁切）。可选 `logarithmic`、`loss_background`、`nodata_color`、自定义 `loss_colors` / `uptime_colors`；uptime 背景与 `Link Up` 行默认关闭，需设 `presentation.detail.uptime_background: true` 才显示；支持 `start` / `end` 时间范围导航（`end` 超过当前时间会截到当前时间）。
 - **总览小图**：首页每个目标一张，尺寸与默认范围来自 `presentation.overview`（默认 600×50、10h）；纵轴固定线性 `0..上限`（上限按数据最大值 ×1.2 近似），`Seconds` + SI 刻度；`median ± rtt_stddev/2` 带；图例 `av md / av ls / av sd / am/as`（`av sd` 为每轮样本标准差的时间平均，`am/as = av md / av sd`）；单系列标 `med RTT`，多系列标 `median RTT from <source>`；页脚显示探测描述与日期；不使用 `overview.max_rtt`。
 - **多主机对比**（`/compare`）：最多叠加 24 个系列，颜色与尺寸取 `presentation`（默认 12 色）；纵轴固定 `0..上限`（上限按数据最大值 ×1.2 近似，`detail.max_rtt` 在线性与对数模式下都封顶上限，超过上限的绘制值置空）；`median ± rtt_stddev/2` 带；图例 `av md / av ls / sd / am/as`（`sd` 为中位序列总体标准差，`am/as = av md / av sd`）；`logarithmic` 生效，`unison_tolerance` 不作用。
 
@@ -97,7 +97,7 @@ make health              # 验证 /healthz
 | `GET /compare?series_key=K...[&range=24h\|&start=...&end=...]` | 多主机对比（≤24 个系列） |
 | `GET /api/v1/targets` | 目标、系列及最新状态 |
 | `GET /api/v1/series?series_key=K&from=...&to=...[&step=][&uptime=0][&smoke=0]` | 单系列时间序列（≤2000 点，默认含 `smoke_us`、`uptime_s`） |
-| `GET /api/v1/graph?series_key=K...&range=24h[&step=][&uptime=0][&smoke=0]` | 多系列数据（也可用 `from`/`to` 替代 `range`）；每系列含 `samples`、`probe_desc`、`interval_seconds`、points（默认含 `smoke_us`、`uptime_s`）与 `stats`（`av_md_ms`/`av_ls_pct`/`av_sd_ms`/`median_sd_ms`/`am_as`）；总览小图与 `/compare` 请求带 `uptime=0&smoke=0` 跳过不需要的计算 |
+| `GET /api/v1/graph?series_key=K...&range=24h[&step=][&uptime=0][&smoke=0]` | 多系列数据（也可用 `from`/`to` 替代 `range`）；每系列含 `samples`、`probe_desc`、`interval_seconds`、points（默认含 `smoke_us`、`uptime_s`）与 `stats`（`av_md_ms`/`av_ls_pct`/`av_sd_ms`/`median_sd_ms`/`am_as`，以及整窗 `total_sent`/`total_received`/`total_loss_pct`）；总览小图与 `/compare` 请求带 `uptime=0&smoke=0` 跳过不需要的计算。`/api/v1/series` 顶层同样返回 `total_sent`/`total_received`/`total_loss_pct` |
 | `GET /api/v1/alerts`、`/api/v1/notifications`、`/api/v1/status` | 告警、通知投递、运行状态 |
 | `GET /healthz`、`/readyz`、`/metrics` | 健康检查与 Prometheus 指标 |
 | `POST /api/v1/agent/sync` | agent 分配与结果同步 |

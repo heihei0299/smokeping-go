@@ -23,11 +23,13 @@ var (
 // PointResult carries all buckets in the requested window, including empty
 // buckets where HasData is false.
 type PointResult struct {
-	SeriesKey string
-	From      time.Time
-	To        time.Time
-	Step      time.Duration
-	Points    []model.Point
+	SeriesKey     string
+	From          time.Time
+	To            time.Time
+	Step          time.Duration
+	Points        []model.Point
+	TotalSent     int64
+	TotalReceived int64
 }
 
 // PointQueryOptions lets callers omit data that their consumer never reads.
@@ -283,10 +285,13 @@ func (s *Store) queryPoints(ctx context.Context, seriesKey string, loaded *model
 	}
 
 	points := make([]model.Point, 0, n)
+	var totalSent, totalReceived int64
 	for b := outStart; b < outEnd; b += stepSec {
 		p := model.Point{Time: b}
 		if a := aggs[b]; a != nil && a.sent > 0 {
 			p.HasData = true
+			totalSent += a.sent
+			totalReceived += a.recv
 			loss := (1 - float64(a.recv)/float64(a.sent)) * 100
 			if loss < 0 {
 				loss = 0
@@ -332,6 +337,8 @@ func (s *Store) queryPoints(ctx context.Context, seriesKey string, loaded *model
 		points = append(points, p)
 	}
 	res.Points = points
+	res.TotalSent = totalSent
+	res.TotalReceived = totalReceived
 	if !opts.OmitUptime {
 		if err := s.attachUptime(ctx, meta.ID, points); err != nil {
 			return res, err

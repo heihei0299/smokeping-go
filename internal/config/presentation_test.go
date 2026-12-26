@@ -24,7 +24,7 @@ func TestPresentationDefaults(t *testing.T) {
 	if p.Detail.Width != 600 || p.Detail.Height != 200 || p.Detail.UnisonTolerance != 2 {
 		t.Fatalf("unexpected detail defaults: %+v", p.Detail)
 	}
-	if p.Detail.Logarithmic || p.Detail.LossBackground {
+	if p.Detail.Logarithmic || p.Detail.LossBackground || p.Detail.UptimeBackground {
 		t.Fatalf("detail booleans must default to false: %+v", p.Detail)
 	}
 	if p.Detail.MaxRTT != nil || p.Detail.NodataColor != "" {
@@ -69,6 +69,7 @@ presentation:
     unison_tolerance: 1.5
     logarithmic: true
     loss_background: true
+    uptime_background: true
     max_rtt: 2.5
     nodata_color: "aabbcc"
     loss_colors:
@@ -92,7 +93,8 @@ presentation:
 		t.Fatalf("unexpected overview: %+v", p.Overview)
 	}
 	if p.Detail.Width != 800 || p.Detail.Height != 240 || p.Detail.UnisonTolerance != 1.5 ||
-		!p.Detail.Logarithmic || !p.Detail.LossBackground || p.Detail.NodataColor != "aabbcc" {
+		!p.Detail.Logarithmic || !p.Detail.LossBackground || !p.Detail.UptimeBackground ||
+		p.Detail.NodataColor != "aabbcc" {
 		t.Fatalf("unexpected detail: %+v", p.Detail)
 	}
 	if p.Detail.MaxRTT == nil || *p.Detail.MaxRTT != 2.5 {

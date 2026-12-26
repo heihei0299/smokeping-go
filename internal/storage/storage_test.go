@@ -695,6 +695,9 @@ func TestQueryPointsRawWindowBoundaries(t *testing.T) {
 	if len(q.Points) != 3 {
 		t.Fatalf("got %d points, want 3", len(q.Points))
 	}
+	if q.TotalSent != 6 || q.TotalReceived != 4 {
+		t.Fatalf("total sent/recv = %d/%d, want 6/4", q.TotalSent, q.TotalReceived)
+	}
 	first, mid, last := q.Points[0], q.Points[1], q.Points[2]
 	if first.Time != base.Unix() || !first.HasData {
 		t.Fatalf("first bucket: %+v", first)

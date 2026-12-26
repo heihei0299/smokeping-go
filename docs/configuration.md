@@ -59,6 +59,7 @@ presentation:
     unison_tolerance: 2
     logarithmic: false
     loss_background: false
+    uptime_background: false
     max_rtt: 2.5
     nodata_color: "aabbcc"
     loss_colors:
@@ -91,6 +92,7 @@ presentation:
 | `unison_tolerance` | `2` | 有限数值，必须大于 1；时间档最大值在容差组内时共用组内最大上限，超出容差的档使用自身上限（均乘 1.2）。加载失败或无数据点的时间档不参与分组，仅作用于 detail 时间档。 |
 | `logarithmic` | `false` | 布尔值，对应上游 `yes\|no`；纵轴改为对数轴，下界在上限大于 0.01 时取 0.001，否则取 0.0001；若该下界仍不小于上限则取下限 `上限 / 10` 以保持对数轴有效；detail 与 `/compare` 均生效。 |
 | `loss_background` | `false` | 布尔值，开启按丢包分档的整幅背景（同时抑制 uptime 背景与 `Link Up` 图例行）。 |
+| `uptime_background` | `false` | 布尔值；显式设为 `true` 时才绘制按 uptime 分档的整幅背景与 `Link Up` 图例行（`loss_background` 为 `true` 时仍被抑制）。默认关闭，图表不显示整幅彩色背景。 |
 | `max_rtt` | 未设置 | 可选有限数值，单位秒，必须大于 0；封顶 detail 与 `/compare` 的纵轴上限（`/compare` 线性与对数模式都生效）；超过上限的 median/带端点按 LIMIT 置空。 |
 | `nodata_color` | 未设置 | 可选，6 位小写十六进制颜色（不带 `#`）；丢包值未知的区间填充该颜色。 |
 | `loss_colors` | 未设置 | 可选三列表，每行 `{threshold, color, label}`；阈值为不小于 0 的数值，颜色为 6 位小写十六进制（不带 `#`），标签非空且最多 256 字节。未配置时使用内置默认分档，默认分档取决于探测的样本数。 |
