@@ -67,6 +67,7 @@ func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
 		`type="module" src="/static/dist/assets/`,
 		`rel="stylesheet" href="/static/dist/assets/`,
 		`rel="modulepreload"`,
+		`<link rel="preload" as="fetch" href="/api/v1/targets/alpha" crossorigin="anonymous">`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("target shell missing %q", want)

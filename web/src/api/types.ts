@@ -118,15 +118,15 @@ export interface NotificationsResponse {
 export interface GraphPoint {
   t: number;
   has_data: boolean;
-  rtt_median_ms: number | null;
-  rtt_avg_ms: number | null;
-  rtt_min_ms: number | null;
-  rtt_max_ms: number | null;
+  rtt_median_ms?: number | null;
+  rtt_avg_ms?: number | null;
+  rtt_min_ms?: number | null;
+  rtt_max_ms?: number | null;
   rtt_stddev_ms?: number | null;
-  loss_pct: number | null;
+  loss_pct?: number | null;
   round_count?: number;
   smoke_us?: (number | null)[];
-  uptime_s: number | null;
+  uptime_s?: number | null;
 }
 
 export interface GraphStats {
@@ -207,6 +207,7 @@ export interface GraphQuery {
   step?: string;
   uptime?: boolean;
   smoke?: boolean;
+  compact?: boolean;
 }
 
 export type LegendKind = "overview" | "multihost";

@@ -102,6 +102,7 @@ export function graphURL(query: GraphQuery): string {
   if (query.step) q.set("step", query.step);
   if (query.uptime === false) q.set("uptime", "0");
   if (query.smoke === false) q.set("smoke", "0");
+  if (query.compact !== false) q.set("compact", "1");
   return `/api/v1/graph?${q.toString()}`;
 }
 

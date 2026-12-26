@@ -283,6 +283,7 @@ func TestComparePageShellUsesCompareEntry(t *testing.T) {
 		`id="app" data-page="compare"`,
 		`data-presentation="`,
 		`src="/static/dist/assets/compare-`,
+		`<link rel="preload" as="fetch" href="/api/v1/targets" crossorigin="anonymous">`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("compare shell missing %q", want)
@@ -312,6 +313,9 @@ func TestEmbeddedViteEntryAndDistAssets(t *testing.T) {
 	}
 	if !strings.Contains(body, `rel="modulepreload"`) {
 		t.Fatal("home page is missing modulepreload links")
+	}
+	if !strings.Contains(body, `<link rel="preload" as="fetch" href="/api/v1/targets" crossorigin="anonymous">`) {
+		t.Fatal("home page is missing the targets preload link")
 	}
 	cssRe := regexp.MustCompile(`<link rel="stylesheet" href="(/static/dist/assets/[^"]+\.css)">`)
 	cssMatches := cssRe.FindAllStringSubmatch(body, -1)

@@ -76,6 +76,7 @@ type Server struct {
 	staticData  map[string][]byte
 	staticGzip  map[string][]byte
 	distGzip    map[string][]byte
+	distBrotli  map[string][]byte
 	staticFS    fs.FS
 	vite        viteManifest
 	devOrigin   string
@@ -196,6 +197,7 @@ func New(deps Deps) *Server {
 	staticData := make(map[string][]byte)
 	staticGzip := make(map[string][]byte)
 	distGzip := make(map[string][]byte)
+	distBrotli := make(map[string][]byte)
 	entries, err := fs.ReadDir(staticFS, ".")
 	if err == nil {
 		for _, e := range entries {
@@ -224,23 +226,32 @@ func New(deps Deps) *Server {
 		if e.IsDir() {
 			panic(fmt.Sprintf("web: unexpected directory in dist/assets: %s", e.Name()))
 		}
+		if strings.HasSuffix(e.Name(), ".gz") || strings.HasSuffix(e.Name(), ".br") {
+			continue
+		}
 		name := "dist/assets/" + e.Name()
 		b, err := fs.ReadFile(staticFS, name)
 		if err != nil {
 			panic(fmt.Sprintf("web: read embedded Vite asset %s: %v", name, err))
 		}
 		if compressibleContentType(mime.TypeByExtension(path.Ext(name))) && len(b) >= gzipMinSize {
-			gz, err := gzipBytes(b)
-			if err != nil {
-				panic(fmt.Sprintf("web: gzip embedded Vite asset %s: %v", name, err))
+			gz, gerr := fs.ReadFile(staticFS, name+".gz")
+			if gerr != nil {
+				gz, gerr = gzipBytes(b)
+				if gerr != nil {
+					panic(fmt.Sprintf("web: gzip embedded Vite asset %s: %v", name, gerr))
+				}
 			}
 			distGzip[name] = gz
+			if br, berr := fs.ReadFile(staticFS, name+".br"); berr == nil {
+				distBrotli[name] = br
+			}
 		}
 	}
 	s := &Server{
 		deps: deps, mux: http.NewServeMux(), assetHash: hashes,
 		staticData: staticData, staticGzip: staticGzip,
-		distGzip: distGzip, staticFS: staticFS, vite: manifest, devOrigin: webDevOrigin(),
+		distGzip: distGzip, distBrotli: distBrotli, staticFS: staticFS, vite: manifest, devOrigin: webDevOrigin(),
 		readLimiter:  newKeyedLimiter(30, 120),
 		agentIPLimit: newKeyedLimiter(20, 60),
 		agentIDLimit: newKeyedLimiter(20, 60),
@@ -445,6 +456,10 @@ func (s *Server) serveDistAsset(w http.ResponseWriter, r *http.Request, name str
 		http.NotFound(w, r)
 		return
 	}
+	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".br") {
+		http.NotFound(w, r)
+		return
+	}
 	data, err := fs.ReadFile(s.staticFS, name)
 	if err != nil {
 		http.NotFound(w, r)
@@ -455,7 +470,14 @@ func (s *Server) serveDistAsset(w http.ResponseWriter, r *http.Request, name str
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	if gz, ok := s.distGzip[name]; ok && acceptsGzip(r) {
+	qbr, qgz := encodingQuality(r, "br"), encodingQuality(r, "gzip")
+	br, hasBr := s.distBrotli[name]
+	gz, hasGz := s.distGzip[name]
+	if hasBr && qbr > 0 && (!hasGz || qgz <= 0 || qbr >= qgz) {
+		w.Header().Set("Content-Encoding", "br")
+		w.Header().Add("Vary", "Accept-Encoding")
+		data = br
+	} else if hasGz && qgz > 0 {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
 		data = gz

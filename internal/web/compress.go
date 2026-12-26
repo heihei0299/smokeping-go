@@ -10,13 +10,14 @@ import (
 
 const gzipMinSize = 1024
 
-// acceptsGzip reports whether the request explicitly allows gzip content
-// coding. A gzip entry with q=0 is honored even if a wildcard is present.
-func acceptsGzip(r *http.Request) bool {
+// encodingQuality returns the accepted q value for token, honoring an
+// explicit q=0 and falling back to a wildcard entry.
+func encodingQuality(r *http.Request, token string) float64 {
 	if r == nil {
-		return false
+		return 0
 	}
-	gzipQ := -1.0
+	token = strings.ToLower(token)
+	explicitQ := -1.0
 	starQ := -1.0
 	for _, header := range r.Header.Values("Accept-Encoding") {
 		for _, part := range strings.Split(header, ",") {
@@ -24,9 +25,9 @@ func acceptsGzip(r *http.Request) bool {
 			if part == "" {
 				continue
 			}
-			token, params, _ := strings.Cut(part, ";")
-			token = strings.ToLower(strings.TrimSpace(token))
-			if token != "gzip" && token != "*" {
+			rawToken, params, _ := strings.Cut(part, ";")
+			name := strings.ToLower(strings.TrimSpace(rawToken))
+			if name != token && name != "*" {
 				continue
 			}
 			q := 1.0
@@ -39,17 +40,30 @@ func acceptsGzip(r *http.Request) bool {
 					q = parsed
 				}
 			}
-			if token == "gzip" {
-				gzipQ = q
+			if name == token {
+				explicitQ = q
 			} else if starQ < 0 {
 				starQ = q
 			}
 		}
 	}
-	if gzipQ >= 0 {
-		return gzipQ > 0
+	if explicitQ >= 0 {
+		return explicitQ
 	}
-	return starQ > 0
+	if starQ >= 0 {
+		return starQ
+	}
+	return 0
+}
+
+// acceptsGzip reports whether the request explicitly allows gzip content
+// coding. A gzip entry with q=0 is honored even if a wildcard is present.
+func acceptsGzip(r *http.Request) bool {
+	return encodingQuality(r, "gzip") > 0
+}
+
+func acceptsBrotli(r *http.Request) bool {
+	return encodingQuality(r, "br") > 0
 }
 
 func compressibleContentType(ct string) bool {

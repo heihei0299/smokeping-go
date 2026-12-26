@@ -216,7 +216,11 @@ export function lossBackgroundColor(
 
 // Uptime colour table and bin lookup. Thresholds are compared against the
 // uptime seconds (not days), using the same (prev, threshold] interval.
+const uptimePaletteCache = new WeakMap<PresentationConfig, UptimePalette>();
+
 export function uptimePalette(presentation: PresentationConfig): UptimePalette {
+  const cached = uptimePaletteCache.get(presentation);
+  if (cached) return cached;
   const map = new Map<number, { color: string; label: string }>();
   for (const row of presentation.detail.uptime_colors || []) {
     if (!row || !num(row.threshold) || row.threshold < 0) continue;
@@ -225,11 +229,13 @@ export function uptimePalette(presentation: PresentationConfig): UptimePalette {
     map.set(row.threshold, { color, label: typeof row.label === "string" ? row.label : "" });
   }
   const keys = Array.from(map.keys()).sort((a, b) => a - b);
-  return {
+  const palette = {
     keys,
     colors: keys.map((k) => map.get(k)!.color),
     labels: keys.map((k) => map.get(k)!.label),
   };
+  uptimePaletteCache.set(presentation, palette);
+  return palette;
 }
 
 export function uptimeBinAt(seconds: unknown, palette: UptimePalette): number {

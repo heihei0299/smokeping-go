@@ -193,6 +193,22 @@ func TestStaticDistServesOnlyPrecompressedAssets(t *testing.T) {
 	if string(decoded) != plain.Body.String() {
 		t.Fatalf("gzip response %s does not decode to the embedded asset", scriptPath)
 	}
+	if _, ok := s.distBrotli[embeddedName]; !ok {
+		t.Fatalf("embedded asset %s has no precompressed brotli body", embeddedName)
+	}
+	brReq := httptest.NewRequest(http.MethodGet, scriptPath, nil)
+	brReq.Header.Set("Accept-Encoding", "br, gzip")
+	brRec := httptest.NewRecorder()
+	s.ServeHTTP(brRec, brReq)
+	if brRec.Code != http.StatusOK || brRec.Header().Get("Content-Encoding") != "br" {
+		t.Fatalf("brotli %s status=%d encoding=%q", scriptPath, brRec.Code, brRec.Header().Get("Content-Encoding"))
+	}
+	if brRec.Body.Len() > plain.Body.Len() {
+		t.Fatalf("brotli %s body=%d larger than plain=%d", scriptPath, brRec.Body.Len(), plain.Body.Len())
+	}
+	if rec := doRequest(s, http.MethodGet, scriptPath+".br", nil, "", "", false); rec.Code != http.StatusNotFound {
+		t.Fatalf("sidecar %s.br status = %d, want 404", scriptPath, rec.Code)
+	}
 }
 
 func TestWebDevServerModeIsLoopbackOnly(t *testing.T) {

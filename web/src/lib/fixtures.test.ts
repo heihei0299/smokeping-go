@@ -135,4 +135,34 @@ describe("fixture-driven detail contracts", () => {
     expect(unique).toEqual(["median RTT from icmp", "median RTT from icmp @ edge1"]);
     expect(seriesLabel(withAgent)).toBe("Test / Beta / icmp @ edge1");
   });
+
+  it("compact graph points with omitted nil fields behave like explicit nulls", () => {
+    const compact = JSON.parse(JSON.stringify(normal)) as GraphResponse;
+    for (const series of compact.series) {
+      for (const point of series.points) {
+        for (const field of [
+          "rtt_median_ms",
+          "rtt_avg_ms",
+          "rtt_min_ms",
+          "rtt_max_ms",
+          "rtt_stddev_ms",
+          "loss_pct",
+          "uptime_s",
+          "smoke_us",
+        ] as const) {
+          if (point[field] == null) delete point[field];
+        }
+      }
+    }
+    expect(buildDetailRows(compact)).toEqual(buildDetailRows(normal));
+    const palette = detailLossPalette(buildDetailRows(compact), presentation);
+    expect(detailLegendModel(buildDetailRows(compact), compact, palette, presentation)).toEqual(
+      detailLegendModel(
+        buildDetailRows(normal),
+        graph(normal),
+        detailLossPalette(buildDetailRows(normal), presentation),
+        presentation,
+      ),
+    );
+  });
 });

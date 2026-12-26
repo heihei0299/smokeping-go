@@ -19,7 +19,7 @@ import {
   type DetailLegendModel,
   type DetailRows,
 } from "../lib/detail";
-import { detailLossPalette } from "../lib/colors";
+import { detailLossPalette, type LossPalette } from "../lib/colors";
 import { detailUpperLimits, navigatorUpper } from "../lib/stats";
 import { readPresentation } from "../lib/presentation";
 import { seriesStatusInfo, targetStatusInfo, formatAge, formatUTC } from "../lib/status";
@@ -47,6 +47,7 @@ interface TierResult {
   rows: DetailRows | null;
   upper: number | null;
   legend: DetailLegendModel | null;
+  palette: LossPalette | null;
   message: string;
 }
 
@@ -67,6 +68,7 @@ function emptyTier(key: string, description: string, rangeSeconds: number): Tier
     rows: null,
     upper: null,
     legend: null,
+    palette: null,
     message: "",
   };
 }
@@ -162,6 +164,7 @@ export function TargetPage() {
       rows,
       upper,
       legend,
+      palette,
       message: rows.xs.length ? "" : "该时间档没有数据，或数据已过保留期。",
     };
   }
@@ -172,7 +175,11 @@ export function TargetPage() {
     setMode("stack");
     setQuickTier(null);
     setNavigatorTier(null);
-    setStackTiers(ranges.map((r, i) => emptyTier(`stack-${i}`, r.description, r.range_seconds)));
+    setStackTiers((prev) =>
+      prev.length === ranges.length
+        ? prev
+        : ranges.map((r, i) => emptyTier(`stack-${i}`, r.description, r.range_seconds)),
+    );
     setTable((t) => ({ ...t, summary: "查看数据表（第一个时间档）" }));
     if (!ranges.length) return;
     setMessage(`正在加载 ${ranges.length} 个时间档…`);
@@ -264,10 +271,18 @@ export function TargetPage() {
     const title = RANGE_TITLES[range] || RANGE_LABELS[range] || range;
     setActiveRange(range);
     setMode("quick");
-    setStackTiers([]);
     setNavigatorTier(null);
     const placeholder = emptyTier("quick", title, seconds);
-    setQuickTier(placeholder);
+    setQuickTier((prev) =>
+      prev && prev.payload
+        ? {
+            ...prev,
+            key: "quick",
+            description: title,
+            message: "",
+          }
+        : placeholder,
+    );
     setTable((t) => ({ ...t, summary: `查看数据表（${RANGE_LABELS[range] || title}）` }));
     if (updateURL) {
       const url = new URL(window.location.href);
@@ -314,7 +329,6 @@ export function TargetPage() {
     const span = Math.max(1, nav.end - nav.start);
     setActiveRange("");
     setMode("navigator");
-    setStackTiers([]);
     setQuickTier(null);
     const placeholder = emptyTier("navigator", "Navigator Graph", span);
     setNavigatorTier(placeholder);
@@ -543,6 +557,7 @@ export function TargetPage() {
           legend={quickTier?.legend ?? null}
           message={quickTier?.message ?? ""}
           presentation={presentation}
+          palette={quickTier?.palette ?? null}
         />
         <DetailChart
           id="detail-navigator"
@@ -556,6 +571,7 @@ export function TargetPage() {
           legend={navigatorTier?.legend ?? null}
           message={navigatorTier?.message ?? ""}
           presentation={presentation}
+          palette={navigatorTier?.palette ?? null}
         />
         <div id="detail-ranges" class="detail-ranges" hidden={mode !== "stack"}>
           {mode === "stack" &&
@@ -570,6 +586,7 @@ export function TargetPage() {
                 legend={tier.legend}
                 message={tier.message}
                 presentation={presentation}
+                palette={tier.palette}
               />
             ))}
         </div>

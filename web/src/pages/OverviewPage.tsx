@@ -47,6 +47,7 @@ function buildGroups(targets: TargetView[]): { name: string; targets: TargetView
 interface MiniState {
   status: "idle" | "loading" | "ready" | "error";
   byKey: Map<string, GraphSeries>;
+  versions: Map<string, number>;
   error?: string;
   version: number;
 }
@@ -65,8 +66,14 @@ export function OverviewPage() {
   }>({ status: "loading", list: [] });
   const [activeRange, setActiveRange] = useState(initialRange);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [mini, setMini] = useState<MiniState>({ status: "idle", byKey: new Map(), version: 0 });
+  const [mini, setMini] = useState<MiniState>({
+    status: "idle",
+    byKey: new Map(),
+    versions: new Map(),
+    version: 0,
+  });
   const miniSeq = useRef(0);
+  const miniVersion = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,24 +92,36 @@ export function OverviewPage() {
     return () => controller.abort();
   }, []);
 
+  const groups = useMemo(() => buildGroups(targetState.targets), [targetState.targets]);
+
   useEffect(() => {
     if (targetState.status !== "ready") return;
     const keys: string[] = [];
+    const seen = new Set<string>();
     // Keep the legacy request order: groups sorted by name, then targets in
     // configuration order. It does not change the mini graphs, but keeps the
     // batched graph API request identical to the pre-rewrite page.
-    for (const group of buildGroups(targetState.targets)) {
+    for (const group of groups) {
       for (const t of group.targets) {
         for (const sv of t.series || []) {
-          if (!keys.includes(sv.series_key)) keys.push(sv.series_key);
+          if (seen.has(sv.series_key)) continue;
+          seen.add(sv.series_key);
+          keys.push(sv.series_key);
         }
       }
     }
     const seq = ++miniSeq.current;
     const controller = new AbortController();
-    setMini({ status: "loading", byKey: new Map(), version: seq });
+    // Keep the previous charts mounted (and visible) while the new range
+    // loads, so switching ranges updates charts instead of blanking them.
+    setMini((prev) => ({ ...prev, status: "loading", error: undefined }));
     if (!keys.length) {
-      setMini({ status: "ready", byKey: new Map(), version: seq });
+      setMini({
+        status: "ready",
+        byKey: new Map(),
+        versions: new Map(),
+        version: seq,
+      });
       return () => controller.abort();
     }
     const chunks: string[][] = [];
@@ -118,19 +137,39 @@ export function OverviewPage() {
       uptime: false,
       smoke: false,
     };
-    Promise.all(chunks.map((chunk) => fetchGraph({ seriesKeys: chunk, ...query }, { signal: controller.signal })))
-      .then((results) => {
-        if (seq !== miniSeq.current) return;
-        setMini({ status: "ready", byKey: mergeGraphSeries(results), version: seq });
-      })
-      .catch((err) => {
-        if (isAbortError(err) || seq !== miniSeq.current) return;
-        setMini({ status: "error", byKey: new Map(), error: errorText(err), version: seq });
+    const failChunk = (err: unknown) => {
+      if (isAbortError(err) || seq !== miniSeq.current) return;
+      setMini((prev) => {
+        if (seq !== miniSeq.current) return prev;
+        if (prev.byKey.size) return { ...prev, status: "ready", error: undefined };
+        return {
+          status: "error",
+          byKey: new Map(),
+          versions: new Map(),
+          error: errorText(err),
+          version: seq,
+        };
       });
+    };
+    for (const chunk of chunks) {
+      void fetchGraph({ seriesKeys: chunk, ...query }, { signal: controller.signal })
+        .then((data) => {
+        if (seq !== miniSeq.current) return;
+          const fetched = mergeGraphSeries([data]);
+          const chunkVersion = ++miniVersion.current;
+          setMini((prev) => {
+            if (seq !== miniSeq.current) return prev;
+            const byKey = new Map(prev.byKey);
+            const versions = new Map(prev.versions);
+            for (const [key, series] of fetched) byKey.set(key, series);
+            for (const key of chunk) versions.set(key, chunkVersion);
+            return { status: "ready", byKey, versions, version: chunkVersion };
+          });
+        })
+        .catch(failChunk);
+    }
     return () => controller.abort();
-  }, [targetState.status, targetState.targets, activeRange, presentation, reloadNonce]);
-
-  const groups = useMemo(() => buildGroups(targetState.targets), [targetState.targets]);
+  }, [targetState.status, groups, activeRange, presentation, reloadNonce]);
 
   function selectRange(range: string) {
     const url = new URL(window.location.href);
@@ -190,6 +229,10 @@ export function OverviewPage() {
               {group.targets.map((t) => {
                 const tst = targetStatusInfo(t);
                 const seriesKeys = (t.series || []).map((sv) => sv.series_key).join(",");
+                const version = (t.series || []).reduce(
+                  (max, sv) => Math.max(max, mini.versions.get(sv.series_key) || 0),
+                  0,
+                );
                 return (
                   <article class={`target-card status-${tst.statusClass}`} key={t.id}>
                     <header class="target-head">
@@ -243,7 +286,7 @@ export function OverviewPage() {
                         ariaLabel={`${t.title} 中位 RTT 与标准差`}
                         byKey={mini.byKey}
                         status={mini.status}
-                        version={mini.version}
+                        version={version}
                         error={mini.error}
                         presentation={presentation}
                       />

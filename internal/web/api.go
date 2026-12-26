@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -427,6 +428,66 @@ type graphSeries struct {
 	// the "probe: <samples> <desc> every <interval>s" legend line.
 	IntervalSeconds int64      `json:"interval_seconds"`
 	Stats           graphStats `json:"stats"`
+	compact         bool
+}
+
+// compactPoint keeps the default point shape for external callers, while
+// compact=1 omits nil optional values (the frontend already treats missing
+// and null as identical).
+type compactPoint struct {
+	Time       int64      `json:"t"`
+	HasData    bool       `json:"has_data"`
+	RTTMedian  *float64   `json:"rtt_median_ms,omitempty"`
+	RTTAvg     *float64   `json:"rtt_avg_ms,omitempty"`
+	RTTMin     *float64   `json:"rtt_min_ms,omitempty"`
+	RTTMax     *float64   `json:"rtt_max_ms,omitempty"`
+	RTTStddev  *float64   `json:"rtt_stddev_ms,omitempty"`
+	LossPct    *float64   `json:"loss_pct,omitempty"`
+	RoundCount int        `json:"round_count,omitempty"`
+	SmokeUS    []*float64 `json:"smoke_us,omitempty"`
+	UptimeS    *int64     `json:"uptime_s,omitempty"`
+}
+
+type compactGraphSeries struct {
+	SeriesKey       string           `json:"series_key"`
+	Meta            model.SeriesMeta `json:"meta"`
+	Points          []compactPoint   `json:"points"`
+	ProbeDesc       string           `json:"probe_desc,omitempty"`
+	Samples         int              `json:"samples"`
+	IntervalSeconds int64            `json:"interval_seconds"`
+	Stats           graphStats       `json:"stats"`
+}
+
+func (s graphSeries) MarshalJSON() ([]byte, error) {
+	if !s.compact {
+		type plain graphSeries
+		return json.Marshal(plain(s))
+	}
+	points := make([]compactPoint, len(s.Points))
+	for i, p := range s.Points {
+		points[i] = compactPoint{
+			Time:       p.Time,
+			HasData:    p.HasData,
+			RTTMedian:  p.RTTMedian,
+			RTTAvg:     p.RTTAvg,
+			RTTMin:     p.RTTMin,
+			RTTMax:     p.RTTMax,
+			RTTStddev:  p.RTTStddev,
+			LossPct:    p.LossPct,
+			RoundCount: p.RoundCount,
+			SmokeUS:    p.SmokeUS,
+			UptimeS:    p.UptimeS,
+		}
+	}
+	return json.Marshal(compactGraphSeries{
+		SeriesKey:       s.SeriesKey,
+		Meta:            s.Meta,
+		Points:          points,
+		ProbeDesc:       s.ProbeDesc,
+		Samples:         s.Samples,
+		IntervalSeconds: s.IntervalSeconds,
+		Stats:           s.Stats,
+	})
 }
 
 const maxGraphSeries = 24
@@ -518,6 +579,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 
 	omitSmoke := q.Get("smoke") == "0"
 	omitUptime := q.Get("uptime") == "0"
+	compact := q.Get("compact") == "1"
 	pointOpts := storage.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
 	type queryResult struct {
 		points        []model.Point
@@ -591,6 +653,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			ProbeDesc:       info.desc,
 			IntervalSeconds: info.interval,
 			Stats:           st,
+			compact:         compact,
 		})
 	}
 	if smokeValues > maxSmokeValues {

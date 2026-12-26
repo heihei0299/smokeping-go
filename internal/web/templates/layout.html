@@ -6,6 +6,7 @@
   <title>{{.Title}} · SmokePing Go</title>
   <link rel="icon" type="image/png" href="{{asset "favicon.png"}}">
   <link rel="stylesheet" href="{{asset "app.css"}}">
+  {{if eq .Page "overview"}}<link rel="preload" as="fetch" href="/api/v1/targets" crossorigin="anonymous">{{else if eq .Page "compare"}}<link rel="preload" as="fetch" href="/api/v1/targets" crossorigin="anonymous">{{else if eq .Page "target"}}<link rel="preload" as="fetch" href="/api/v1/targets/{{.TargetID}}" crossorigin="anonymous">{{end}}
   {{viteEntry .Page}}
 </head>
 <body>

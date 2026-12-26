@@ -28,12 +28,35 @@ const mocks = vi.hoisted(() => {
     return h;
   });
   const observeResize = vi.fn(() => unobserve);
+  const updateDetailChart = vi.fn(() => true);
+  const updateOverlayChart = vi.fn(() => true);
+  const observeVisible = vi.fn((el: Element, cb: () => void) => {
+    if (typeof IntersectionObserver === "undefined") {
+      cb();
+      return () => {};
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          observer.unobserve(entry.target);
+          cb();
+        }
+      },
+      { rootMargin: "300px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
   return {
     detailHandles,
     overlayHandles,
     createDetailChart,
     createOverlayChart,
+    updateDetailChart,
+    updateOverlayChart,
     observeResize,
+    observeVisible,
     unobserve,
   };
 });
@@ -41,7 +64,10 @@ const mocks = vi.hoisted(() => {
 vi.mock("../charts/createChart", () => ({
   createDetailChart: mocks.createDetailChart,
   createOverlayChart: mocks.createOverlayChart,
+  updateDetailChart: mocks.updateDetailChart,
+  updateOverlayChart: mocks.updateOverlayChart,
   observeResize: mocks.observeResize,
+  observeVisible: mocks.observeVisible,
 }));
 
 import { ChartLegend } from "./ChartLegend";
@@ -311,7 +337,7 @@ describe("chart component lifecycles", () => {
     await unmount();
   });
 
-  it("DetailChart destroys and recreates after 20 data switches", async () => {
+  it("DetailChart reuses one instance across 20 data switches", async () => {
     const { container, unmount } = await mount(DetailProps({ upper: 3.6 }));
     const target = container.firstChild;
     expect(mocks.createDetailChart).toHaveBeenCalledTimes(1);
@@ -321,12 +347,11 @@ describe("chart component lifecycles", () => {
       });
       void target;
     }
-    expect(mocks.createDetailChart).toHaveBeenCalledTimes(21);
-    // The previous 20 chart instances were destroyed on each prop update.
-    expect(mocks.detailHandles.slice(0, 20).every((h) => h.destroy.mock.calls.length === 1)).toBe(true);
+    expect(mocks.createDetailChart).toHaveBeenCalledTimes(1);
+    expect(mocks.updateDetailChart).toHaveBeenCalledTimes(20);
+    expect(mocks.detailHandles[0].destroy).not.toHaveBeenCalled();
     await unmount();
-    expect(mocks.detailHandles[20].destroy).toHaveBeenCalledTimes(1);
-    expect(mocks.detailHandles.length).toBe(21);
+    expect(mocks.detailHandles[0].destroy).toHaveBeenCalledTimes(1);
   });
 
   it("CompareChart creates and replaces its chart with each response", async () => {
@@ -357,6 +382,22 @@ describe("chart component lifecycles", () => {
     );
     expect(mocks.createOverlayChart).toHaveBeenCalledTimes(2);
     await emptyMount.unmount();
+  });
+
+  it("CompareChart updates data in place when the selection is unchanged", async () => {
+    const { container, unmount } = await mount(
+      <CompareChart data={normalGraph} presentation={presentation} rangeSeconds={180} />,
+    );
+    expect(mocks.createOverlayChart).toHaveBeenCalledTimes(1);
+    const next = { ...normalGraph, to: "2024-01-02T04:05:00Z" };
+    await act(async () => {
+      render(<CompareChart data={next} presentation={presentation} rangeSeconds={180} />, container);
+    });
+    expect(mocks.createOverlayChart).toHaveBeenCalledTimes(1);
+    expect(mocks.updateOverlayChart).toHaveBeenCalledTimes(1);
+    expect(mocks.overlayHandles[0].destroy).not.toHaveBeenCalled();
+    await unmount();
+    expect(mocks.overlayHandles[0].destroy).toHaveBeenCalledTimes(1);
   });
 
   it("CompareChart reports render failure and clears it on the next response", async () => {
@@ -505,6 +546,50 @@ describe("MiniGraph lazy rendering", () => {
     );
     expect(container.textContent).toBe("趋势图加载失败：请求超时");
     await unmount();
+  });
+
+  it("reuses the mini chart when only the data version changes", async () => {
+    const series = normalGraph.series[0];
+    const byKey = new Map([[series.series_key, { ...series, _from: normalGraph.from, _to: normalGraph.to }]]);
+    const { container, unmount } = await mount(
+      <MiniGraph
+        seriesKeys={series.series_key}
+        ariaLabel="Alpha 中位 RTT 与标准差"
+        byKey={byKey}
+        status="ready"
+        version={1}
+        presentation={presentation}
+      />,
+    );
+    await act(async () => {
+      observerCallback?.(
+        [{ isIntersecting: true, target: observed[0] } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+    expect(mocks.createOverlayChart).toHaveBeenCalledTimes(1);
+    expect(mocks.overlayHandles[0].destroy).not.toHaveBeenCalled();
+    const updated = new Map([
+      [series.series_key, { ...series, stats: { ...series.stats, samples: 2 }, _from: normalGraph.from, _to: normalGraph.to }],
+    ]);
+    await act(async () => {
+      render(
+        <MiniGraph
+          seriesKeys={series.series_key}
+          ariaLabel="Alpha 中位 RTT 与标准差"
+          byKey={updated}
+          status="ready"
+          version={2}
+          presentation={presentation}
+        />,
+        container,
+      );
+    });
+    expect(mocks.createOverlayChart).toHaveBeenCalledTimes(1);
+    expect(mocks.updateOverlayChart).toHaveBeenCalledTimes(1);
+    expect(mocks.overlayHandles[0].destroy).not.toHaveBeenCalled();
+    await unmount();
+    expect(mocks.overlayHandles[0].destroy).toHaveBeenCalledTimes(1);
   });
 });
 

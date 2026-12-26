@@ -447,7 +447,21 @@ function chartPayloadHash(data) {
     probe_desc: s.probe_desc,
     samples: s.samples,
     interval_seconds: s.interval_seconds,
-    points: s.points,
+    // compact=1 omits nil optional point fields; normalize both encodings
+    // to the full endpoint's explicit null shape before hashing.
+    points: (s.points || []).map((p) => ({
+      t: p.t,
+      has_data: p.has_data,
+      rtt_median_ms: p.rtt_median_ms ?? null,
+      rtt_avg_ms: p.rtt_avg_ms ?? null,
+      rtt_min_ms: p.rtt_min_ms ?? null,
+      rtt_max_ms: p.rtt_max_ms ?? null,
+      rtt_stddev_ms: p.rtt_stddev_ms ?? null,
+      loss_pct: p.loss_pct ?? null,
+      round_count: p.round_count ?? null,
+      smoke_us: p.smoke_us ?? null,
+      uptime_s: p.uptime_s ?? null,
+    })),
     stats: s.stats,
   }));
   const payload = {
@@ -460,6 +474,14 @@ function chartPayloadHash(data) {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+function normalizeGraphUrl(raw) {
+  const url = new URL(raw, "http://parity.invalid");
+  const params = Array.from(url.searchParams.entries())
+    .filter(([key]) => key !== "compact")
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `${url.pathname}?${new URLSearchParams(params).toString()}`;
+}
+
 function sideBySide(a, b, out) {
   mkdirSync(dirname(out), { recursive: true });
   const r = spawnSync("magick", [a, b, "+append", out], { encoding: "utf8" });
@@ -469,7 +491,7 @@ function sideBySide(a, b, out) {
 function graphSignatures(records) {
   return records
     .map((r) => ({
-      url: r.url,
+      url: normalizeGraphUrl(r.url),
       status: r.status,
       sha256: r.sha256,
     }))

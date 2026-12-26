@@ -29,6 +29,13 @@ describe("API client", () => {
     expect(parsed.searchParams.get("uptime")).toBe("0");
     expect(parsed.searchParams.get("smoke")).toBe("0");
     expect(parsed.searchParams.get("step")).toBe("60s");
+    expect(parsed.searchParams.get("compact")).toBe("1");
+
+    const legacy = new URL(
+      graphURL({ seriesKeys: ["k"], compact: false }),
+      "http://example.test",
+    );
+    expect(legacy.searchParams.has("compact")).toBe(false);
 
     const fromTo = new URL(
       graphURL({

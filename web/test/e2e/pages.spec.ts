@@ -37,6 +37,12 @@ test("overview loads cards and mini graphs, and switches ranges", async ({ page 
   // the empty target draws an empty overlay with missing stats rather than
   // the "暂无数据" placeholder (which is only for absent series).
   await expect(emptyCard.locator(".mini-graph")).toContainText("— av md");
+  const alphaCanvas = await page
+    .locator(".target-card", { hasText: "Alpha" })
+    .locator(".mini-graph canvas")
+    .first()
+    .elementHandle();
+  expect(alphaCanvas).not.toBeNull();
 
   for (const range of ["3h", "24h", "30d"]) {
     await page.locator(`#overview-range-buttons button[data-range="${range}"]`).click();
@@ -46,6 +52,18 @@ test("overview loads cards and mini graphs, and switches ranges", async ({ page 
     ).toHaveClass(/active/);
     await expectAllMiniGraphs(page);
   }
+  expect(await alphaCanvas!.evaluate((el) => el.isConnected)).toBe(true);
+  const targetEntries = await page.evaluate(() =>
+    performance
+      .getEntriesByType("resource")
+      .filter((entry) => new URL(entry.name).pathname === "/api/v1/targets")
+      .map((entry) => ({
+        initiatorType: (entry as PerformanceResourceTiming).initiatorType,
+        transferSize: (entry as PerformanceResourceTiming).transferSize,
+        decodedBodySize: (entry as PerformanceResourceTiming).decodedBodySize,
+      })),
+  );
+  expect(targetEntries).toHaveLength(1);
   expect(errors).toEqual([]);
 });
 
@@ -74,6 +92,16 @@ test("target detail stacks tiers, switches quick ranges and navigator", async ({
     await expect(page.locator("#detail-quick")).toBeVisible();
     await expect(page.locator("#chart-message")).toContainText(`${title}：可框选放大`);
     await expectChartVisible(page, "#detail-quick");
+    if (range === "6h") {
+      const quickCanvas = await page.locator("#detail-quick canvas").first().elementHandle();
+      await page.locator(`#detail-range-buttons button[data-range="24h"]`).click();
+      await expect(page.locator("#chart-message")).toContainText("Last 24 Hours：可框选放大");
+      expect(await quickCanvas?.evaluate((el) => el.isConnected)).toBe(true);
+      // Continue the matrix from 6h would repeat it; return to 6h then let
+      // the next iteration visit 24h normally without duplicating requests.
+      await page.locator(`#detail-range-buttons button[data-range="6h"]`).click();
+      await expect(page.locator("#chart-message")).toContainText("Last 6 Hours：可框选放大");
+    }
   }
 
   // Clicking the active range returns to the configured tier stack.
@@ -129,6 +157,10 @@ test("compare adds, removes and redraws selected series", async ({ page }) => {
   await expect(page.locator("#compare-legend .legend-item")).toHaveCount(2);
   await expect(page.locator("#compare-legend")).toContainText("Beta");
   await expectChartVisible(page, "#multihost-chart");
+  const compareCanvas = await page
+    .locator("#multihost-chart canvas")
+    .first()
+    .elementHandle();
 
   await page.locator("#compare-panel button[data-range='3h']").click();
   await expect(
@@ -136,6 +168,7 @@ test("compare adds, removes and redraws selected series", async ({ page }) => {
   ).toHaveClass(/active/);
   await expect(page.locator("#compare-message")).toContainText("3 小时");
   await expectChartVisible(page, "#multihost-chart");
+  expect(await compareCanvas?.evaluate((el) => el.isConnected)).toBe(true);
 
   await alphaBox.uncheck();
   await page.locator(".compare-form button[type=submit]").click();

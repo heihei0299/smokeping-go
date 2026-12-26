@@ -8,11 +8,12 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node scripts/precompress-dist.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "capture:charts": "node scripts/chart-parity/capture.mjs"
+    "capture:charts": "node scripts/chart-parity/capture.mjs",
+    "perf:bundle": "node scripts/perf/bundle-size.mjs"
   },
   "dependencies": {
     "preact": "11.3.0",
