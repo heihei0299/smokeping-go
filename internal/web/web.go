@@ -71,7 +71,8 @@ type Server struct {
 	targetTmpl  *template.Template
 	compareTmpl *template.Template
 	assetHash   map[string]string
-	staticFS    fs.FS
+	staticData  map[string][]byte
+	staticGzip  map[string][]byte
 
 	readLimiter  *keyedLimiter
 	agentIPLimit *keyedLimiter
@@ -83,6 +84,9 @@ type Server struct {
 	authMu     sync.Mutex
 	authRT     *config.Runtime
 	authTokens []agentTokenEntry
+
+	viewsMu     sync.Mutex
+	viewsFlight *viewsCall
 
 	// Test seams for agent sync response encoding and timestamp stamping.
 	// Nil uses the real helpers.
@@ -106,6 +110,8 @@ func New(deps Deps) *Server {
 		panic(fmt.Sprintf("web: embedded static FS: %v", err))
 	}
 	hashes := make(map[string]string)
+	staticData := make(map[string][]byte)
+	staticGzip := make(map[string][]byte)
 	entries, err := fs.ReadDir(staticFS, ".")
 	if err == nil {
 		for _, e := range entries {
@@ -116,12 +122,19 @@ func New(deps Deps) *Server {
 			if err != nil {
 				continue
 			}
+			staticData[e.Name()] = b
 			sum := sha256.Sum256(b)
 			hashes[e.Name()] = hex.EncodeToString(sum[:4])
+			if compressibleContentType(mime.TypeByExtension(path.Ext(e.Name()))) {
+				if gz, gerr := gzipBytes(b); gerr == nil {
+					staticGzip[e.Name()] = gz
+				}
+			}
 		}
 	}
 	s := &Server{
-		deps: deps, mux: http.NewServeMux(), assetHash: hashes, staticFS: staticFS,
+		deps: deps, mux: http.NewServeMux(), assetHash: hashes,
+		staticData: staticData, staticGzip: staticGzip,
 		readLimiter:  newKeyedLimiter(30, 120),
 		agentIPLimit: newKeyedLimiter(20, 60),
 		agentIDLimit: newKeyedLimiter(20, 60),
@@ -196,6 +209,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if r.Method == http.MethodGet && acceptsGzip(r) &&
+		!strings.HasPrefix(r.URL.Path, "/static/") &&
+		!strings.HasPrefix(r.URL.Path, "/api/v1/agent/") {
+		cw := newCompressWriter(w, r)
+		s.mux.ServeHTTP(cw, r)
+		cw.finish()
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -209,8 +230,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(s.staticFS, name)
-	if err != nil {
+	data, ok := s.staticData[name]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -221,6 +242,11 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
 		w.Header().Set("Content-Type", ct)
+	}
+	if gz, ok := s.staticGzip[name]; ok && acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		data = gz
 	}
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }

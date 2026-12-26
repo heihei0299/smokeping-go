@@ -1767,6 +1767,8 @@
       q.set("to", opts.to);
     }
     if (opts.step) q.set("step", opts.step);
+    if (opts.uptime === false) q.set("uptime", "0");
+    if (opts.smoke === false) q.set("smoke", "0");
     const response = await fetch(`/api/v1/graph?${q.toString()}`, {
       headers: { Accept: "application/json" },
       cache: "no-store",
@@ -1824,7 +1826,7 @@
     }
     if (!keys.length) return;
     const chunks = [];
-    for (let i = 0; i < keys.length; i += 12) chunks.push(keys.slice(i, i + 12));
+    for (let i = 0; i < keys.length; i += 24) chunks.push(keys.slice(i, i + 24));
     // Overview graphs honour a valid start/end pair from the URL (navigator
     // style); otherwise they use the configured overview.range.
     const nav = parseRangeParams(window.location.search);
@@ -1835,6 +1837,8 @@
     const query = {
       from: new Date(fromSec * 1000).toISOString(),
       to: new Date(toSec * 1000).toISOString(),
+      uptime: false,
+      smoke: false,
     };
     Promise.all(
       // Use from/to because the configured overview range (10h by default) is
@@ -1848,11 +1852,61 @@
             byKey.set(s.series_key, { ...s, _from: res.from, _to: res.to });
           }
         }
-        for (const el of minis) renderMini(el, byKey);
+        renderMinisLazily(minis, byKey);
       })
       .catch((err) => {
         for (const el of minis) el.textContent = `趋势图加载失败：${err && err.message ? err.message : "未知错误"}`;
       });
+  }
+
+  function renderMinisLazily(minis, byKey) {
+    if (typeof IntersectionObserver === "undefined") {
+      for (const el of minis) renderMini(el, byKey);
+      return;
+    }
+    const pending = new WeakMap();
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const render = pending.get(entry.target);
+        observer.unobserve(entry.target);
+        pending.delete(entry.target);
+        if (render) render();
+      }
+    }, { rootMargin: "300px 0px" });
+    for (const el of minis) {
+      pending.set(el, () => renderMini(el, byKey));
+      observer.observe(el);
+    }
+  }
+
+  const miniPlotState = new WeakMap();
+  let miniResizeObserver = null;
+
+  function watchMiniResize(el, plotEl, plot) {
+    if (typeof ResizeObserver === "undefined") return;
+    if (!miniResizeObserver) {
+      miniResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const state = miniPlotState.get(entry.target);
+          if (!state) continue;
+          if (!entry.target.isConnected) {
+            clearTimeout(state.timer);
+            miniPlotState.delete(entry.target);
+            miniResizeObserver.unobserve(entry.target);
+            continue;
+          }
+          clearTimeout(state.timer);
+          state.timer = setTimeout(() => {
+            if (!state.plotEl.isConnected) return;
+            const width = fitChartWidth(PRESENTATION.overview.width, state.plotEl);
+            state.plot.setSize({ width, height: PRESENTATION.overview.height });
+          }, 120);
+        }
+      });
+    }
+    miniPlotState.set(el, { plotEl, plot, timer: null });
+    miniResizeObserver.observe(el);
   }
 
   function renderMini(el, byKey) {
@@ -1898,23 +1952,7 @@
       legendItem(labels[i], PRESENTATION.colors[i % PRESENTATION.colors.length], s.stats, "overview")
     ));
     el.appendChild(buildFooter(present, present[0]._to));
-    if (typeof ResizeObserver !== "undefined" && plot) {
-      let timer = null;
-      const observer = new ResizeObserver(() => {
-        if (!el.isConnected) {
-          clearTimeout(timer);
-          observer.disconnect();
-          return;
-        }
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          if (!plotEl.isConnected) return;
-          const width = fitChartWidth(PRESENTATION.overview.width, plotEl);
-          plot.setSize({ width, height: PRESENTATION.overview.height });
-        }, 120);
-      });
-      observer.observe(el);
-    }
+    if (plot) watchMiniResize(el, plotEl, plot);
   }
 
   function initCompare(panel) {
@@ -2009,6 +2047,10 @@
       for (const k of keys) q.append("series_key", k);
       q.set("from", new Date(fromSec * 1000).toISOString());
       q.set("to", new Date(toSec * 1000).toISOString());
+      // Compare charts use only median/stddev; skip the heavier smoke ranks
+      // and uptime-change lookup on the server.
+      q.set("uptime", "0");
+      q.set("smoke", "0");
       message.textContent = `正在加载${opts.label}数据…`;
       try {
         const response = await fetch(`/api/v1/graph?${q.toString()}`, {

@@ -147,11 +147,19 @@ type rankState struct {
 }
 
 func readRankState(ctx context.Context, tx *sql.Tx, table string, k rollupKey) (rankState, error) {
+	return scanRankState(table, tx.QueryRowContext(ctx, `
+		SELECT rank_sum_us, rank_n, rank_known FROM `+table+`
+		WHERE series_id=? AND bucket=?`, k.seriesID, k.bucket))
+}
+
+func readRankStatePrepared(ctx context.Context, stmt *sql.Stmt, table string, k rollupKey) (rankState, error) {
+	return scanRankState(table, stmt.QueryRowContext(ctx, k.seriesID, k.bucket))
+}
+
+func scanRankState(table string, row *sql.Row) (rankState, error) {
 	var sumBuf, countBuf []byte
 	var known int64
-	err := tx.QueryRowContext(ctx, `
-		SELECT rank_sum_us, rank_n, rank_known FROM `+table+`
-		WHERE series_id=? AND bucket=?`, k.seriesID, k.bucket).Scan(&sumBuf, &countBuf, &known)
+	err := row.Scan(&sumBuf, &countBuf, &known)
 	if errors.Is(err, sql.ErrNoRows) {
 		return rankState{}, nil
 	}
@@ -178,13 +186,7 @@ func readRankState(ctx context.Context, tx *sql.Tx, table string, k rollupKey) (
 }
 
 func writeRankState(ctx context.Context, tx *sql.Tx, table string, k rollupKey, sums, counts []uint64, known bool) error {
-	var sumBuf, countBuf any
-	flag := 0
-	if known && len(counts) > 0 {
-		sumBuf = encodeRankU64(sums)
-		countBuf = encodeRankU64(counts)
-		flag = 1
-	}
+	sumBuf, countBuf, flag := rankStateArgs(sums, counts, known)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE `+table+` SET rank_sum_us=?, rank_n=?, rank_known=?
 		WHERE series_id=? AND bucket=?`, sumBuf, countBuf, flag, k.seriesID, k.bucket); err != nil {
@@ -193,16 +195,49 @@ func writeRankState(ctx context.Context, tx *sql.Tx, table string, k rollupKey, 
 	return nil
 }
 
+func writeRankStatePrepared(ctx context.Context, stmt *sql.Stmt, table string, k rollupKey, sums, counts []uint64, known bool) error {
+	sumBuf, countBuf, flag := rankStateArgs(sums, counts, known)
+	if _, err := stmt.ExecContext(ctx, sumBuf, countBuf, flag, k.seriesID, k.bucket); err != nil {
+		return fmt.Errorf("storage: write %s rank state: %w", table, err)
+	}
+	return nil
+}
+
+func rankStateArgs(sums, counts []uint64, known bool) (sumBuf, countBuf any, flag int) {
+	if known && len(counts) > 0 {
+		sumBuf = encodeRankU64(sums)
+		countBuf = encodeRankU64(counts)
+		flag = 1
+	}
+	return sumBuf, countBuf, flag
+}
+
 // refreshFullRank recomputes a full-rebuild bucket's rank aggregate from all
 // raw rounds still present in it. Rounds without per-sample data are ignored
 // (same rule as the raw query path); a bucket with none stays unknown.
 func refreshFullRank(ctx context.Context, tx *sql.Tx, table string, k rollupKey, width int64) error {
+	sums, counts, err := fullRankVectors(ctx, tx, table, k, width)
+	if err != nil {
+		return err
+	}
+	return writeRankState(ctx, tx, table, k, sums, counts, len(counts) > 0)
+}
+
+func refreshFullRankPrepared(ctx context.Context, tx *sql.Tx, stmt *sql.Stmt, table string, k rollupKey, width int64) error {
+	sums, counts, err := fullRankVectors(ctx, tx, table, k, width)
+	if err != nil {
+		return err
+	}
+	return writeRankStatePrepared(ctx, stmt, table, k, sums, counts, len(counts) > 0)
+}
+
+func fullRankVectors(ctx context.Context, tx *sql.Tx, table string, k rollupKey, width int64) ([]uint64, []uint64, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT pings_us, sent, recv FROM rounds
 		WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
 		ORDER BY scheduled_at`, k.seriesID, k.bucket, k.bucket+width)
 	if err != nil {
-		return fmt.Errorf("storage: read %s bucket pings: %w", table, err)
+		return nil, nil, fmt.Errorf("storage: read %s bucket pings: %w", table, err)
 	}
 	var sums, counts []uint64
 	for rows.Next() {
@@ -210,25 +245,25 @@ func refreshFullRank(ctx context.Context, tx *sql.Tx, table string, k rollupKey,
 		var sent, recv int64
 		if err := rows.Scan(&buf, &sent, &recv); err != nil {
 			rows.Close()
-			return fmt.Errorf("storage: scan %s bucket pings: %w", table, err)
+			return nil, nil, fmt.Errorf("storage: scan %s bucket pings: %w", table, err)
 		}
 		pings, err := decodePingsUS(buf)
 		if err != nil {
 			rows.Close()
-			return fmt.Errorf("storage: decode rounds.pings_us: %w", err)
+			return nil, nil, fmt.Errorf("storage: decode rounds.pings_us: %w", err)
 		}
 		if len(pings) > 0 && !validStoredPings(pings) {
 			rows.Close()
-			return fmt.Errorf("storage: invalid stored pings_us in series %d bucket %d", k.seriesID, k.bucket)
+			return nil, nil, fmt.Errorf("storage: invalid stored pings_us in series %d bucket %d", k.seriesID, k.bucket)
 		}
 		sums, counts = accumulatePings(sums, counts, pings, rankOffset(int(sent), int(recv)))
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return fmt.Errorf("storage: iterate %s bucket pings: %w", table, err)
+		return nil, nil, fmt.Errorf("storage: iterate %s bucket pings: %w", table, err)
 	}
 	rows.Close()
-	return writeRankState(ctx, tx, table, k, sums, counts, len(counts) > 0)
+	return sums, counts, nil
 }
 
 func validStoredPings(pings []uint32) bool {

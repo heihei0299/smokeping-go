@@ -1164,6 +1164,75 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 	}
 }
 
+func TestGraphAPIOmitsSmokeAndUptimeWhenRequested(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := storage.Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	store, err := storage.Open(filepath.Join(t.TempDir(), "graph-omit.db"), ret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.SetClock(func() time.Time { return base })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 2, Interval: time.Minute}
+	target := model.TargetSpec{ID: "alpha", Title: "alpha", Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}
+	a := model.AssignmentFor(target, probe)
+	rt.Targets = []model.TargetSpec{target}
+	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
+	rt.Assignments = []model.Assignment{a}
+	if err := store.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.IngestRounds(ctx, []model.Round{{
+		SeriesKey: a.SeriesKey, ScheduledAt: base, Sent: 2, Received: 2,
+		RTTMinUS: 1000, RTTMedianUS: 2000, RTTAvgUS: 2000, RTTMaxUS: 3000,
+		RTTStddevUS: 500, DurationMS: 10, Resolved: "192.0.2.1",
+		PingsUS: []uint32{1000, 3000},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+	from := base.Format(time.RFC3339)
+	to := base.Add(time.Minute).Format(time.RFC3339)
+	type payload struct {
+		Series []struct {
+			Points []map[string]any `json:"points"`
+		} `json:"series"`
+	}
+	load := func(extra string) payload {
+		t.Helper()
+		path := "/api/v1/graph?step=1m&from=" + from + "&to=" + to + "&series_key=" + a.SeriesKey + extra
+		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("graph status = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var out payload
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Series) != 1 || len(out.Series[0].Points) != 1 {
+			t.Fatalf("unexpected response: %s", rec.Body.String())
+		}
+		return out
+	}
+	full := load("").Series[0].Points[0]
+	if full["smoke_us"] == nil || full["uptime_s"] == nil {
+		t.Fatalf("full graph point missing smoke/uptime: %+v", full)
+	}
+	lean := load("&smoke=0&uptime=0").Series[0].Points[0]
+	if _, ok := lean["smoke_us"]; ok {
+		t.Fatalf("smoke=0 still returned smoke_us: %+v", lean)
+	}
+	if lean["uptime_s"] != nil {
+		t.Fatalf("uptime=0 still returned uptime_s: %+v", lean)
+	}
+	if lean["rtt_median_ms"] != full["rtt_median_ms"] {
+		t.Fatalf("lean median changed: %+v vs %+v", lean, full)
+	}
+}
+
 func TestGraphAPIStatsSamplesAndValidation(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)

@@ -98,6 +98,52 @@ func (s *Store) LookupSeries(ctx context.Context, key string) (model.SeriesMeta,
 	return scanSeries(row.Scan)
 }
 
+// LookupSeriesMany resolves several series keys with one query. Missing keys
+// are absent from the returned map; callers that need per-key errors can
+// check membership. The order of keys is otherwise preserved by the caller.
+func (s *Store) LookupSeriesMany(ctx context.Context, keys []string) (map[string]model.SeriesMeta, error) {
+	out := make(map[string]model.SeriesMeta, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	unique := make([]string, 0, len(keys))
+	args := make([]any, 0, len(keys))
+	for _, key := range keys {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, key)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
+	for _, key := range unique {
+		args = append(args, key)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, series_key, target_id, probe_name, agent_id, host, probe_type,
+			port, mode, family, target_title, group_name, created_at, retired_at
+		FROM series WHERE series_key IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: lookup series batch: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		meta, err := scanSeries(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out[meta.Key] = meta
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: iterate series batch: %w", err)
+	}
+	return out, nil
+}
+
 type scanner func(dest ...any) error
 
 func scanSeries(scan scanner) (model.SeriesMeta, error) {
@@ -130,6 +176,16 @@ type SeriesStatus struct {
 // rollup bucket is converted into an aggregate round so the UI keeps showing
 // the last known status instead of no data.
 func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]SeriesStatus, error) {
+	return s.listSeriesStatuses(ctx, includeRetired, "")
+}
+
+// ListSeriesStatusesForTarget is the target-scoped version used by the
+// detail page so it does not load every series in the deployment.
+func (s *Store) ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]SeriesStatus, error) {
+	return s.listSeriesStatuses(ctx, includeRetired, targetID)
+}
+
+func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, targetID string) ([]SeriesStatus, error) {
 	query := `
 		SELECT s.id, s.series_key, s.target_id, s.probe_name, s.agent_id, s.host,
 			s.probe_type, s.port, s.mode, s.family, s.target_title, s.group_name,
@@ -151,11 +207,20 @@ func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]
 		LEFT JOIN rollup_1h r1 ON r1.series_id=s.id AND r1.bucket=(
 			SELECT MAX(bucket) FROM rollup_1h WHERE series_id=s.id
 		)`
+	var conds []string
+	var args []any
 	if !includeRetired {
-		query += ` WHERE s.retired_at=0`
+		conds = append(conds, `s.retired_at=0`)
+	}
+	if targetID != "" {
+		conds = append(conds, `s.target_id=?`)
+		args = append(args, targetID)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
 	query += ` ORDER BY s.group_name, s.target_id, s.probe_name, s.series_key`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list series: %w", err)
 	}

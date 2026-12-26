@@ -37,6 +37,8 @@ type App struct {
 	store       *storage.Store
 	resolver    *resolve.Resolver
 	scheduler   *scheduler.Scheduler
+	batcher     *roundBatcher
+	alertWake   chan struct{}
 	alerts      alertEvaluator
 	dispatcher  *notify.Dispatcher
 	ingestMu    sync.Mutex
@@ -170,7 +172,9 @@ func New(cfgPath string, rt *config.Runtime, version string, logger *slog.Logger
 	}
 	app.rt.Store(rt)
 	app.alerts = alert.New(store, logger)
-	app.scheduler = scheduler.New(rt.Server.Workers, "", resolver, app, logger)
+	app.alertWake = make(chan struct{}, 1)
+	app.batcher = newRoundBatcher(app)
+	app.scheduler = scheduler.New(rt.Server.Workers, "", resolver, scheduledRoundHandler{app: app}, logger)
 	app.scheduleUpdateFn = app.scheduler.Update
 	app.registerSeriesFn = store.RegisterAssignments
 	app.pruneAlertStatesFn = store.PruneAlertStates
@@ -223,6 +227,9 @@ func (a *App) runBeforeClose() {
 // App without Run must call Close. A registered before-close hook runs first.
 func (a *App) Close() error {
 	a.runBeforeClose()
+	if a.batcher != nil {
+		a.batcher.stopAndWait()
+	}
 	if a.storeClosed.Swap(true) {
 		return nil
 	}
@@ -416,6 +423,7 @@ func (a *App) alertLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-a.alertWake:
 		}
 	}
 }
@@ -444,7 +452,7 @@ func (a *App) Round(ctx context.Context, asg model.Assignment, round model.Round
 	if round.SeriesKey == "" {
 		round.SeriesKey = asg.SeriesKey
 	}
-	if _, err := a.ingest(ctx, []model.Round{round}); err != nil && ctx.Err() == nil {
+	if err := a.batcher.submit(ctx, round, true); err != nil && ctx.Err() == nil {
 		a.logger.Error("ingest local round", "series", asg.SeriesKey, "err", err)
 	}
 }
@@ -461,6 +469,13 @@ func (a *App) Infra(ctx context.Context, asg model.Assignment, at time.Time, det
 }
 
 func (a *App) ingest(ctx context.Context, rounds []model.Round) (storage.IngestResult, error) {
+	return a.ingestRounds(ctx, rounds, true)
+}
+
+// ingestRounds serializes writes and optionally evaluates alerts inline.
+// Scheduler batches use evaluateAlerts=false and wake the durable alert queue
+// worker instead, so a slow alert pass cannot delay measurement persistence.
+func (a *App) ingestRounds(ctx context.Context, rounds []model.Round, evaluateAlerts bool) (storage.IngestResult, error) {
 	a.ingestMu.Lock()
 	defer a.ingestMu.Unlock()
 	opts := storage.IngestOptions{}
@@ -474,14 +489,17 @@ func (a *App) ingest(ctx context.Context, rounds []model.Round) (storage.IngestR
 	a.roundsInserted.Add(uint64(len(res.Inserted)))
 	a.roundsDuplicate.Add(uint64(res.Duplicates))
 	a.roundsRejected.Add(uint64(len(res.Rejected)))
-	// Alert evaluation is driven by the durable pending queue written in the
-	// ingest transaction, not only by res.Inserted. Duplicates therefore still
-	// complete an evaluation that previously failed, and the request context
-	// cannot cancel it halfway.
-	evalCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	a.processPendingAlerts(evalCtx)
-	cancel()
-	a.dispatcher.Wake()
+	if evaluateAlerts {
+		// Alert evaluation is driven by the durable pending queue written in
+		// the ingest transaction, not only by res.Inserted. Duplicates
+		// therefore still complete an evaluation that previously failed, and
+		// the request context cannot cancel it halfway.
+		evalCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		a.processPendingAlerts(evalCtx)
+		cancel()
+	} else {
+		a.wakeAlerts()
+	}
 	return res, nil
 }
 
@@ -491,6 +509,11 @@ func (a *App) ingest(ctx context.Context, rounds []model.Round) (storage.IngestR
 func (a *App) processPendingAlerts(ctx context.Context) {
 	a.evalMu.Lock()
 	defer a.evalMu.Unlock()
+	defer func() {
+		if a.dispatcher != nil {
+			a.dispatcher.Wake()
+		}
+	}()
 	const batch = 200
 	for {
 		if ctx.Err() != nil {
@@ -520,6 +543,16 @@ func (a *App) processPendingAlerts(ctx context.Context) {
 		// Every returned row was either completed, dropped for a retired
 		// series, or deferred into the future. Re-querying picks up the next
 		// round of each series now that its barrier round has advanced.
+	}
+}
+
+func (a *App) wakeAlerts() {
+	if a.alertWake == nil {
+		return
+	}
+	select {
+	case a.alertWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -646,7 +679,9 @@ func (a *App) SyncAgent(ctx context.Context, agentID string, req agentproto.Sync
 		}
 		valid = append(valid, r)
 	}
-	res, err := a.ingest(ctx, valid)
+	// The agent response waits for the durable round commit but not for the
+	// alert pass; the persisted pending queue wakes the alert worker.
+	res, err := a.ingestRounds(ctx, valid, false)
 	if err != nil {
 		return resp, err
 	}

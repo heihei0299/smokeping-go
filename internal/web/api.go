@@ -5,7 +5,9 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/config"
@@ -18,7 +20,7 @@ func (s *Server) handleAPITargets(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	targets, _, err := s.buildViews(r.Context(), rt)
+	targets, _, err := s.buildViewsShared(r.Context(), rt)
 	if err != nil {
 		s.deps.Logger.Error("api targets", "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to read measurement data")
@@ -91,7 +93,11 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	res, err := s.deps.Store.QueryPoints(r.Context(), key, from, to, step)
+	pointOpts := storage.PointQueryOptions{
+		OmitSmoke:  q.Get("smoke") == "0",
+		OmitUptime: q.Get("uptime") == "0",
+	}
+	res, err := s.deps.Store.QueryPointsForSeries(r.Context(), meta, from, to, step, pointOpts)
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrSeriesNotFound):
@@ -119,9 +125,11 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	normalizeSmoke(res.Points, samples)
-	if countSmoke(res.Points) > maxSmokeValues {
-		clearSmoke(res.Points)
+	if !pointOpts.OmitSmoke {
+		normalizeSmoke(res.Points, samples)
+		if countSmoke(res.Points) > maxSmokeValues {
+			clearSmoke(res.Points)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"series":           meta,
@@ -357,21 +365,74 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 	} else {
 		step = autoStep(rt.Storage, from, to, now)
 	}
-	out := make([]graphSeries, 0, len(keys))
-	smokeValues := 0
+	metas, err := s.deps.Store.LookupSeriesMany(r.Context(), keys)
+	if err != nil {
+		s.deps.Logger.Error("lookup series batch", "err", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to read series")
+		return
+	}
 	for _, key := range keys {
-		meta, err := s.deps.Store.LookupSeries(r.Context(), key)
-		if err != nil {
-			if errors.Is(err, storage.ErrSeriesNotFound) {
-				writeAPIError(w, http.StatusNotFound, "series not found")
-			} else {
-				s.deps.Logger.Error("lookup series", "err", err)
-				writeAPIError(w, http.StatusInternalServerError, "failed to read series")
-			}
+		if _, ok := metas[key]; !ok {
+			writeAPIError(w, http.StatusNotFound, "series not found")
 			return
 		}
-		res, err := s.deps.Store.QueryPoints(r.Context(), key, from, to, step)
-		if err != nil {
+	}
+
+	type probeInfo struct {
+		samples  int
+		desc     string
+		interval int64
+	}
+	probes := make(map[string]probeInfo, len(keys))
+	for i := range rt.Assignments {
+		a := &rt.Assignments[i]
+		if _, ok := probes[a.SeriesKey]; ok {
+			continue
+		}
+		probes[a.SeriesKey] = probeInfo{
+			samples:  a.Probe.Samples,
+			desc:     probeDescription(a.Probe),
+			interval: int64(a.Probe.Interval / time.Second),
+		}
+	}
+
+	omitSmoke := q.Get("smoke") == "0"
+	omitUptime := q.Get("uptime") == "0"
+	pointOpts := storage.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
+	type queryResult struct {
+		points []model.Point
+		err    error
+	}
+	results := make([]queryResult, len(keys))
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 4 {
+		workers = 4
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(keys) {
+		workers = len(keys)
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i := range keys {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			res, err := s.deps.Store.QueryPointsForSeries(
+				r.Context(), metas[keys[i]], from, to, step, pointOpts)
+			results[i] = queryResult{points: res.Points, err: err}
+		}(i)
+	}
+	wg.Wait()
+
+	out := make([]graphSeries, 0, len(keys))
+	smokeValues := 0
+	for i, key := range keys {
+		if err := results[i].err; err != nil {
 			switch {
 			case errors.Is(err, storage.ErrBadRange),
 				errors.Is(err, storage.ErrTooManyPoints),
@@ -385,27 +446,20 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		samples := 0
-		probeDesc := ""
-		intervalSeconds := int64(0)
-		for i := range rt.Assignments {
-			if rt.Assignments[i].SeriesKey == key {
-				samples = rt.Assignments[i].Probe.Samples
-				probeDesc = probeDescription(rt.Assignments[i].Probe)
-				intervalSeconds = int64(rt.Assignments[i].Probe.Interval / time.Second)
-				break
-			}
+		info := probes[key]
+		points := results[i].points
+		if !omitSmoke {
+			normalizeSmoke(points, info.samples)
+			smokeValues += countSmoke(points)
 		}
-		normalizeSmoke(res.Points, samples)
-		smokeValues += countSmoke(res.Points)
 		out = append(out, graphSeries{
 			SeriesKey:       key,
-			Meta:            meta,
-			Points:          res.Points,
-			Samples:         samples,
-			ProbeDesc:       probeDesc,
-			IntervalSeconds: intervalSeconds,
-			Stats:           computeGraphStats(res.Points),
+			Meta:            metas[key],
+			Points:          points,
+			Samples:         info.samples,
+			ProbeDesc:       info.desc,
+			IntervalSeconds: info.interval,
+			Stats:           computeGraphStats(points),
 		})
 	}
 	if smokeValues > maxSmokeValues {

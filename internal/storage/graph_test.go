@@ -894,3 +894,118 @@ func TestQueryMergesKnownRankRowsWhenSomeRollupRowsLegacy(t *testing.T) {
 	}
 	smokeAt(t, res.Points[0])
 }
+
+func TestQueryOptionsOmitSmokeAndUptime(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	r := roundWithPings(a, base, 2, 2, []uint32{1000, 2000})
+	r.Resolved = "192.0.2.1"
+	if _, err := s.IngestRounds(ctx, []model.Round{r}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{roundWithPings(a, base.Add(5*time.Minute), 2, 2, []uint32{3000, 4000})}); err != nil {
+		t.Fatal(err)
+	}
+
+	metas, err := s.LookupSeriesMany(ctx, []string{a.SeriesKey, "missing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, ok := metas[a.SeriesKey]
+	if !ok || len(metas) != 1 {
+		t.Fatalf("batch lookup = %+v, want only %s", metas, a.SeriesKey)
+	}
+	if _, ok := metas["missing"]; ok {
+		t.Fatal("missing key unexpectedly present")
+	}
+
+	check := func(label string, from, to time.Time, step time.Duration) {
+		t.Helper()
+		full, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{})
+		if err != nil {
+			t.Fatalf("%s full: %v", label, err)
+		}
+		if len(full.Points) == 0 || full.Points[0].SmokeUS == nil || full.Points[0].UptimeS == nil {
+			t.Fatalf("%s full point lost smoke/uptime: %+v", label, full.Points)
+		}
+		lean, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{OmitSmoke: true, OmitUptime: true})
+		if err != nil {
+			t.Fatalf("%s lean: %v", label, err)
+		}
+		if len(lean.Points) != len(full.Points) {
+			t.Fatalf("%s lean points = %d, want %d", label, len(lean.Points), len(full.Points))
+		}
+		for i := range lean.Points {
+			if lean.Points[i].SmokeUS != nil || lean.Points[i].UptimeS != nil {
+				t.Fatalf("%s lean point kept omitted fields: %+v", label, lean.Points[i])
+			}
+			if (lean.Points[i].RTTMedian == nil) != (full.Points[i].RTTMedian == nil) ||
+				(lean.Points[i].RTTMedian != nil && *lean.Points[i].RTTMedian != *full.Points[i].RTTMedian) {
+				t.Fatalf("%s lean median mismatch at %d: %+v vs %+v", label, i, lean.Points[i], full.Points[i])
+			}
+		}
+	}
+	check("raw", base, base.Add(5*time.Minute), time.Minute)
+
+	s.SetClock(func() time.Time { return base.Add(3 * time.Hour) })
+	check("rollup", base, base.Add(5*time.Minute), 5*time.Minute)
+}
+
+func TestIngestRepairsMissingRollupRowFromAllRetainedRounds(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 48 * time.Hour, Rollup5m: 30 * 24 * time.Hour, Rollup1h: 365 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundWithPings(a, base, 2, 2, []uint32{1000, 2000}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a damaged/missing rollup row while raw history is intact.
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM `+table+`
+			WHERE series_id=(SELECT id FROM series WHERE series_key=?)`, a.SeriesKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundWithPings(a, base.Add(time.Minute), 2, 2, []uint32{3000, 4000}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		table string
+		width int64
+	}{
+		{"rollup_5m", 300}, {"rollup_1h", 3600},
+	} {
+		var sent, valid int
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT sent_sum, valid_rounds FROM `+tc.table+`
+			WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND bucket=?`,
+			a.SeriesKey, base.Unix()).Scan(&sent, &valid); err != nil {
+			t.Fatalf("%s row: %v", tc.table, err)
+		}
+		if sent != 4 || valid != 2 {
+			t.Fatalf("%s repaired sent=%d valid=%d, want 4/2", tc.table, sent, valid)
+		}
+	}
+	s.SetClock(func() time.Time { return base.Add(3 * time.Hour) })
+	res, err := s.QueryPoints(ctx, a.SeriesKey, base, base.Add(5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || res.Points[0].SmokeUS == nil {
+		t.Fatalf("repaired rollup smoke missing: %+v", res.Points)
+	}
+}

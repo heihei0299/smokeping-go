@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -242,10 +243,41 @@ func (s *Store) FailOutbox(ctx context.Context, id int64, attempts int, errMsg s
 
 // ListAlertStates returns the current persisted state of every rule/series.
 func (s *Store) ListAlertStates(ctx context.Context) ([]AlertState, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return s.listAlertStates(ctx, `
 		SELECT rule_name, series_key, state, fail_count, ok_count, since,
 			last_notified, updated_at, value_json
 		FROM alert_state ORDER BY rule_name, series_key`)
+}
+
+// ListAlertStatesForSeries returns alert state for only the given series.
+// Target pages use it so one target does not read every rule/series pair in
+// the deployment.
+func (s *Store) ListAlertStatesForSeries(ctx context.Context, keys []string) ([]AlertState, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	args := make([]any, 0, len(keys))
+	for _, key := range keys {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		args = append(args, key)
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	return s.listAlertStates(ctx, `
+		SELECT rule_name, series_key, state, fail_count, ok_count, since,
+			last_notified, updated_at, value_json
+		FROM alert_state WHERE series_key IN (`+placeholders+`)
+		ORDER BY rule_name, series_key`, args...)
+}
+
+func (s *Store) listAlertStates(ctx context.Context, query string, args ...any) ([]AlertState, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list alert states: %w", err)
 	}

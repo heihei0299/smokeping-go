@@ -71,7 +71,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务尚未就绪", http.StatusServiceUnavailable)
 		return
 	}
-	_, groups, err := s.buildViews(r.Context(), rt)
+	_, groups, err := s.buildViewsShared(r.Context(), rt)
 	if err != nil {
 		s.deps.Logger.Error("build target views", "err", err)
 		http.Error(w, "读取监控数据失败", http.StatusInternalServerError)
@@ -96,21 +96,21 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	targets, _, err := s.buildViews(r.Context(), rt)
-	if err != nil {
-		s.deps.Logger.Error("build target views", "err", err)
-		http.Error(w, "读取监控数据失败", http.StatusInternalServerError)
-		return
-	}
-	var target *TargetView
-	for i := range targets {
-		if targets[i].ID == id {
-			target = &targets[i]
+	targetIdx := -1
+	for i := range rt.Targets {
+		if rt.Targets[i].ID == id {
+			targetIdx = i
 			break
 		}
 	}
-	if target == nil {
+	if targetIdx < 0 {
 		http.NotFound(w, r)
+		return
+	}
+	target, records, err := s.buildTargetPageView(r.Context(), rt, rt.Targets[targetIdx])
+	if err != nil {
+		s.deps.Logger.Error("build target view", "err", err)
+		http.Error(w, "读取监控数据失败", http.StatusInternalServerError)
 		return
 	}
 	if len(target.Series) == 0 {
@@ -133,12 +133,6 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	records, err := s.buildAlertRecords(r.Context())
-	if err != nil {
-		s.deps.Logger.Error("build alert records", "err", err)
-		http.Error(w, "读取告警状态失败", http.StatusInternalServerError)
-		return
-	}
 	alerts := make([]AlertRecord, 0)
 	for _, rec := range records {
 		if rec.SeriesKey == selected.Key {
@@ -157,7 +151,7 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	s.render(w, r, "target", PageData{
-		Title: target.Title, Target: *target, Selected: selected,
+		Title: target.Title, Target: target, Selected: selected,
 		HasSelected: true, DetailRanges: detailRanges, Alerts: alerts,
 		PresentationJSON: presentationJSON(rt.Presentation),
 	})
@@ -172,7 +166,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务尚未就绪", http.StatusServiceUnavailable)
 		return
 	}
-	targets, _, err := s.buildViews(r.Context(), rt)
+	targets, _, err := s.buildViewsShared(r.Context(), rt)
 	if err != nil {
 		s.deps.Logger.Error("build compare views", "err", err)
 		http.Error(w, "读取监控数据失败", http.StatusInternalServerError)

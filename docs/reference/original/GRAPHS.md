@@ -105,7 +105,7 @@
 
 ## 2. Overview graph（总览小图）
 
-- 首页每个目标卡片一张迷你图，叠加该目标的所有探测系列；系列按 12 个一批请求 `/api/v1/graph`。
+- 首页每个目标卡片一张迷你图，叠加该目标的所有探测系列；系列按 24 个一批请求 `/api/v1/graph`，首屏外的小图按可见性懒渲染。总览与 `/compare` 请求带 `uptime=0&smoke=0`，只取绘图需要的 median/stddev/丢包字段以降低查询和响应成本。
 - 尺寸与默认范围来自 `presentation.overview`（600×50、10h）；URL `start`/`end` 有效时覆盖范围，否则 URL `range`（`3h|6h|24h|1w|30d` 等支持的档位）覆盖，最后回退 `overview.range`。首页没有 Navigator 表单，无效参数被忽略。
 - 纵轴为固定线性 `0..upper`（`upper` 由所绘数据最大 median/带端点 × 1.2 近似；无正值时为 1），`Seconds` + SI 刻度，x 轴刻度同 §1.4 为近似；不使用 `overview.max_rtt`（未实现），也无对数模式。
 - 画法：每条系列 `median` 折线 + `median ± rtt_stddev/2` 带，带填充为线色前 6 位加 `30` alpha；颜色按 `presentation.multihost.colors` 循环。没有 smoke、丢包着色、loss_background/nodata/uptime 背景。

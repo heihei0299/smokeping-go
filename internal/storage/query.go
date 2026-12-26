@@ -30,6 +30,14 @@ type PointResult struct {
 	Points    []model.Point
 }
 
+// PointQueryOptions lets callers omit data that their consumer never reads.
+// The zero value preserves the full raw/rollup and uptime payload used by
+// detail charts and the single-series API.
+type PointQueryOptions struct {
+	OmitSmoke  bool
+	OmitUptime bool
+}
+
 type bucketAgg struct {
 	sent        int64
 	recv        int64
@@ -79,6 +87,20 @@ func (a *bucketAgg) mergeMax(v *float64) {
 // contained in [from, to) because a rollup bucket cannot be partially
 // reconstructed.
 func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time.Time, step time.Duration) (PointResult, error) {
+	return s.queryPoints(ctx, seriesKey, nil, from, to, step, PointQueryOptions{})
+}
+
+// QueryPointsForSeries is QueryPoints with metadata already loaded by the
+// caller. Multi-series API handlers use it after one batched metadata lookup
+// instead of issuing one series lookup per queried graph.
+func (s *Store) QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts PointQueryOptions) (PointResult, error) {
+	if meta.ID == 0 || meta.Key == "" {
+		return PointResult{}, ErrSeriesNotFound
+	}
+	return s.queryPoints(ctx, meta.Key, &meta, from, to, step, opts)
+}
+
+func (s *Store) queryPoints(ctx context.Context, seriesKey string, loaded *model.SeriesMeta, from, to time.Time, step time.Duration, opts PointQueryOptions) (PointResult, error) {
 	res := PointResult{SeriesKey: seriesKey, From: from.UTC(), To: to.UTC(), Step: step}
 	from = from.UTC()
 	to = to.UTC()
@@ -134,9 +156,15 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		}
 	}
 
-	meta, err := s.LookupSeries(ctx, seriesKey)
-	if err != nil {
-		return res, err
+	var err error
+	meta := loaded
+	if meta == nil {
+		var m model.SeriesMeta
+		m, err = s.LookupSeries(ctx, seriesKey)
+		if err != nil {
+			return res, err
+		}
+		meta = &m
 	}
 	fromBound := from.Unix()
 	if from.Nanosecond() > 0 {
@@ -148,10 +176,14 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		// including samples before from or after to.
 		lower := ceilUnixStep(fromBound, src.width)
 		lastBucket := floorDiv(to.Unix()-src.width, src.width) * src.width
+		rankColumns := `rank_sum_us, rank_n, rank_known, NULL`
+		if opts.OmitSmoke {
+			rankColumns = `NULL, NULL, 0, NULL`
+		}
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT bucket, sent_sum, recv_sum, min_us, max_us,
 				weighted_avg_sum_us, median_sum_us, stddev_sum_us, valid_rounds, stddev_known,
-				rank_sum_us, rank_n, rank_known, NULL
+				`+rankColumns+`
 			FROM `+src.table+`
 			WHERE series_id=? AND bucket>=? AND bucket<=?
 			ORDER BY bucket`, meta.ID, lower, lastBucket)
@@ -159,6 +191,10 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		toBound := to.Unix()
 		if to.Nanosecond() != 0 {
 			toBound++
+		}
+		pingColumn := `pings_us`
+		if opts.OmitSmoke {
+			pingColumn = `NULL`
 		}
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT scheduled_at, sent, recv,
@@ -168,7 +204,7 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 				CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END,
 				CASE WHEN recv>0 THEN rtt_stddev_us ELSE 0 END,
 				CASE WHEN recv>0 THEN 1 ELSE 0 END,
-				1, NULL, NULL, 0, pings_us
+				1, NULL, NULL, 0, `+pingColumn+`
 			FROM rounds
 			WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
 			ORDER BY scheduled_at`, meta.ID, fromBound, toBound)
@@ -209,6 +245,9 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		a.valid += valid
 		if stddevKnown == 0 {
 			a.stddevUnknown = true
+		}
+		if opts.OmitSmoke {
+			continue
 		}
 		if src.rollup {
 			if rankKnown == 0 {
@@ -293,8 +332,10 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		points = append(points, p)
 	}
 	res.Points = points
-	if err := s.attachUptime(ctx, meta.ID, points); err != nil {
-		return res, err
+	if !opts.OmitUptime {
+		if err := s.attachUptime(ctx, meta.ID, points); err != nil {
+			return res, err
+		}
 	}
 	return res, nil
 }

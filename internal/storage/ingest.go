@@ -204,8 +204,8 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 		ts := r.ScheduledAt.Unix()
 		b5 := floorDiv(ts, 300) * 300
 		b1 := floorDiv(ts, 3600) * 3600
-		dirty5.addSeriesBucket(c.ref.id, b5, oldLimit.Unix(), r)
-		dirty1.addSeriesBucket(c.ref.id, b1, oldLimit.Unix(), r)
+		dirty5.addSeriesBucket(c.ref.id, b5, r)
+		dirty1.addSeriesBucket(c.ref.id, b1, r)
 	}
 	if err := recordAddressChanges(ctx, tx, addrEvents); err != nil {
 		return result, err
@@ -282,27 +282,22 @@ func (d *rollupDelta) add(r model.Round) {
 }
 
 type rollupDirty struct {
-	full  map[rollupKey]struct{}
 	delta map[rollupKey]*rollupDelta
 }
 
 func newRollupDirty() rollupDirty {
 	return rollupDirty{
-		full:  make(map[rollupKey]struct{}),
 		delta: make(map[rollupKey]*rollupDelta),
 	}
 }
 
-// addSeriesBucket selects a full rebuild when every raw round of the bucket is
-// still available. Otherwise the oldest raw data may already be pruned, so the
-// new round is merged into the existing rollup instead of rebuilding from the
-// incomplete raw remainder.
-func (d *rollupDirty) addSeriesBucket(seriesID, bucket, oldLimit int64, r model.Round) {
+// addSeriesBucket records one newly inserted raw round. The rollup is updated
+// incrementally for both wholly retained and partially pruned buckets: a full
+// rebuild on every round of a live bucket repeatedly scans and re-aggregates
+// the entire bucket, which makes ingestion quadratic in rounds per bucket.
+// Missing rollup rows are still repaired during recompute.
+func (d *rollupDirty) addSeriesBucket(seriesID, bucket int64, r model.Round) {
 	key := rollupKey{seriesID: seriesID, bucket: bucket}
-	if bucket >= oldLimit {
-		d.full[key] = struct{}{}
-		return
-	}
 	delta := d.delta[key]
 	if delta == nil {
 		delta = &rollupDelta{}
@@ -321,49 +316,49 @@ func recomputeRollups(ctx context.Context, tx *sql.Tx, dirty5, dirty1 rollupDirt
 }
 
 func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64, dirty rollupDirty) error {
-	if len(dirty.full) == 0 && len(dirty.delta) == 0 {
+	if len(dirty.delta) == 0 {
 		return nil
 	}
 	if table != "rollup_5m" && table != "rollup_1h" {
 		return fmt.Errorf("storage: invalid rollup table %q", table)
 	}
-	if len(dirty.full) > 0 {
-		del, err := tx.PrepareContext(ctx, `DELETE FROM `+table+` WHERE series_id=? AND bucket=?`)
-		if err != nil {
-			return fmt.Errorf("storage: prepare rollup delete: %w", err)
-		}
-		defer del.Close()
-		ins, err := tx.PrepareContext(ctx, `
-			INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
-				weighted_avg_sum_us,median_sum_us,stddev_sum_us,stddev_known,valid_rounds)
-			SELECT series_id, ?, SUM(sent), SUM(recv),
-				MIN(CASE WHEN recv>0 THEN rtt_min_us END),
-				MAX(CASE WHEN recv>0 THEN rtt_max_us END),
-				SUM(CASE WHEN recv>0 THEN rtt_avg_us*recv ELSE 0 END),
-				SUM(CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END),
-				SUM(CASE WHEN recv>0 THEN rtt_stddev_us ELSE 0 END),
-				1,
-				SUM(CASE WHEN recv>0 THEN 1 ELSE 0 END)
-			FROM rounds WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
-			GROUP BY series_id`)
-		if err != nil {
-			return fmt.Errorf("storage: prepare rollup insert: %w", err)
-		}
-		defer ins.Close()
-		for k := range dirty.full {
-			if _, err := del.ExecContext(ctx, k.seriesID, k.bucket); err != nil {
-				return fmt.Errorf("storage: delete %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
-			}
-			if _, err := ins.ExecContext(ctx, k.bucket, k.seriesID, k.bucket, k.bucket+width); err != nil {
-				return fmt.Errorf("storage: insert %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
-			}
-			if err := refreshFullRank(ctx, tx, table, k, width); err != nil {
-				return err
-			}
-		}
+	del, err := tx.PrepareContext(ctx, `DELETE FROM `+table+` WHERE series_id=? AND bucket=?`)
+	if err != nil {
+		return fmt.Errorf("storage: prepare rollup delete: %w", err)
 	}
-	if len(dirty.delta) > 0 {
-		up, err := tx.PrepareContext(ctx, `
+	defer del.Close()
+	ins, err := tx.PrepareContext(ctx, `
+		INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
+			weighted_avg_sum_us,median_sum_us,stddev_sum_us,stddev_known,valid_rounds)
+		SELECT series_id, ?, SUM(sent), SUM(recv),
+			MIN(CASE WHEN recv>0 THEN rtt_min_us END),
+			MAX(CASE WHEN recv>0 THEN rtt_max_us END),
+			SUM(CASE WHEN recv>0 THEN rtt_avg_us*recv ELSE 0 END),
+			SUM(CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END),
+			SUM(CASE WHEN recv>0 THEN rtt_stddev_us ELSE 0 END),
+			1,
+			SUM(CASE WHEN recv>0 THEN 1 ELSE 0 END)
+		FROM rounds WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
+		GROUP BY series_id`)
+	if err != nil {
+		return fmt.Errorf("storage: prepare rollup rebuild insert: %w", err)
+	}
+	defer ins.Close()
+	readRank, err := tx.PrepareContext(ctx, `
+		SELECT rank_sum_us, rank_n, rank_known FROM `+table+`
+		WHERE series_id=? AND bucket=?`)
+	if err != nil {
+		return fmt.Errorf("storage: prepare rollup rank read: %w", err)
+	}
+	defer readRank.Close()
+	writeRank, err := tx.PrepareContext(ctx, `
+		UPDATE `+table+` SET rank_sum_us=?, rank_n=?, rank_known=?
+		WHERE series_id=? AND bucket=?`)
+	if err != nil {
+		return fmt.Errorf("storage: prepare rollup rank write: %w", err)
+	}
+	defer writeRank.Close()
+	up, err := tx.PrepareContext(ctx, `
 			INSERT INTO `+table+`(series_id,bucket,sent_sum,recv_sum,min_us,max_us,
 				weighted_avg_sum_us,median_sum_us,stddev_sum_us,stddev_known,valid_rounds)
 			VALUES(?,?,?,?,?,?,?,?,?,1,?)
@@ -384,44 +379,51 @@ func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64
 				median_sum_us=median_sum_us+excluded.median_sum_us,
 				stddev_sum_us=stddev_sum_us+excluded.stddev_sum_us,
 				valid_rounds=valid_rounds+excluded.valid_rounds`)
+	if err != nil {
+		return fmt.Errorf("storage: prepare rollup merge: %w", err)
+	}
+	defer up.Close()
+	for k, d := range dirty.delta {
+		old, err := readRankStatePrepared(ctx, readRank, table, k)
 		if err != nil {
-			return fmt.Errorf("storage: prepare rollup merge: %w", err)
+			return err
 		}
-		defer up.Close()
-		for k, d := range dirty.delta {
-			old, err := readRankState(ctx, tx, table, k)
-			if err != nil {
+		if !old.existed {
+			// Repair a missing rollup row from every retained raw round in
+			// the bucket before the next incremental merge. This is the
+			// migration/repair fallback, not the normal per-round path.
+			if _, err := del.ExecContext(ctx, k.seriesID, k.bucket); err != nil {
+				return fmt.Errorf("storage: delete %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+			}
+			if _, err := ins.ExecContext(ctx, k.bucket, k.seriesID, k.bucket, k.bucket+width); err != nil {
+				return fmt.Errorf("storage: insert %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+			}
+			if err := refreshFullRankPrepared(ctx, tx, writeRank, table, k, width); err != nil {
 				return err
 			}
-			var minUS, maxUS any
-			if d.minUS != nil {
-				minUS = *d.minUS
-			}
-			if d.maxUS != nil {
-				maxUS = *d.maxUS
-			}
-			if _, err := up.ExecContext(ctx, k.seriesID, k.bucket, d.sentSum,
-				d.recvSum, minUS, maxUS, d.wAvgSum, d.medSum, d.stddevSum, d.valid); err != nil {
-				return fmt.Errorf("storage: merge %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
-			}
-			switch {
-			case !old.existed:
-				// A new bucket is fully described by this delta.
-				if len(d.rankN) > 0 {
-					if err := writeRankState(ctx, tx, table, k, d.rankSum, d.rankN, true); err != nil {
-						return err
-					}
-				}
-			case !old.known:
-				// A legacy bucket whose rank aggregate is unknown stays
-				// unknown: the rounds that were merged before are lost.
-			case len(d.rankN) > 0:
-				sums := addRankVectors(old.sums, d.rankSum)
-				counts := append([]uint64(nil), old.counts...)
-				counts = addRankVectors(counts, d.rankN)
-				if err := writeRankState(ctx, tx, table, k, sums, counts, true); err != nil {
-					return err
-				}
+			continue
+		}
+		var minUS, maxUS any
+		if d.minUS != nil {
+			minUS = *d.minUS
+		}
+		if d.maxUS != nil {
+			maxUS = *d.maxUS
+		}
+		if _, err := up.ExecContext(ctx, k.seriesID, k.bucket, d.sentSum,
+			d.recvSum, minUS, maxUS, d.wAvgSum, d.medSum, d.stddevSum, d.valid); err != nil {
+			return fmt.Errorf("storage: merge %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+		}
+		switch {
+		case !old.known:
+			// A legacy bucket whose rank aggregate is unknown stays unknown:
+			// the rounds that were merged before are lost.
+		case len(d.rankN) > 0:
+			sums := addRankVectors(old.sums, d.rankSum)
+			counts := append([]uint64(nil), old.counts...)
+			counts = addRankVectors(counts, d.rankN)
+			if err := writeRankStatePrepared(ctx, writeRank, table, k, sums, counts, true); err != nil {
+				return err
 			}
 		}
 	}

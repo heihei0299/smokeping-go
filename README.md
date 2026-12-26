@@ -96,14 +96,15 @@ make health              # 验证 /healthz
 | `GET /target/{id}?probe=NAME[&start=...&end=...]` | 目标详情与详情图；带 `start`/`end` 时显示单张 Navigator Graph |
 | `GET /compare?series_key=K...[&range=24h\|&start=...&end=...]` | 多主机对比（≤24 个系列） |
 | `GET /api/v1/targets` | 目标、系列及最新状态 |
-| `GET /api/v1/series?series_key=K&from=...&to=...[&step=]` | 单系列时间序列（≤2000 点，含 `smoke_us`、`uptime_s`） |
-| `GET /api/v1/graph?series_key=K...&range=24h[&step=]` | 多系列数据（也可用 `from`/`to` 替代 `range`）；每系列含 `samples`、`probe_desc`、`interval_seconds`、points（`smoke_us`、`uptime_s`）与 `stats`（`av_md_ms`/`av_ls_pct`/`av_sd_ms`/`median_sd_ms`/`am_as`） |
+| `GET /api/v1/series?series_key=K&from=...&to=...[&step=][&uptime=0][&smoke=0]` | 单系列时间序列（≤2000 点，默认含 `smoke_us`、`uptime_s`） |
+| `GET /api/v1/graph?series_key=K...&range=24h[&step=][&uptime=0][&smoke=0]` | 多系列数据（也可用 `from`/`to` 替代 `range`）；每系列含 `samples`、`probe_desc`、`interval_seconds`、points（默认含 `smoke_us`、`uptime_s`）与 `stats`（`av_md_ms`/`av_ls_pct`/`av_sd_ms`/`median_sd_ms`/`am_as`）；总览小图与 `/compare` 请求带 `uptime=0&smoke=0` 跳过不需要的计算 |
 | `GET /api/v1/alerts`、`/api/v1/notifications`、`/api/v1/status` | 告警、通知投递、运行状态 |
 | `GET /healthz`、`/readyz`、`/metrics` | 健康检查与 Prometheus 指标 |
 | `POST /api/v1/agent/sync` | agent 分配与结果同步 |
 
 页面默认带 CSP 等安全头；API 限制范围、步长与点数。
 `step` 参数使用 Go duration 写法（如 `step=300s`），裸数字会被拒绝。
+客户端发送 `Accept-Encoding: gzip` 时，足够大的 HTML/JSON 响应与静态 JS/CSS 会压缩返回。
 
 ## 测试
 

@@ -97,6 +97,43 @@ type NotificationRecord struct {
 	DeliveredAt   *time.Time `json:"delivered_at,omitempty"`
 }
 
+type viewsCall struct {
+	rt      *config.Runtime
+	done    chan struct{}
+	targets []TargetView
+	groups  []GroupView
+	err     error
+}
+
+// buildViewsShared coalesces concurrent home/targets/compare view loads for
+// the same immutable runtime snapshot. It is a request-coalescing flight, not
+// a TTL cache, so it never serves data older than a completed build.
+func (s *Server) buildViewsShared(ctx context.Context, rt *config.Runtime) ([]TargetView, []GroupView, error) {
+	s.viewsMu.Lock()
+	if call := s.viewsFlight; call != nil && call.rt == rt {
+		s.viewsMu.Unlock()
+		select {
+		case <-call.done:
+			return call.targets, call.groups, call.err
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	call := &viewsCall{rt: rt, done: make(chan struct{})}
+	s.viewsFlight = call
+	s.viewsMu.Unlock()
+
+	targets, groups, err := s.buildViews(ctx, rt)
+	call.targets, call.groups, call.err = targets, groups, err
+	s.viewsMu.Lock()
+	if s.viewsFlight == call {
+		s.viewsFlight = nil
+	}
+	close(call.done)
+	s.viewsMu.Unlock()
+	return targets, groups, err
+}
+
 func (s *Server) buildViews(ctx context.Context, rt *config.Runtime) ([]TargetView, []GroupView, error) {
 	statuses, err := s.deps.Store.ListSeriesStatuses(ctx, false)
 	if err != nil {
@@ -106,16 +143,7 @@ func (s *Server) buildViews(ctx context.Context, rt *config.Runtime) ([]TargetVi
 	if err != nil {
 		return nil, nil, err
 	}
-	firing := make(map[string]bool)
-	for _, st := range alerts {
-		if st.State == "firing" {
-			firing[st.SeriesKey] = true
-		}
-	}
-	latest := make(map[string]*model.Round, len(statuses))
-	for i := range statuses {
-		latest[statuses[i].Meta.Key] = statuses[i].Latest
-	}
+	latest, firing := indexSeriesState(statuses, alerts)
 	now := time.Now().UTC()
 	freshness := rt.Server.Freshness
 	if freshness <= 0 {
@@ -124,58 +152,7 @@ func (s *Server) buildViews(ctx context.Context, rt *config.Runtime) ([]TargetVi
 	targets := make([]TargetView, 0, len(rt.Targets))
 	groups := make(map[string][]TargetView)
 	for _, target := range rt.Targets {
-		tv := TargetView{
-			ID: target.ID, Title: target.Title, Group: target.Group,
-			Host: target.Host, AgentID: target.Agent,
-		}
-		for _, pn := range target.Probes {
-			probe, ok := rt.Probes[pn]
-			if !ok {
-				continue
-			}
-			a := model.AssignmentFor(target, probe)
-			sv := SeriesView{
-				Key: a.SeriesKey, ProbeName: pn, ProbeType: probe.Type,
-				AgentID: target.Agent, Host: target.Host, Port: probe.Port,
-				Mode: probe.Mode, Firing: firing[a.SeriesKey],
-			}
-			r := latest[a.SeriesKey]
-			if r != nil {
-				sv.HasData = true
-				t := r.ScheduledAt.UTC()
-				sv.LastScheduledAt = &t
-				sv.Stale = now.Sub(t) > freshness
-				sv.Sent = r.Sent
-				sv.Received = r.Received
-				sv.Error = r.Error
-				sv.ErrorText = errorText(r.Error)
-				loss := r.LossPct()
-				sv.LossPct = &loss
-				sv.LossDisplay = fmt.Sprintf("%.1f%%", loss)
-				sv.LastSeenAgo = formatAge(now.Sub(t))
-				if r.Received > 0 {
-					med := r.RTTMedianUS / 1000
-					avg := r.RTTAvgUS / 1000
-					sv.RTTMedianMS = &med
-					sv.RTTAvgMS = &avg
-					sv.RTTDisplay = fmt.Sprintf("%.2f ms", med)
-				} else {
-					sv.RTTDisplay = "—"
-				}
-			} else {
-				sv.Stale = true
-				sv.RTTDisplay = "—"
-				sv.LossDisplay = "—"
-				sv.LastSeenAgo = "从未采集"
-			}
-			sv.StatusClass, sv.StatusLabel = seriesStatus(sv)
-			tv.Series = append(tv.Series, sv)
-			if tv.SeriesKeys != "" {
-				tv.SeriesKeys += ","
-			}
-			tv.SeriesKeys += sv.Key
-		}
-		aggregateTargetStatus(&tv)
+		tv := s.buildTargetView(rt, target, latest, firing, now, freshness)
 		targets = append(targets, tv)
 		groups[tv.Group] = append(groups[tv.Group], tv)
 	}
@@ -189,6 +166,76 @@ func (s *Server) buildViews(ctx context.Context, rt *config.Runtime) ([]TargetVi
 		groupViews = append(groupViews, GroupView{Name: name, Targets: groups[name]})
 	}
 	return targets, groupViews, nil
+}
+
+func indexSeriesState(statuses []storage.SeriesStatus, alerts []storage.AlertState) (map[string]*model.Round, map[string]bool) {
+	firing := make(map[string]bool, len(alerts))
+	for _, st := range alerts {
+		if st.State == "firing" {
+			firing[st.SeriesKey] = true
+		}
+	}
+	latest := make(map[string]*model.Round, len(statuses))
+	for i := range statuses {
+		latest[statuses[i].Meta.Key] = statuses[i].Latest
+	}
+	return latest, firing
+}
+
+func (s *Server) buildTargetView(rt *config.Runtime, target model.TargetSpec, latest map[string]*model.Round, firing map[string]bool, now time.Time, freshness time.Duration) TargetView {
+	tv := TargetView{
+		ID: target.ID, Title: target.Title, Group: target.Group,
+		Host: target.Host, AgentID: target.Agent,
+	}
+	for _, pn := range target.Probes {
+		probe, ok := rt.Probes[pn]
+		if !ok {
+			continue
+		}
+		a := model.AssignmentFor(target, probe)
+		sv := SeriesView{
+			Key: a.SeriesKey, ProbeName: pn, ProbeType: probe.Type,
+			AgentID: target.Agent, Host: target.Host, Port: probe.Port,
+			Mode: probe.Mode, Firing: firing[a.SeriesKey],
+		}
+		r := latest[a.SeriesKey]
+		if r != nil {
+			sv.HasData = true
+			t := r.ScheduledAt.UTC()
+			sv.LastScheduledAt = &t
+			sv.Stale = now.Sub(t) > freshness
+			sv.Sent = r.Sent
+			sv.Received = r.Received
+			sv.Error = r.Error
+			sv.ErrorText = errorText(r.Error)
+			loss := r.LossPct()
+			sv.LossPct = &loss
+			sv.LossDisplay = fmt.Sprintf("%.1f%%", loss)
+			sv.LastSeenAgo = formatAge(now.Sub(t))
+			if r.Received > 0 {
+				med := r.RTTMedianUS / 1000
+				avg := r.RTTAvgUS / 1000
+				sv.RTTMedianMS = &med
+				sv.RTTAvgMS = &avg
+				sv.RTTDisplay = fmt.Sprintf("%.2f ms", med)
+			} else {
+				sv.RTTDisplay = "—"
+			}
+		} else {
+			sv.Stale = true
+			sv.RTTDisplay = "—"
+			sv.LossDisplay = "—"
+			sv.LastSeenAgo = "从未采集"
+		}
+		sv.StatusClass, sv.StatusLabel = seriesStatus(sv)
+		tv.Series = append(tv.Series, sv)
+		if tv.SeriesKeys != "" {
+			tv.SeriesKeys += ","
+		}
+		tv.SeriesKeys += sv.Key
+	}
+	aggregateTargetStatus(&tv)
+	return tv
 }
 
 func seriesStatus(sv SeriesView) (string, string) {
@@ -285,6 +332,10 @@ func (s *Server) buildAlertRecords(ctx context.Context) ([]AlertRecord, error) {
 	for _, st := range statuses {
 		meta[st.Meta.Key] = st.Meta
 	}
+	return alertRecordsFromStates(states, meta), nil
+}
+
+func alertRecordsFromStates(states []storage.AlertState, meta map[string]model.SeriesMeta) []AlertRecord {
 	out := make([]AlertRecord, 0, len(states))
 	for _, st := range states {
 		rec := AlertRecord{
@@ -310,7 +361,44 @@ func (s *Server) buildAlertRecords(ctx context.Context) ([]AlertRecord, error) {
 		}
 		out = append(out, rec)
 	}
-	return out, nil
+	return out
+}
+
+// buildTargetPageView loads only the selected target's series and alert
+// state. The home and compare pages still need deployment-wide views, but a
+// detail page must not scan every series just to pick one target.
+func (s *Server) buildTargetPageView(ctx context.Context, rt *config.Runtime, target model.TargetSpec) (TargetView, []AlertRecord, error) {
+	statuses, err := s.deps.Store.ListSeriesStatusesForTarget(ctx, target.ID, false)
+	if err != nil {
+		return TargetView{}, nil, err
+	}
+	keys := make([]string, 0, len(statuses))
+	meta := make(map[string]model.SeriesMeta, len(statuses))
+	for i := range statuses {
+		keys = append(keys, statuses[i].Meta.Key)
+		meta[statuses[i].Meta.Key] = statuses[i].Meta
+	}
+	states, err := s.deps.Store.ListAlertStatesForSeries(ctx, keys)
+	if err != nil {
+		return TargetView{}, nil, err
+	}
+	latest := make(map[string]*model.Round, len(statuses))
+	for i := range statuses {
+		latest[statuses[i].Meta.Key] = statuses[i].Latest
+	}
+	firing := make(map[string]bool, len(states))
+	for _, st := range states {
+		if st.State == "firing" {
+			firing[st.SeriesKey] = true
+		}
+	}
+	now := time.Now().UTC()
+	freshness := rt.Server.Freshness
+	if freshness <= 0 {
+		freshness = 10 * time.Minute
+	}
+	tv := s.buildTargetView(rt, target, latest, firing, now, freshness)
+	return tv, alertRecordsFromStates(states, meta), nil
 }
 
 func alertFiringCount(states []storage.AlertState) int {

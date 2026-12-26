@@ -89,3 +89,92 @@ func BenchmarkQuery24Hours(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkQuery24HoursLean measures the same raw query with smoke ranks and
+// uptime lookup omitted, as overview and compare charts request it.
+func BenchmarkQuery24HoursLean(b *testing.B) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s, err := Open(b.TempDir()+"/bench-query-lean.db", Retention{
+		Raw: 48 * time.Hour, Rollup5m: 30 * 24 * time.Hour, Rollup1h: 365 * 24 * time.Hour,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	s.SetClock(func() time.Time { return base.Add(25 * time.Hour) })
+	a := testAssignment("target", "https", "192.0.2.1")
+	ctx := context.Background()
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		b.Fatal(err)
+	}
+	rounds := make([]model.Round, 1440)
+	for i := range rounds {
+		rounds[i] = roundAt(a, base.Add(time.Duration(i)*time.Minute), 5, 5, 12000, 13000, 14000, 18000, 2000)
+		rounds[i].PingsUS = []uint32{11000, 12000, 13000, 14000, 16000}
+		rounds[i].Resolved = "192.0.2.1"
+	}
+	if _, err := s.IngestRounds(ctx, rounds); err != nil {
+		b.Fatal(err)
+	}
+	meta, err := s.LookupSeries(ctx, a.SeriesKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	opts := PointQueryOptions{OmitSmoke: true, OmitUptime: true}
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		res, err := s.QueryPointsForSeries(ctx, meta, base, base.Add(24*time.Hour), time.Minute, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(res.Points) != 1440 {
+			b.Fatalf("points = %d", len(res.Points))
+		}
+	}
+}
+
+// BenchmarkQuery30Days measures a 30 day query from 5 minute rollups at one
+// hour output resolution.
+func BenchmarkQuery30Days(b *testing.B) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s, err := Open(b.TempDir()+"/bench-query-30d.db", Retention{
+		Raw: 31 * 24 * time.Hour, Rollup5m: 35 * 24 * time.Hour, Rollup1h: 400 * 24 * time.Hour,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	now := base.Add(30*24*time.Hour + time.Hour)
+	s.SetClock(func() time.Time { return now })
+	a := testAssignment("target", "https", "192.0.2.1")
+	ctx := context.Background()
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		b.Fatal(err)
+	}
+	const count = 30 * 24 * 12
+	rounds := make([]model.Round, count)
+	for i := range rounds {
+		rounds[i] = roundAt(a, base.Add(time.Duration(i)*5*time.Minute), 3, 3, 12000, 13000, 14000, 18000, 2000)
+		rounds[i].PingsUS = []uint32{12000, 13000, 14000}
+	}
+	if _, err := s.IngestRounds(ctx, rounds); err != nil {
+		b.Fatal(err)
+	}
+	// Keep ingestion validation permissive while building the fixture, then
+	// use the normal 48 hour raw window so the 30 day query reads rollups.
+	s.retention.Raw = 48 * time.Hour
+	meta, err := s.LookupSeries(ctx, a.SeriesKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		res, err := s.QueryPointsForSeries(ctx, meta, base, base.Add(30*24*time.Hour), time.Hour, PointQueryOptions{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(res.Points) != 30*24 {
+			b.Fatalf("points = %d", len(res.Points))
+		}
+	}
+}
