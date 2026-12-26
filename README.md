@@ -53,6 +53,16 @@ npm run test:e2e       # 构建临时 Go 二进制并通过 agent sync API 注�
 
 当前发布目标：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`。归档内含可执行文件、`README.md`、`LICENSE`、`COPYRIGHT` 与 `THIRD_PARTY_LICENSES.md`。
 
+### Docker 镜像
+
+推送 `v*` 标签会在 `.github/workflows/docker.yml` 中构建并发布多架构（`linux/amd64`、`linux/arm64`）镜像到 GitHub Container Registry；也可通过 `workflow_dispatch` 指定版本重新构建：
+
+```bash
+docker pull ghcr.io/heihei0299/smokeping-go:v0.2.0
+# 或
+docker pull ghcr.io/heihei0299/smokeping-go:latest
+```
+
 ### Docker 一键部署
 
 没有本机 Go 环境时（Docker 24+，含 `docker compose`）：
