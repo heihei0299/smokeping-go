@@ -62,15 +62,15 @@ make health              # 验证 /healthz
 
 ## 数据与图表
 
-每轮保存 sent / recv、min / median / avg / max、stddev、错误与解析地址。默认保留：原始 48h、5 分钟 30 天、1 小时 730 天；查询按范围自动选择数据源，无数据桶返回 `null`。
+每轮保存 sent / recv、min / median / avg / max、stddev、错误、解析地址与规范地址集合、逐样本 RTT（schema v5 起；升级前的轮次和旧聚合桶没有逐样本数据）。默认保留：原始 48h、5 分钟 30 天、1 小时 730 天；查询按范围自动选择数据源，无数据桶返回 `null`。
 
 原版 SmokePing 三类图（口径、参考素材与差异见 [GRAPHS.md](docs/reference/original/GRAPHS.md)）：
 
-- **详情图**（`/target/{id}`）：中位线按每轮丢包个数着色，`[min,max]` 样本带，`median±stddev/2` 深色带，统计 `平均/最大/最小/当前 · sd · am/s`；拖拽缩放，双击重置。
-- **总览小图**：首页每目标迷你图，图例 `av md / av ls / sd / am-as`。
-- **多主机对比**（`/compare`）：最多叠加 24 个系列。
+- **详情图**（`/target/{id}?probe=NAME`）：按 `presentation.detail.ranges`（默认 3h / 30h / 10d / 360d 四档）逐档独立取数并堆叠（加载失败或无数据的档不绘制，也不参与 unison 上限）；每档画 `floor(samples/2)` 层灰阶 smoke 带（排序样本成对秩，丢包在两端对齐）、中位线（浅色 `#202020` / 深色 `#e5e7eb`）、按每轮丢包分档着色的 `median ± swidth` 带（覆盖中位线），线性时纵轴固定在 `0..上限` 并使用 `Seconds` + SI 刻度；英文图例 `median rtt` / `packet loss` / `loss color` / `probe` / 日期（2.9.0 无 `end:` 前缀）。缺口按查询步长与探测间隔断开；旧数据缺少 smoke 时以桶的 `[min,max]` 浅灰带近似（`samples` 为 1 或 2 时不回退，上界可超纵轴上限并被裁切）。可选 `logarithmic`、`loss_background`、`nodata_color`、自定义 `loss_colors` / `uptime_colors`、uptime 背景与 `Link Up` 行；支持 `start` / `end` 时间范围导航（`end` 超过当前时间会截到当前时间）。
+- **总览小图**：首页每个目标一张，尺寸与默认范围来自 `presentation.overview`（默认 600×50、10h）；纵轴固定线性 `0..上限`（上限按数据最大值 ×1.2 近似），`Seconds` + SI 刻度；`median ± rtt_stddev/2` 带；图例 `av md / av ls / av sd / am/as`（`av sd` 为每轮样本标准差的时间平均，`am/as = av md / av sd`）；单系列标 `med RTT`，多系列标 `median RTT from <source>`；页脚显示探测描述与日期；不使用 `overview.max_rtt`。
+- **多主机对比**（`/compare`）：最多叠加 24 个系列，颜色与尺寸取 `presentation`（默认 12 色）；纵轴固定 `0..上限`（上限按数据最大值 ×1.2 近似，`detail.max_rtt` 在线性与对数模式下都封顶上限，超过上限的绘制值置空）；`median ± rtt_stddev/2` 带；图例 `av md / av ls / sd / am/as`（`sd` 为中位序列总体标准差，`am/as = av md / av sd`）；`logarithmic` 生效，`unison_tolerance` 不作用。
 
-时间范围：`1h|3h|24h|7d|30d|1y`。
+时间范围：详情图由 `presentation.detail.ranges` 决定；`/compare` 的时间按钮为 `1h|3h|24h|7d|30d|1y`。`/target/{id}`、`/compare` 还接受 URL `start` / `end`（纯数字 epoch、`YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DD`、`now`，按浏览器本地时区解析；仅给 `start` 时结束为当前时间，仅给 `end` 时开始为结束前 1 小时）；首页总览小图也接受 URL `start` / `end`，没有导航表单。详见 [配置参考](docs/configuration.md#图表时间范围navigator)。
 
 ## 告警与通知
 
@@ -78,7 +78,7 @@ make health              # 验证 /healthz
 
 ## 分布式 agent
 
-中心在 `agents` 注册 token 并给目标指定 `agent`；远程节点使用独立配置运行 `smokeping agent`，只接受分配给自己的目标，结果先在本地 SQLite spool 持久化，服务端确认后删除。同步接口为 `POST /api/v1/agent/sync`（Bearer token，协议 v1），除回环外要求 HTTPS。字段见 [配置参考](docs/configuration.md#agents-与-agent)。
+中心在 `agents` 注册 token 并给目标指定 `agent`；远程节点使用独立配置运行 `smokeping agent`，只接受分配给自己的目标，结果先在本地 SQLite spool 持久化，服务端确认后删除。同步接口为 `POST /api/v1/agent/sync`（Bearer token，协议 v1），除回环外要求 HTTPS。`pings_us`（逐样本 RTT）与 `resolved_set`（规范地址集合）是 v1 新增的可选字段；服务端严格解码未知字段，升级顺序必须是先升级服务端再升级 agent。旧 agent 仍可使用，但缺少地址集合时 uptime 按单地址轮转比较，多地址轮转下可能误判地址变化。字段见 [配置参考](docs/configuration.md#agents-与-agent)。
 
 ## Web、API 与指标
 
@@ -87,11 +87,11 @@ make health              # 验证 /healthz
 | 路径 | 说明 |
 |---|---|
 | `GET /` | 分组、最新状态、最近通知投递、总览小图 |
-| `GET /target/{id}?probe=NAME&range=24h` | 目标详情与详情图 |
-| `GET /compare?series_key=K...` | 多主机对比（≤24 个系列） |
+| `GET /target/{id}?probe=NAME[&start=...&end=...]` | 目标详情与详情图；带 `start`/`end` 时显示单张 Navigator Graph |
+| `GET /compare?series_key=K...[&range=24h\|&start=...&end=...]` | 多主机对比（≤24 个系列） |
 | `GET /api/v1/targets` | 目标、系列及最新状态 |
-| `GET /api/v1/series?series_key=K&from=...&to=...[&step=]` | 单系列时间序列（≤2000 点） |
-| `GET /api/v1/graph?series_key=K...&range=24h[&step=]` | 多系列数据与 `av_md/av_ls/av_sd/median_sd_ms/am_as` 统计 |
+| `GET /api/v1/series?series_key=K&from=...&to=...[&step=]` | 单系列时间序列（≤2000 点，含 `smoke_us`、`uptime_s`） |
+| `GET /api/v1/graph?series_key=K...&range=24h[&step=]` | 多系列数据（也可用 `from`/`to` 替代 `range`）；每系列含 `samples`、`probe_desc`、`interval_seconds`、points（`smoke_us`、`uptime_s`）与 `stats`（`av_md_ms`/`av_ls_pct`/`av_sd_ms`/`median_sd_ms`/`am_as`） |
 | `GET /api/v1/alerts`、`/api/v1/notifications`、`/api/v1/status` | 告警、通知投递、运行状态 |
 | `GET /healthz`、`/readyz`、`/metrics` | 健康检查与 Prometheus 指标 |
 | `POST /api/v1/agent/sync` | agent 分配与结果同步 |
@@ -101,10 +101,13 @@ make health              # 验证 /healthz
 
 ## 测试
 
+前端图表纯函数使用 Node 单测，需要 Node 18+（当前 32 个用例）。
+
 ```bash
-go test ./...
+make test                         # go test ./... + node --test internal/web/jstest
 go test -race ./...
-go test -count=1 ./e2e   # 构建真实二进制，含 agent / webhook 端到端
+go test -count=1 ./e2e            # 构建真实二进制，含 agent / webhook 端到端
+node --test internal/web/jstest   # 仅前端纯函数；或 make test-js
 ```
 
 ## 与 Perl 版 SmokePing 的差异
@@ -112,7 +115,10 @@ go test -count=1 ./e2e   # 构建真实二进制，含 agent / webhook 端到端
 - YAML 配置，不支持 `@include` / `@define` 或 Perl 探测模块；迁移需手工重写配置。
 - 数据存 SQLite，不读写 RRD 文件，无 RRDtool 依赖。
 - 内置 `ping` / `tcping` / `udping`，不调用外部探测程序。
-- 三类图与原版同口径，但不提供 SmokePing CGI 的全部参数、菜单样式、对数纵轴、uptime 背景和自定义丢包配色。
+- 三类图对齐原版 2.9.0 的数据口径与主要图形要素，但不提供 SmokePing CGI 菜单，也没有 RRDtool 水印、边框与字体；Presentation 只支持文档列出的本地键，上游 `template`、`htmltitle`、`strftime`、`graphborders`、`overview.max_rtt`、`overview.median_color` 等会因严格校验被拒绝（不是忽略）；x 轴刻度、SI 文本与 probe 行空格为近似实现，detail 的 `findmax`/纵轴共用按查询桶最大值近似（加载失败或无数据档不参与），overview/compare 纵轴固定 0 起且上限按数据近似，未实现 `--end -age/width`、`overview.width` 采样与 Top-N `charts` 页面；navigator 时间按浏览器本地时区解析，不支持上游全部相对时间写法，`end` 超过当前时间会截到当前时间；`/compare` 是独立页面，不是原版 target `host =` 多主机语法与时间档堆叠。完整差异见 [GRAPHS.md](docs/reference/original/GRAPHS.md)。
+- detail 的 smoke 依赖升级后的逐样本数据；旧轮次没有 smoke。查询合并 rollup 时忽略 `rank_known=0` 的旧行（不再整桶置空），仅当桶内没有带 rank 的新行时才无 smoke；界面会对缺少 smoke 的连续段用桶的 `[min,max]` 浅灰带近似（`samples` 为 1 或 2 时不回退，不报错）。
+- uptime 按系列记录规范解析地址集合的变化，首次观测为基线，多 A 地址轮转不会重置；旧 agent 无地址集合时按单地址轮转比较，多地址下可能误判。上游在整轮全丢包后删除 `.adr` 使 uptime 重置/未知的行为未实现（已接受差异）。
+- `/api/v1/graph`、`/api/v1/series` 的 `samples`/`interval_seconds` 取当前探测 assignment；历史轮次样本数不同会有近似误差，已下线系列（`samples=0`）先按 `smoke_us` 长度推断，推断不到才按 5 近似。
 
 ## 目录结构
 

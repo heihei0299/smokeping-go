@@ -1,13 +1,17 @@
 # Convenience targets for building, testing and deploying SmokePing Go.
 VERSION ?= dev
 
-.PHONY: build test up down logs ps health install
+.PHONY: build test test-js up down logs ps health install
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/smokeping ./cmd/smokeping
 
 test:
 	go test ./...
+	node --test internal/web/jstest
+
+test-js:
+	node --test internal/web/jstest
 
 # One-command Docker deployment (build image, start service, keep data in a volume).
 up:
