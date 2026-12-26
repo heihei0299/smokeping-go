@@ -103,10 +103,11 @@ probes:
 
 图表类型与原版 SmokePing 对应（细节与差异见 [docs/reference/original/GRAPHS.md](docs/reference/original/GRAPHS.md)）：
 
-- **详情图**（`/target/{id}`）：黑色中位 RTT 线、`[min, max]` 浅灰样本范围带、`median ± stddev/2` 深色带、按丢包率着色的标记；图例统计 `平均/最大/最小/当前`、`sd`、`am/s` 与丢包统计。拖拽框选缩放 x 轴，双击重置。
-- **总览小图**（首页每个目标卡片）：该目标所有探测系列的中位线与 ±标准差带，图例 `av md / av ls / av sd / am-as`。
+- **详情图**（`/target/{id}`）：黑色中位 RTT 线、`[min, max]` 浅灰样本范围带、`median ± stddev/2` 深色带、沿中位线按每轮丢包个数着色的轨迹（0 丢包为绿色，分档阈值按探测的每轮样本数计算，与原版默认配色一致）；图例统计 `平均/最大/最小/当前`、`sd`（所选区间 median 序列的总体标准差）、`am/s`（平均中位 / sd）与丢包统计。拖拽框选缩放 x 轴，双击重置。
+- **总览小图**（首页每个目标卡片）：该目标所有探测系列的中位线与 ±标准差带，图例 `av md / av ls / sd / am-as`；步长由服务端按数据保留期自动选择。
 - **多主机对比**（`/compare`）：勾选最多 24 个系列叠加，图例口径同总览。
-- 标准差按时间桶内有效轮次的每轮标准差取平均；`am/as = av md / av sd`。原版逐样本 smoke 层在 Go 版用 `[min, max]` 带近似。
+- 标注 `av sd` 的每点标准差按时间桶内有效轮次的每轮标准差取平均，`am/as = av md / av sd`；图例 `sd` 是区间内 median 序列的总体标准差（同原版 `get_stddev`）。原版逐样本 smoke 层在 Go 版用 `[min, max]` 带近似；每轮标准差只统计成功样本（原版把丢失样本按 0 计入），有丢包时略小于原版。
+- 从旧 schema 升级的数据库，历史 5 分钟/1 小时聚合桶没有标准差（查询返回 `null`，不是 0）；新写入或重建的桶才有 `rtt_stddev_ms`。
 
 ## 告警与通知
 
@@ -181,8 +182,8 @@ agent 同步接口：`POST /api/v1/agent/sync`，Bearer token 认证，协议版
 | `GET /target/{id}?probe=NAME&range=24h` | 单目标探测详情、详情图与数据表。 |
 | `GET /compare?series_key=K1&series_key=K2` | 多主机对比页（最多 24 个系列）。 |
 | `GET /api/v1/targets` | 目标、探测系列及最新状态 JSON。 |
-| `GET /api/v1/series?series_key=K&from=RFC3339&to=RFC3339[&step=60s]` | 时间序列；`step` 可省略由服务端按范围选择。最大 2000 点。 |
-| `GET /api/v1/graph?series_key=K1&series_key=K2&range=24h[&step=10m]` | 多系列图数据与 `av_md/av_ls/av_sd/am_as` 统计；`series_key` 可重复或逗号分隔，最多 24 个；`range` 为 `1h|3h|24h|7d|30d|1y`，也可用 `from`/`to`。 |
+| `GET /api/v1/series?series_key=K&from=RFC3339&to=RFC3339[&step=60s]` | 时间序列；`step` 可省略由服务端按范围选择。最大 2000 点。响应含 `samples`（探测每轮样本数）与 `interval_seconds`。 |
+| `GET /api/v1/graph?series_key=K1&series_key=K2&range=24h[&step=10m]` | 多系列图数据与 `av_md/av_ls/av_sd/median_sd_ms/am_as` 统计、每系列 `samples`；`series_key` 可重复或逗号分隔，最多 24 个；`range` 为 `1h|3h|24h|7d|30d|1y`，也可用 `from`/`to`。 |
 | `GET /api/v1/alerts` | 当前告警状态和指标值。 |
 | `GET /api/v1/notifications` | 最近 50 条通知投递状态及最近错误。 |
 | `GET /api/v1/status` | 版本、配置版本、计数器和调度器统计。 |
@@ -202,7 +203,7 @@ make health          # 验证 /healthz
 sudo ./deploy/install.sh   # 无 Docker 的 systemd 裸机安装
 ```
 
-- Docker 方式使用命名卷 `smokeping-data` 保存 `/var/lib/smokeping`，容器以非 root 运行，`docker-compose.yml` 已设置 `net.ipv4.ping_group_range` 并加 `NET_RAW` 兜底。
+- Docker 方式使用命名卷 `<项目名>_smokeping-data` 保存 `/var/lib/smokeping`，容器以非 root 运行，`docker-compose.yml` 只设置 `net.ipv4.ping_group_range` 以启用无特权 ICMP（非 root 进程拿不到 `NET_RAW`，需要 raw socket 兜底时按 docs/deploy.md 以 root 运行）。
 - 裸机方式复用 `packaging/smokeping.service`，配置模板为 `deploy/config.systemd.yaml`；已存在的 `/etc/smokeping/config.yaml` 不会被覆盖。
 - 数据目录应仅服务用户可读写；程序以 WAL 模式打开 SQLite。
 - 示例 systemd 单元在 [packaging/smokeping.service](packaging/smokeping.service) 和 [packaging/smokeping-agent.service](packaging/smokeping-agent.service)。
@@ -251,6 +252,6 @@ deploy/                 Docker/Compose 配置、裸机安装脚本与文档
 - 数据保存在 SQLite，不生成/读取 RRDtool 文件，也没有 RRDtool 的外部依赖。
 - 原生内置 `ping`、`tcping`、`udping`；不加载 Perl 探测模块，也不调用外部 `tcping` 脚本。
 - 配置语法、Web UI 和告警规则不保证与 Perl 版相同；迁移需要手工重写配置。
-- 图表面板只读；提供与原版对应的详情/总览/多主机对比三类图（见 docs/deploy.md 与 docs/reference/original/GRAPHS.md），但不提供 SmokePing CGI 的全部 URL 参数、菜单样式、对数纵轴、uptime 背景和自定义丢包配色。
+- 图表面板只读；提供与原版对应的详情/总览/多主机对比三类图（见 [docs/reference/original/GRAPHS.md](docs/reference/original/GRAPHS.md)），但不提供 SmokePing CGI 的全部 URL 参数、菜单样式、对数纵轴、uptime 背景和自定义丢包配色。
 
 前端图表使用随仓库内嵌的 uPlot，其 MIT 许可证见 [internal/web/static/uPlot.LICENSE](internal/web/static/uPlot.LICENSE)。

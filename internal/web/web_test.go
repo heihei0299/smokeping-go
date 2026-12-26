@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1155,6 +1156,105 @@ func TestGraphAPIReturnsMultipleSeriesAndStats(t *testing.T) {
 	}
 	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key=nope", nil, "", "", false); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown series status = %d", rec.Code)
+	}
+}
+
+func TestGraphAPIStatsSamplesAndValidation(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := storage.Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	store, err := storage.Open(filepath.Join(t.TempDir(), "graph-stats.db"), ret)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.SetClock(func() time.Time { return base })
+	rt := testRuntime()
+	rt.Storage = config.StorageConfig{Raw: ret.Raw, Rollup5m: ret.Rollup5m, Rollup1h: ret.Rollup1h}
+	s := New(Deps{Store: store, Config: func() *config.Runtime { return rt }, Version: "test", Logger: testLogger()})
+
+	probe := model.ProbeSpec{Name: "icmp", Type: model.ProbePing, Family: model.FamilyIPv4, Samples: 5, Interval: time.Minute}
+	mk := func(id string) model.Assignment {
+		return model.AssignmentFor(model.TargetSpec{ID: id, Title: id, Group: "Test", Host: "192.0.2.1", Probes: []string{"icmp"}}, probe)
+	}
+	a, b, c := mk("alpha"), mk("beta"), mk("gamma")
+	if err := store.RegisterAssignments(ctx, []model.Assignment{a, b, c}); err != nil {
+		t.Fatal(err)
+	}
+	rt.Assignments = []model.Assignment{a, b, c}
+	rt.Probes = map[string]model.ProbeSpec{"icmp": probe}
+	rounds := []model.Round{
+		{SeriesKey: a.SeriesKey, ScheduledAt: base, Sent: 5, Received: 5, RTTMinUS: 1500, RTTMedianUS: 2000, RTTAvgUS: 2000, RTTMaxUS: 2500, RTTStddevUS: 500, DurationMS: 10, Resolved: "192.0.2.1"},
+		{SeriesKey: a.SeriesKey, ScheduledAt: base.Add(time.Minute), Sent: 5, Received: 5, RTTMinUS: 3500, RTTMedianUS: 4000, RTTAvgUS: 4000, RTTMaxUS: 4500, RTTStddevUS: 0, DurationMS: 10, Resolved: "192.0.2.1"},
+		{SeriesKey: a.SeriesKey, ScheduledAt: base.Add(5 * time.Minute), Sent: 5, Received: 5, RTTMinUS: 9500, RTTMedianUS: 10000, RTTAvgUS: 10000, RTTMaxUS: 10500, RTTStddevUS: 1000, DurationMS: 10, Resolved: "192.0.2.1"},
+		{SeriesKey: b.SeriesKey, ScheduledAt: base, Sent: 5, Received: 5, RTTMinUS: 1000, RTTMedianUS: 1000, RTTAvgUS: 1000, RTTMaxUS: 1000, RTTStddevUS: 0, DurationMS: 10, Resolved: "192.0.2.1"},
+		{SeriesKey: c.SeriesKey, ScheduledAt: base, Sent: 5, Received: 5, RTTMinUS: 7000, RTTMedianUS: 7000, RTTAvgUS: 7000, RTTMaxUS: 7000, RTTStddevUS: 0, DurationMS: 10, Resolved: "192.0.2.1"},
+	}
+	if _, err := store.IngestRounds(ctx, rounds); err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return base.Add(3 * time.Hour) })
+
+	from := base.Format(time.RFC3339)
+	to := base.Add(10 * time.Minute).Format(time.RFC3339)
+	path := "/api/v1/graph?step=5m&from=" + from + "&to=" + to + "&series_key=" + a.SeriesKey + "," + b.SeriesKey
+	rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("graph status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Series []struct {
+			SeriesKey string `json:"series_key"`
+			Samples   int    `json:"samples"`
+			Stats     struct {
+				AvMdMS     *float64 `json:"av_md_ms"`
+				AvSdMS     *float64 `json:"av_sd_ms"`
+				MedianSdMS *float64 `json:"median_sd_ms"`
+				AmAs       *float64 `json:"am_as"`
+			} `json:"stats"`
+		} `json:"series"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode graph response: %v", err)
+	}
+	if len(payload.Series) != 2 {
+		t.Fatalf("comma-separated series_key returned %d series, want 2", len(payload.Series))
+	}
+	sa, sb := payload.Series[0], payload.Series[1]
+	if sa.SeriesKey != a.SeriesKey || sb.SeriesKey != b.SeriesKey || sa.Samples != 5 {
+		t.Fatalf("unexpected series: %+v %+v", sa, sb)
+	}
+	closeTo := func(got *float64, want float64) bool { return got != nil && math.Abs(*got-want) < 1e-9 }
+	if !closeTo(sa.Stats.AvMdMS, 6.5) || !closeTo(sa.Stats.AvSdMS, 0.625) {
+		t.Fatalf("av md/av sd = %v/%v, want 6.5/0.625", sa.Stats.AvMdMS, sa.Stats.AvSdMS)
+	}
+	if !closeTo(sa.Stats.MedianSdMS, 3.5) {
+		t.Fatalf("median sd = %v, want 3.5", sa.Stats.MedianSdMS)
+	}
+	if !closeTo(sa.Stats.AmAs, 10.4) {
+		t.Fatalf("am/as = %v, want 10.4", sa.Stats.AmAs)
+	}
+	if !closeTo(sb.Stats.AvSdMS, 0) || sb.Stats.AmAs != nil {
+		t.Fatalf("zero sd must leave am/as null: av sd=%v am/as=%v", sb.Stats.AvSdMS, sb.Stats.AmAs)
+	}
+
+	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key="+a.SeriesKey+"&from="+from, nil, "", "", false); rec.Code != http.StatusBadRequest {
+		t.Fatalf("from without to status = %d", rec.Code)
+	}
+	const secretKey = "unknown-secret-series-key"
+	rec = doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key="+secretKey, nil, "", "", false)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown series status = %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), secretKey) {
+		t.Fatalf("404 response must not echo the unknown series_key: %s", rec.Body.String())
+	}
+	many := make([]string, 25)
+	for i := range many {
+		many[i] = "key-" + string(rune('a'+i))
+	}
+	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key="+strings.Join(many, ","), nil, "", "", false); rec.Code != http.StatusBadRequest {
+		t.Fatalf("25 series keys status = %d, want 400", rec.Code)
 	}
 }
 

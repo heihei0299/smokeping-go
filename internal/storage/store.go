@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS rollup_5m (
 	weighted_avg_sum_us REAL NOT NULL,
 	median_sum_us REAL NOT NULL,
 	stddev_sum_us REAL NOT NULL DEFAULT 0,
+	stddev_known INTEGER NOT NULL DEFAULT 1,
 	valid_rounds INTEGER NOT NULL,
 	PRIMARY KEY(series_id, bucket)
 ) STRICT;
@@ -112,6 +113,7 @@ CREATE TABLE IF NOT EXISTS rollup_1h (
 	weighted_avg_sum_us REAL NOT NULL,
 	median_sum_us REAL NOT NULL,
 	stddev_sum_us REAL NOT NULL DEFAULT 0,
+	stddev_known INTEGER NOT NULL DEFAULT 1,
 	valid_rounds INTEGER NOT NULL,
 	PRIMARY KEY(series_id, bucket)
 ) STRICT;
@@ -234,7 +236,7 @@ func Open(path string, retention Retention) (*Store, error) {
 			return nil, cleanupErr
 		}
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','3') ON CONFLICT(key) DO UPDATE SET value='3'`); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','4') ON CONFLICT(key) DO UPDATE SET value='4'`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("storage: record schema version: %w", err)
 	}
@@ -301,18 +303,29 @@ func ensureAlertPendingGeneration(ctx context.Context, db *sql.DB) error {
 }
 
 // ensureRollupStddev upgrades databases created before rollup tables carried
-// the stddev aggregate. New databases already get the column from schema.
+// the stddev aggregate. New databases already get the columns from schema.
+// Rows that predate the aggregate are marked stddev_known=0 so queries report
+// an unknown stddev instead of a fabricated zero; freshly written or rebuilt
+// rollups use the schema default of 1.
 func ensureRollupStddev(ctx context.Context, db *sql.DB) error {
 	for _, table := range []string{"rollup_5m", "rollup_1h"} {
-		found, err := tableHasColumn(ctx, db, table, "stddev_sum_us")
-		if err != nil {
-			return err
-		}
-		if found {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN stddev_sum_us REAL NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("storage: add %s stddev_sum_us: %w", table, err)
+		for _, col := range []struct {
+			name string
+			ddl  string
+		}{
+			{"stddev_sum_us", `ALTER TABLE ` + table + ` ADD COLUMN stddev_sum_us REAL NOT NULL DEFAULT 0`},
+			{"stddev_known", `ALTER TABLE ` + table + ` ADD COLUMN stddev_known INTEGER NOT NULL DEFAULT 0`},
+		} {
+			found, err := tableHasColumn(ctx, db, table, col.name)
+			if err != nil {
+				return err
+			}
+			if found {
+				continue
+			}
+			if _, err := db.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("storage: add %s %s: %w", table, col.name, err)
+			}
 		}
 	}
 	return nil

@@ -73,17 +73,54 @@
     ];
   }
 
-  // Loss marker colours follow the original SmokePing detail-graph thresholds
-  // (green for no loss, then blue/purple/orange/red up to a fully dark red).
-  function lossColor(pct) {
-    if (pct >= 100) return "#a00000";
-    if (pct > 50) return "#ff0000";
-    if (pct > 25) return "#ff5500";
-    if (pct > 10) return "#ff00ff";
-    if (pct > 5) return "#7e00ff";
-    if (pct > 1) return "#0059ff";
-    if (pct > 0) return "#00b8ff";
-    return "#26ff00";
+  // Loss colours follow the original SmokePing detail-graph defaults. The
+  // thresholds are loss counts per round derived from the probe's sample
+  // count; duplicate keys overwrite earlier entries exactly like the original
+  // Perl hash (e.g. samples=5 maps 4 losses to #ff0000 and 5 to #a00000).
+  function lossPalette(pings) {
+    let p = Math.round(Number(pings));
+    if (!Number.isFinite(p) || p < 1) p = 5;
+    const per01 = Math.max(Math.floor(0.01 * p), 1);
+    const per05 = Math.max(Math.floor(0.05 * p), 2);
+    const per10 = Math.max(Math.floor(0.10 * p), 3);
+    const per25 = Math.max(Math.floor(0.25 * p), 4);
+    const per50 = Math.max(Math.floor(0.50 * p), 5);
+    const entries = new Map();
+    entries.set(0, "#26ff00");
+    entries.set(per01, "#00b8ff");
+    entries.set(per05, "#0059ff");
+    entries.set(per10, "#7e00ff");
+    entries.set(per25, "#ff00ff");
+    entries.set(per50, "#ff5500");
+    entries.set(p - 1, "#ff0000");
+    entries.set(p, "#a00000");
+    const keys = Array.from(entries.keys()).sort((a, b) => a - b);
+    return { p, keys, colors: keys.map((k) => entries.get(k)) };
+  }
+
+  // lossCount is the average number of lost ping samples per round in a
+  // bucket; the original graph bins the RRD average loss value the same way.
+  function lossColorAt(lossCount, palette) {
+    if (!num(lossCount)) return null;
+    const x = Math.min(Math.max(lossCount, 0), palette.p);
+    let i = 0;
+    while (i < palette.keys.length - 1 && x > palette.keys[i]) i++;
+    return palette.colors[i];
+  }
+
+  // Population standard deviation, matching Smokeping::RRDhelpers::get_stddev
+  // (the original legend's "sd" is the standard deviation of the median).
+  function popStddev(values) {
+    const vals = values.filter(num);
+    if (!vals.length) return null;
+    let sum = 0, sq = 0;
+    for (const v of vals) {
+      sum += v;
+      sq += v * v;
+    }
+    const n = vals.length;
+    const variance = (sq - (sum * sum) / n) / n;
+    return variance > 0 ? Math.sqrt(variance) : 0;
   }
 
   // median +/- stddev/2: the dark band drawn around the median line by the
@@ -117,27 +154,73 @@
 
   // ---------------------------------------------------------------------
   // Detail graph (single series): median line, sample-range band, stddev
-  // band, loss markers, and the original-style stats legend.
+  // band, loss-coloured median trace, and the original-style stats legend.
   // ---------------------------------------------------------------------
 
-  function lossTicksPlugin(getRows) {
+  // medianSmokePlugin draws the median trace coloured by the per-round loss
+  // bucket (0 loss is green), matching the coloured AREA/STACK band that the
+  // original detail graph stacks on top of the black median line.
+  function medianSmokePlugin(getRows) {
     return {
       hooks: {
         draw: [
           (u) => {
             const rows = getRows();
-            if (!rows || !u.ctx) return;
+            if (!rows || !u.ctx || !rows.xs.length) return;
             const ctx = u.ctx;
-            ctx.save();
+            const box = u.bbox || { left: 0, top: 0, width: u.width, height: u.height };
+            const palette = lossPalette(rows.samples);
+            const pts = [];
             for (let i = 0; i < rows.xs.length; i++) {
-              const loss = rows.loss[i];
               const med = rows.median[i];
-              if (!num(loss) || loss <= 0 || !num(med)) continue;
+              if (!num(med)) {
+                pts.push(null);
+                continue;
+              }
               const x = u.valToPos(rows.xs[i], "x", true);
               const y = u.valToPos(med, "y", true);
-              if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-              ctx.fillStyle = lossColor(loss);
-              ctx.fillRect(Math.round(x - 3), Math.round(y - 3), 6, 6);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) {
+                pts.push(null);
+                continue;
+              }
+              const loss = rows.loss[i];
+              const color = num(loss) ? lossColorAt((loss * palette.p) / 100, palette) : null;
+              pts.push({ x, y, color });
+            }
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(box.left, box.top, box.width, box.height);
+            ctx.clip();
+            ctx.lineWidth = 3;
+            ctx.lineCap = "round";
+            const baseStroke = DARK ? "#e5e7eb" : "#202020";
+            for (let i = 0; i < pts.length; i++) {
+              const p = pts[i];
+              if (!p) continue;
+              ctx.strokeStyle = p.color || baseStroke;
+              const prev = i > 0 ? pts[i - 1] : null;
+              const next = i < pts.length - 1 ? pts[i + 1] : null;
+              if (prev && next) {
+                ctx.beginPath();
+                ctx.moveTo((prev.x + p.x) / 2, (prev.y + p.y) / 2);
+                ctx.lineTo((p.x + next.x) / 2, (p.y + next.y) / 2);
+                ctx.stroke();
+              } else if (prev) {
+                ctx.beginPath();
+                ctx.moveTo((prev.x + p.x) / 2, (prev.y + p.y) / 2);
+                ctx.lineTo(p.x, p.y);
+                ctx.stroke();
+              } else if (next) {
+                ctx.beginPath();
+                ctx.moveTo(p.x, p.y);
+                ctx.lineTo((p.x + next.x) / 2, (p.y + next.y) / 2);
+                ctx.stroke();
+              } else {
+                ctx.beginPath();
+                ctx.moveTo(p.x - 1.5, p.y);
+                ctx.lineTo(p.x + 1.5, p.y);
+                ctx.stroke();
+              }
             }
             ctx.restore();
           },
@@ -149,6 +232,7 @@
   function buildRows(payload) {
     const step = Math.max(1, payload.step_seconds || 1);
     const interval = Math.max(0, payload.interval_seconds || 0);
+    const samples = Math.max(0, Math.round(Number(payload.samples) || 0));
     // A raw series can have fewer stored rounds than output buckets because
     // the display step is not a multiple of the probe interval. Connect
     // those sparse normal samples, but break the line across a real gap.
@@ -177,7 +261,7 @@
       loss.push(num(p.loss_pct) ? p.loss_pct : null);
       prevT = p.t;
     }
-    return { xs, median, avg, min, max, sd, loss };
+    return { xs, median, avg, min, max, sd, loss, samples };
   }
 
   function statSpan(label, text) {
@@ -197,11 +281,11 @@
     if (!el) return;
     el.replaceChildren();
     const md = statsOf(rows.median);
-    const sd = statsOf(rows.sd);
+    const sd = popStddev(rows.median);
     const ls = statsOf(rows.loss);
-    const amas = md && sd && sd.avg > 0 ? md.avg / sd.avg : null;
+    const amas = md && num(sd) && sd > 0 ? md.avg / sd : null;
     const mdText = md
-      ? `平均 ${fmtMs(md.avg)} · 最大 ${fmtMs(md.max)} · 最小 ${fmtMs(md.min)} · 当前 ${fmtMs(md.now)} · sd ${fmtMs(sd ? sd.avg : null)} · am/s ${num(amas) ? amas.toFixed(1) : "—"}`
+      ? `平均 ${fmtMs(md.avg)} · 最大 ${fmtMs(md.max)} · 最小 ${fmtMs(md.min)} · 当前 ${fmtMs(md.now)} · sd ${fmtMs(sd)} · am/s ${num(amas) ? amas.toFixed(1) : "—"}`
       : "所选范围内没有延迟数据。";
     const lsText = ls
       ? `平均 ${fmtPct(ls.avg)} · 最大 ${fmtPct(ls.max)} · 最小 ${fmtPct(ls.min)} · 当前 ${fmtPct(ls.now)}`
@@ -308,7 +392,7 @@
             { series: [4, 5], fill: DARK ? "rgba(148, 163, 184, 0.20)" : "rgba(110, 110, 110, 0.20)" },
             { series: [2, 3], fill: DARK ? "rgba(226, 232, 240, 0.30)" : "rgba(60, 60, 60, 0.35)" },
           ],
-          plugins: [lossTicksPlugin(() => rows)],
+          plugins: [medianSmokePlugin(() => rows)],
         },
         plotData,
         chartEl
@@ -408,7 +492,7 @@
     const body = document.createElement("span");
     body.className = "legend-stats";
     const st = stats || {};
-    body.textContent = `av md ${fmtMs(st.av_md_ms)} · av ls ${fmtPct(st.av_ls_pct)} · av sd ${fmtMs(st.av_sd_ms)} · am/as ${num(st.am_as) ? st.am_as.toFixed(1) : "—"}`;
+    body.textContent = `av md ${fmtMs(st.av_md_ms)} · av ls ${fmtPct(st.av_ls_pct)} · sd ${fmtMs(st.median_sd_ms)} · am/as ${num(st.am_as) ? st.am_as.toFixed(1) : "—"}`;
     item.appendChild(swatch);
     item.appendChild(name);
     item.appendChild(body);
@@ -500,19 +584,12 @@
       }
     }
     if (!keys.length) return;
-    const MINI_STEP = 600;
-    const toSec = Math.floor(Date.now() / 1000 / MINI_STEP) * MINI_STEP;
-    const fromSec = toSec - RANGES["24h"];
     const chunks = [];
     for (let i = 0; i < keys.length; i += 12) chunks.push(keys.slice(i, i + 12));
     Promise.all(
-      chunks.map((chunk) =>
-        fetchGraph(chunk, {
-          from: new Date(fromSec * 1000).toISOString(),
-          to: new Date(toSec * 1000).toISOString(),
-          step: "10m",
-        })
-      )
+      // Let the server pick a step that fits the configured retention instead
+      // of forcing 10m, which fails when 24h falls into the 1h rollup table.
+      chunks.map((chunk) => fetchGraph(chunk, { range: "24h" }))
     )
       .then((results) => {
         const byKey = new Map();
@@ -543,8 +620,9 @@
     legend.className = "graph-legend";
     el.appendChild(plotEl);
     el.appendChild(legend);
+    let plot;
     try {
-      buildOverlay(plotEl, present, {
+      plot = buildOverlay(plotEl, present, {
         height: 120,
         rangeSeconds: RANGES["24h"],
         from: present[0]._from,
@@ -556,6 +634,19 @@
       return;
     }
     present.forEach((s, i) => legend.appendChild(legendItem(seriesLabel(s), COLORS[i % COLORS.length], s.stats)));
+    if (window.ResizeObserver && plot) {
+      let timer = null;
+      const observer = new ResizeObserver(() => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (!plotEl.isConnected) return;
+          const width = plotEl.clientWidth || el.clientWidth;
+          if (!width) return;
+          plot.setSize({ width: Math.max(220, Math.floor(width)), height: 120 });
+        }, 120);
+      });
+      observer.observe(el);
+    }
   }
 
   function initCompare(panel) {

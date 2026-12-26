@@ -39,6 +39,9 @@ type bucketAgg struct {
 	medSumUS    float64
 	stddevSumUS float64
 	valid       int64
+	// stddevUnknown is set when any contributing rollup row predates the
+	// stddev aggregate; such buckets report no stddev at all.
+	stddevUnknown bool
 }
 
 func (a *bucketAgg) mergeMin(v *float64) {
@@ -142,7 +145,7 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		lastBucket := floorDiv(to.Unix()-src.width, src.width) * src.width
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT bucket, sent_sum, recv_sum, min_us, max_us,
-				weighted_avg_sum_us, median_sum_us, stddev_sum_us, valid_rounds
+				weighted_avg_sum_us, median_sum_us, stddev_sum_us, valid_rounds, stddev_known
 			FROM `+src.table+`
 			WHERE series_id=? AND bucket>=? AND bucket<=?
 			ORDER BY bucket`, meta.ID, lower, lastBucket)
@@ -158,7 +161,8 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 				CASE WHEN recv>0 THEN rtt_avg_us*recv ELSE 0 END,
 				CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END,
 				CASE WHEN recv>0 THEN rtt_stddev_us ELSE 0 END,
-				CASE WHEN recv>0 THEN 1 ELSE 0 END
+				CASE WHEN recv>0 THEN 1 ELSE 0 END,
+				1
 			FROM rounds
 			WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
 			ORDER BY scheduled_at`, meta.ID, fromBound, toBound)
@@ -169,10 +173,10 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 	defer rows.Close()
 	aggs := make(map[int64]*bucketAgg)
 	for rows.Next() {
-		var t, sent, recv, valid int64
+		var t, sent, recv, valid, stddevKnown int64
 		var minUS, maxUS sql.NullFloat64
 		var wAvg, med, stddev float64
-		if err := rows.Scan(&t, &sent, &recv, &minUS, &maxUS, &wAvg, &med, &stddev, &valid); err != nil {
+		if err := rows.Scan(&t, &sent, &recv, &minUS, &maxUS, &wAvg, &med, &stddev, &valid, &stddevKnown); err != nil {
 			return res, fmt.Errorf("storage: scan point: %w", err)
 		}
 		bucket := floorDiv(t, stepSec) * stepSec
@@ -195,6 +199,9 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		a.medSumUS += med
 		a.stddevSumUS += stddev
 		a.valid += valid
+		if stddevKnown == 0 {
+			a.stddevUnknown = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return res, fmt.Errorf("storage: query points: %w", err)
@@ -218,8 +225,10 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 				med := a.medSumUS / float64(a.valid) / 1000
 				p.RTTAvg = &avg
 				p.RTTMedian = &med
-				sd := a.stddevSumUS / float64(a.valid) / 1000
-				p.RTTStddev = &sd
+				if !a.stddevUnknown {
+					sd := a.stddevSumUS / float64(a.valid) / 1000
+					p.RTTStddev = &sd
+				}
 				if a.minUS != nil {
 					minMs := *a.minUS / 1000
 					p.RTTMin = &minMs

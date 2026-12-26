@@ -44,7 +44,7 @@
   <div class="chart-toolbar">
     <div>
       <h2>{{.Selected.ProbeName}} 延迟详情</h2>
-      <p class="muted">黑色中位 RTT 线、浅灰样本范围带、深色 ±标准差带与按丢包率着色的标记；可框选放大，双击重置。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
+      <p class="muted">黑色中位 RTT 线、浅灰样本范围带、深色 ±标准差带与按每轮丢包个数着色的中位线轨迹（0 丢包为绿色）；可框选放大，双击重置。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
     </div>
     <div class="range-buttons" role="group" aria-label="时间范围">
       <button type="button" data-range="1h">1 小时</button>

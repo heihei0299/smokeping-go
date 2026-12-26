@@ -20,6 +20,10 @@ if ! command -v systemctl >/dev/null 2>&1; then
   echo "systemctl not found; use the Docker deployment (make up) instead" >&2
   exit 1
 fi
+if [ ! -d /run/systemd/system ]; then
+  echo "systemd is not running as init; use the Docker deployment (make up) instead" >&2
+  exit 1
+fi
 if [ ! -f "$ROOT_DIR/go.mod" ]; then
   echo "run install.sh from a SmokePing Go source checkout" >&2
   exit 1
@@ -53,12 +57,31 @@ install -m 0644 "$UNIT_SRC" "$UNIT_DST"
 
 "$BIN_DST" check --config "$CONFIG"
 systemctl daemon-reload
-systemctl enable --now smokeping.service
-sleep 1
+systemctl enable smokeping.service
+# restart (not enable --now) so a re-run after an upgrade loads the new binary.
+systemctl restart smokeping.service
 systemctl --no-pager --lines=5 status smokeping.service || true
 
+PORT=${SMOKEPING_PORT:-}
+if [ -z "$PORT" ]; then
+  PORT=$(sed -n 's/^[[:space:]]*listen:[[:space:]]*"[^"]*:\([0-9][0-9]*\)"[[:space:]]*$/\1/p' "$CONFIG" | head -n 1)
+fi
+PORT=${PORT:-8080}
 if command -v curl >/dev/null 2>&1; then
-  curl -fsS http://127.0.0.1:8080/healthz >/dev/null && echo "healthz: ok (http://127.0.0.1:8080/)"
+  ok=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ok" = 1 ]; then
+    echo "healthz: ok (http://127.0.0.1:${PORT}/)"
+  else
+    echo "health check failed on http://127.0.0.1:${PORT}/healthz; see systemctl status smokeping.service" >&2
+    exit 1
+  fi
 else
-  echo "service started; open http://127.0.0.1:8080/ (or check systemctl status smokeping.service)"
+  echo "service started; open http://127.0.0.1:${PORT}/ (or check systemctl status smokeping.service)"
 fi

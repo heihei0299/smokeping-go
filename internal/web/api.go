@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -108,9 +109,11 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	intervalSeconds := int64(0)
+	samples := 0
 	for i := range rt.Assignments {
 		if rt.Assignments[i].SeriesKey == key {
 			intervalSeconds = int64(rt.Assignments[i].Probe.Interval / time.Second)
+			samples = rt.Assignments[i].Probe.Samples
 			break
 		}
 	}
@@ -120,6 +123,7 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 		"to":               res.To,
 		"step_seconds":     int64(res.Step / time.Second),
 		"interval_seconds": intervalSeconds,
+		"samples":          samples,
 		"unit":             "ms",
 		"points":           res.Points,
 	})
@@ -266,15 +270,21 @@ type graphStats struct {
 	AvMdMS  *float64 `json:"av_md_ms"`
 	AvLsPct *float64 `json:"av_ls_pct"`
 	AvSdMS  *float64 `json:"av_sd_ms"`
-	AmAs    *float64 `json:"am_as"`
-	Samples int      `json:"samples"`
+	// MedianSdMS is the population standard deviation of the median series,
+	// which is what the original graph legend prints as "sd".
+	MedianSdMS *float64 `json:"median_sd_ms"`
+	AmAs       *float64 `json:"am_as"`
+	Samples    int      `json:"samples"`
 }
 
 type graphSeries struct {
 	SeriesKey string           `json:"series_key"`
 	Meta      model.SeriesMeta `json:"meta"`
 	Points    []model.Point    `json:"points"`
-	Stats     graphStats       `json:"stats"`
+	// Samples is the number of ping samples per round for the probe; the
+	// original detail graph derives its loss-colour bins from it.
+	Samples int        `json:"samples"`
+	Stats   graphStats `json:"stats"`
 }
 
 const maxGraphSeries = 24
@@ -337,7 +347,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 		meta, err := s.deps.Store.LookupSeries(r.Context(), key)
 		if err != nil {
 			if errors.Is(err, storage.ErrSeriesNotFound) {
-				writeAPIError(w, http.StatusNotFound, "series not found: "+key)
+				writeAPIError(w, http.StatusNotFound, "series not found")
 			} else {
 				s.deps.Logger.Error("lookup series", "err", err)
 				writeAPIError(w, http.StatusInternalServerError, "failed to read series")
@@ -359,10 +369,18 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		samples := 0
+		for i := range rt.Assignments {
+			if rt.Assignments[i].SeriesKey == key {
+				samples = rt.Assignments[i].Probe.Samples
+				break
+			}
+		}
 		out = append(out, graphSeries{
 			SeriesKey: key,
 			Meta:      meta,
 			Points:    res.Points,
+			Samples:   samples,
 			Stats:     computeGraphStats(res.Points),
 		})
 	}
@@ -412,6 +430,7 @@ func parseGraphRange(q url.Values, now time.Time) (time.Time, time.Time, error) 
 func computeGraphStats(points []model.Point) graphStats {
 	var mdSum, lsSum, sdSum float64
 	var mdN, lsN, sdN, samples int
+	medians := make([]float64, 0, len(points))
 	for _, p := range points {
 		if !p.HasData {
 			continue
@@ -420,6 +439,7 @@ func computeGraphStats(points []model.Point) graphStats {
 		if p.RTTMedian != nil {
 			mdSum += *p.RTTMedian
 			mdN++
+			medians = append(medians, *p.RTTMedian)
 		}
 		if p.LossPct != nil {
 			lsSum += *p.LossPct
@@ -435,6 +455,13 @@ func computeGraphStats(points []model.Point) graphStats {
 	if mdN > 0 {
 		v := mdSum / float64(mdN)
 		st.AvMdMS = &v
+		var sq float64
+		for _, m := range medians {
+			d := m - v
+			sq += d * d
+		}
+		sd := math.Sqrt(sq / float64(mdN))
+		st.MedianSdMS = &sd
 	}
 	if lsN > 0 {
 		v := lsSum / float64(lsN)

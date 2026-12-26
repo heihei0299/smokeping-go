@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -109,8 +110,10 @@ func TestOpenUpgradesRollupTablesWithStddevColumn(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	for _, table := range []string{"rollup_5m", "rollup_1h"} {
-		if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN stddev_sum_us`); err != nil {
-			t.Fatalf("drop %s column: %v", table, err)
+		for _, col := range []string{"stddev_sum_us", "stddev_known"} {
+			if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN `+col); err != nil {
+				t.Fatalf("drop %s.%s column: %v", table, col, err)
+			}
 		}
 	}
 	if err := s.Close(); err != nil {
@@ -122,20 +125,77 @@ func TestOpenUpgradesRollupTablesWithStddevColumn(t *testing.T) {
 	}
 	defer s2.Close()
 	for _, table := range []string{"rollup_5m", "rollup_1h"} {
-		ok, err := tableHasColumn(ctx, s2.DB(), table, "stddev_sum_us")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Fatalf("%s missing stddev_sum_us after upgrade", table)
+		for _, col := range []string{"stddev_sum_us", "stddev_known"} {
+			ok, err := tableHasColumn(ctx, s2.DB(), table, col)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("%s missing %s after upgrade", table, col)
+			}
 		}
 	}
 	var version string
 	if err := s2.DB().QueryRowContext(ctx, `SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != "3" {
-		t.Fatalf("schema_version = %q, want 3", version)
+	if version != "4" {
+		t.Fatalf("schema_version = %q, want 4", version)
+	}
+}
+
+func TestUpgradeKeepsLegacyRollupStddevUnknown(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: time.Hour, Rollup5m: 2 * time.Hour, Rollup1h: 3 * time.Hour}
+	path := filepath.Join(t.TempDir(), "legacy-stddev.db")
+	s, err := Open(path, ret)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	s.SetClock(func() time.Time { return base })
+	a := testAssignment("legacy", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 4, 4, 1000, 2000, 2000, 3000, 500),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a database written before the stddev aggregate existed: the
+	// rollup row keeps valid_rounds but has no stddev value.
+	for _, table := range []string{"rollup_5m", "rollup_1h"} {
+		if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN stddev_sum_us`); err != nil {
+			t.Fatalf("drop %s.stddev_sum_us: %v", table, err)
+		}
+		if _, err := s.DB().ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN stddev_known`); err != nil {
+			t.Fatalf("drop %s.stddev_known: %v", table, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(path, ret)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+	// Query the 5 minute rollup bucket (raw data is outside the source window).
+	s2.SetClock(func() time.Time { return base.Add(62 * time.Minute) })
+	res, err := s2.QueryPoints(ctx, a.SeriesKey, base, base.Add(5*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Points) != 1 || !res.Points[0].HasData {
+		t.Fatalf("unexpected upgraded rollup points: %+v", res.Points)
+	}
+	p := res.Points[0]
+	if p.RTTMedian == nil || *p.RTTMedian != 2 {
+		t.Fatalf("median should survive upgrade, got %v", p.RTTMedian)
+	}
+	if p.RTTStddev != nil {
+		t.Fatalf("legacy stddev must be reported as unknown, got %v", *p.RTTStddev)
 	}
 }
 
