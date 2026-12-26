@@ -110,10 +110,12 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 	}
 	intervalSeconds := int64(0)
 	samples := 0
+	probeDesc := ""
 	for i := range rt.Assignments {
 		if rt.Assignments[i].SeriesKey == key {
 			intervalSeconds = int64(rt.Assignments[i].Probe.Interval / time.Second)
 			samples = rt.Assignments[i].Probe.Samples
+			probeDesc = probeDescription(rt.Assignments[i].Probe)
 			break
 		}
 	}
@@ -128,6 +130,7 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 		"step_seconds":     int64(res.Step / time.Second),
 		"interval_seconds": intervalSeconds,
 		"samples":          samples,
+		"probe_desc":       probeDesc,
 		"unit":             "ms",
 		"points":           res.Points,
 	})
@@ -285,6 +288,8 @@ type graphSeries struct {
 	SeriesKey string           `json:"series_key"`
 	Meta      model.SeriesMeta `json:"meta"`
 	Points    []model.Point    `json:"points"`
+	// ProbeDesc describes what the current probe measures for graph footers.
+	ProbeDesc string `json:"probe_desc,omitempty"`
 	// Samples is the number of ping samples per round for the probe; the
 	// original detail graph derives its loss-colour bins from it.
 	Samples int        `json:"samples"`
@@ -375,9 +380,11 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		samples := 0
+		probeDesc := ""
 		for i := range rt.Assignments {
 			if rt.Assignments[i].SeriesKey == key {
 				samples = rt.Assignments[i].Probe.Samples
+				probeDesc = probeDescription(rt.Assignments[i].Probe)
 				break
 			}
 		}
@@ -388,6 +395,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			Meta:      meta,
 			Points:    res.Points,
 			Samples:   samples,
+			ProbeDesc: probeDesc,
 			Stats:     computeGraphStats(res.Points),
 		})
 	}

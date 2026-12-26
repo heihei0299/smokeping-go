@@ -18,7 +18,7 @@
     </nav>
     <span class="version">{{.Version}}</span>
   </header>
-  <main class="page">
+  <main class="page" id="page" data-presentation="{{.PresentationJSON}}">
     {{template "content" .}}
   </main>
   <footer class="footer">

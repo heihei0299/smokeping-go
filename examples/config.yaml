@@ -14,6 +14,39 @@ storage:
   rollup_5m: 720h
   rollup_1h: 17520h
 
+# Graph presentation defaults come from SmokePing 2.9.0 config.dist plus the
+# SmokePing.pm code fallbacks. Every key below is optional; omitting the whole
+# block uses these defaults.
+presentation:
+  overview:
+    width: 600
+    height: 50
+    # Upstream duration form: <number><s|m|h|d|w|y> (y = 365 days).
+    range: 10h
+  detail:
+    width: 600
+    height: 200
+    unison_tolerance: 2
+    logarithmic: false
+    loss_background: false
+    # Optional: upper limit in seconds (finite, greater than 0).
+    # max_rtt: 2.5
+    # Optional: six-digit lowercase hex colour for unknown-loss intervals.
+    # nodata_color: "aabbcc"
+    # Optional 3-column colour tables; the built-in defaults apply when omitted.
+    # loss_colors:
+    #   - {threshold: 0, color: "26ff00", label: "0"}
+    # uptime_colors:
+    #   - {threshold: 3600, color: "ffd3d3", label: "<1h"}
+    # YAML form of the upstream detail table rows: description + time span.
+    ranges:
+      - {description: "Last 3 Hours", range: "3h"}
+      - {description: "Last 30 Hours", range: "30h"}
+      - {description: "Last 10 Days", range: "10d"}
+      - {description: "Last 360 Days", range: "360d"}
+  multihost:
+    colors: ["004586", "ff420e", "ffde20", "579d1c", "7e0021", "83caff", "314004", "aecf00", "4b1f6f", "ff950e", "c5000b", "0084d1"]
+
 probes:
   icmp:
     type: ping

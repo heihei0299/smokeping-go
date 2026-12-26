@@ -30,11 +30,17 @@ type PageData struct {
 	CompareOptions []CompareOption
 	CompareKeys    string
 	CompareCount   int
+	// PresentationJSON carries the display configuration as escaped data for
+	// the same-origin script; see layout.html and presentation.go.
+	PresentationJSON string
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, tmplName string, data PageData) {
 	var buf bytes.Buffer
 	data.Version = s.deps.Version
+	if rt, err := s.runtime(); err == nil {
+		data.PresentationJSON = presentationJSON(rt.Presentation)
+	}
 	tmpl := s.homeTmpl
 	switch tmplName {
 	case "target":

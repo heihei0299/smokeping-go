@@ -131,14 +131,15 @@ type agentClientYAML struct {
 }
 
 type rawConfig struct {
-	Server    serverYAML                       `yaml:"server"`
-	Storage   storageYAML                      `yaml:"storage"`
-	Probes    map[string]probeYAML             `yaml:"probes"`
-	Targets   []targetYAML                     `yaml:"targets"`
-	Alerts    []alertYAML                      `yaml:"alerts"`
-	Notifiers map[string]notifierYAML          `yaml:"notifiers"`
-	Agents    map[string]agentRegistrationYAML `yaml:"agents"`
-	Agent     *agentClientYAML                 `yaml:"agent"`
+	Server       serverYAML                       `yaml:"server"`
+	Storage      storageYAML                      `yaml:"storage"`
+	Probes       map[string]probeYAML             `yaml:"probes"`
+	Targets      []targetYAML                     `yaml:"targets"`
+	Alerts       []alertYAML                      `yaml:"alerts"`
+	Notifiers    map[string]notifierYAML          `yaml:"notifiers"`
+	Agents       map[string]agentRegistrationYAML `yaml:"agents"`
+	Agent        *agentClientYAML                 `yaml:"agent"`
+	Presentation presentationYAML                 `yaml:"presentation"`
 }
 
 // ServerConfig is the defaulted central server configuration.
@@ -220,17 +221,18 @@ type AgentClientConfig struct {
 
 // Runtime is an immutable, validated configuration snapshot.
 type Runtime struct {
-	Source      string
-	Version     string
-	Server      ServerConfig
-	Storage     StorageConfig
-	Probes      map[string]model.ProbeSpec
-	Targets     []model.TargetSpec
-	Assignments []model.Assignment
-	Alerts      []AlertRule
-	Notifiers   map[string]Notifier
-	Agents      map[string]AgentRegistration
-	AgentClient *AgentClientConfig
+	Source       string
+	Version      string
+	Server       ServerConfig
+	Storage      StorageConfig
+	Presentation PresentationConfig
+	Probes       map[string]model.ProbeSpec
+	Targets      []model.TargetSpec
+	Assignments  []model.Assignment
+	Alerts       []AlertRule
+	Notifiers    map[string]Notifier
+	Agents       map[string]AgentRegistration
+	AgentClient  *AgentClientConfig
 }
 
 // Mode selects which top-level runtime is required.
@@ -299,6 +301,9 @@ func Parse(data []byte, source string, mode Mode) (*Runtime, error) {
 		errs = append(errs, err.Error())
 	}
 	if err := compileStorage(raw.Storage, rt); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if err := compilePresentation(raw.Presentation, rt); err != nil {
 		errs = append(errs, err.Error())
 	}
 	compileProbes(raw.Probes, rt, &errs)

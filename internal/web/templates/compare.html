@@ -26,7 +26,7 @@
 <section class="panel chart-panel" id="compare-panel" data-series-keys="{{.CompareKeys}}">
   <div class="chart-toolbar">
     <div>
-      <h2>对比图</h2>
+      <h2>对比图 <span id="compare-title-range" class="range-title"></span></h2>
       <p class="muted">中位 RTT 折线，线周围深色带为 ±标准差/2；图例：av md 平均中位、av ls 平均丢包、sd 中位序列标准差、am/as = av md / av sd（av sd 为各点标准差平均）。</p>
     </div>
     <div class="range-buttons" role="group" aria-label="时间范围">
@@ -41,6 +41,7 @@
   <div id="compare-message" class="chart-message" role="status" aria-live="polite"></div>
   <div id="compare-legend" class="graph-legend" aria-label="图例"></div>
   <div id="multihost-chart" class="chart"></div>
+  <div id="compare-footer" class="graph-footer" aria-live="polite"></div>
 </section>
 {{else if .CompareOptions}}
 <section class="panel">
