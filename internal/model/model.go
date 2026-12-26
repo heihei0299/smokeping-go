@@ -129,7 +129,21 @@ type Round struct {
 	Error       string    `json:"error,omitempty"`
 	DurationMS  int64     `json:"duration_ms"`
 	Resolved    string    `json:"resolved_addr,omitempty"`
+	// ResolvedSet is the sorted, deduplicated canonical set of all usable
+	// addresses resolved for the round. Address-change tracking compares this
+	// set instead of the rotating Resolved address. Older agents omit it and
+	// storage falls back to Resolved.
+	ResolvedSet []string `json:"resolved_set,omitempty"`
+	// PingsUS holds every successful sample RTT in microseconds, sorted
+	// ascending. It is optional: older agents and older rows have no
+	// per-sample data, and an empty slice means unknown rather than zero.
+	PingsUS []uint32 `json:"pings_us,omitempty"`
 }
+
+// MaxPingUS bounds a single sample RTT accepted from an agent (one hour).
+// Probe timeouts are capped far below this, so the limit only rejects
+// malformed payloads.
+const MaxPingUS uint32 = 3_600_000_000
 
 // LossPct returns the packet loss percentage for the round.
 func (r Round) LossPct() float64 {
@@ -202,4 +216,13 @@ type Point struct {
 	RTTStddev  *float64 `json:"rtt_stddev_ms,omitempty"`
 	LossPct    *float64 `json:"loss_pct"`
 	RoundCount int      `json:"round_count,omitempty"`
+	// SmokeUS is the per-rank smoke layer: entry i is the mean RTT in
+	// microseconds of the i-th sorted sample across the rounds of the bucket
+	// that carry per-sample data. Nil entries are ranks with no samples.
+	// The whole slice is omitted when the bucket has no usable smoke data.
+	SmokeUS []*float64 `json:"smoke_us,omitempty"`
+	// UptimeS is the number of seconds since the target's last resolved
+	// address change at the point timestamp (the start of its bucket), or nil
+	// when there is no address-change record at or before that time.
+	UptimeS *int64 `json:"uptime_s"`
 }

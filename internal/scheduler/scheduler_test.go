@@ -397,3 +397,66 @@ func TestExpiredContextComputesNoSentSamples(t *testing.T) {
 		t.Fatalf("expired context fabricated Sent=%d", exec.Round.Sent)
 	}
 }
+
+type fixedProber struct{}
+
+func (fixedProber) Measure(context.Context, model.ProbeRequest) model.Outcome {
+	return model.Outcome{Sent: 1, Received: 1, RTTs: []time.Duration{2 * time.Millisecond}}
+}
+
+func TestExecuteRoundRecordsStableResolvedSetAcrossRotation(t *testing.T) {
+	res := &resolve.Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("192.0.2.2")},
+				{IP: net.ParseIP("192.0.2.1")},
+			}, nil
+		},
+	}
+	asg := model.Assignment{
+		SeriesKey: "multi",
+		Host:      "example.test",
+		Probe: model.ProbeSpec{
+			Name: "ping", Type: model.ProbePing, Family: model.FamilyIPv4,
+			Samples: 1, Timeout: time.Second, Interval: time.Minute,
+		},
+	}
+	newProber := func(string) (model.Prober, error) { return fixedProber{}, nil }
+	wantSet := []string{"192.0.2.1", "192.0.2.2"}
+	for i, wantAddr := range []string{"192.0.2.2", "192.0.2.1"} {
+		exec := executeRoundWithProber(context.Background(), res, asg,
+			time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC), newProber)
+		if exec.Infra {
+			t.Fatalf("round %d marked infra: %s", i, exec.Detail)
+		}
+		if exec.Round.Resolved != wantAddr {
+			t.Fatalf("round %d resolved = %q, want %q", i, exec.Round.Resolved, wantAddr)
+		}
+		if len(exec.Round.ResolvedSet) != len(wantSet) {
+			t.Fatalf("round %d resolved set = %v, want %v", i, exec.Round.ResolvedSet, wantSet)
+		}
+		for j := range wantSet {
+			if exec.Round.ResolvedSet[j] != wantSet[j] {
+				t.Fatalf("round %d resolved set = %v, want %v", i, exec.Round.ResolvedSet, wantSet)
+			}
+		}
+	}
+}
+
+func TestResolvedSetForFallsBackToSingleAddress(t *testing.T) {
+	addr1 := resolve.Address{IP: net.ParseIP("192.0.2.1")}
+	addr2 := resolve.Address{IP: net.ParseIP("192.0.2.2")}
+	if got := resolvedSetFor(addr1, []resolve.Address{addr2, addr1}, nil); len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "192.0.2.2" {
+		t.Fatalf("successful set = %v", got)
+	}
+	if got := resolvedSetFor(addr1, []resolve.Address{addr2, addr1}, context.DeadlineExceeded); len(got) != 1 || got[0] != "192.0.2.1" {
+		t.Fatalf("fallback set = %v, want single resolved address", got)
+	}
+	if got := resolvedSetFor(addr1, nil, nil); len(got) != 1 || got[0] != "192.0.2.1" {
+		t.Fatalf("empty set fallback = %v, want single resolved address", got)
+	}
+	if got := resolvedSetFor(resolve.Address{}, nil, context.DeadlineExceeded); got != nil {
+		t.Fatalf("no address fallback = %v, want nil", got)
+	}
+}

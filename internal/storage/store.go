@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS rounds (
 	error TEXT NOT NULL DEFAULT '',
 	duration_ms INTEGER NOT NULL DEFAULT 0,
 	resolved TEXT NOT NULL DEFAULT '',
+	pings_us BLOB,
 	PRIMARY KEY(series_id, scheduled_at)
 ) STRICT;
 
@@ -97,6 +98,9 @@ CREATE TABLE IF NOT EXISTS rollup_5m (
 	median_sum_us REAL NOT NULL,
 	stddev_sum_us REAL NOT NULL DEFAULT 0,
 	stddev_known INTEGER NOT NULL DEFAULT 1,
+	rank_sum_us BLOB,
+	rank_n BLOB,
+	rank_known INTEGER NOT NULL DEFAULT 0,
 	valid_rounds INTEGER NOT NULL,
 	PRIMARY KEY(series_id, bucket)
 ) STRICT;
@@ -114,11 +118,25 @@ CREATE TABLE IF NOT EXISTS rollup_1h (
 	median_sum_us REAL NOT NULL,
 	stddev_sum_us REAL NOT NULL DEFAULT 0,
 	stddev_known INTEGER NOT NULL DEFAULT 1,
+	rank_sum_us BLOB,
+	rank_n BLOB,
+	rank_known INTEGER NOT NULL DEFAULT 0,
 	valid_rounds INTEGER NOT NULL,
 	PRIMARY KEY(series_id, bucket)
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS rollup_1h_bucket_idx ON rollup_1h(bucket);
+
+-- Address changes drive the uptime background of the detail graph. One row per
+-- observed transition of a series' canonical resolved address set (changed_at
+-- is the scheduled time of the round that first observed it). The first
+-- observation is the baseline row.
+CREATE TABLE IF NOT EXISTS address_changes (
+	series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+	changed_at INTEGER NOT NULL,
+	addr TEXT NOT NULL,
+	PRIMARY KEY(series_id, changed_at)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS alert_state (
 	rule_name TEXT NOT NULL,
@@ -212,6 +230,14 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := ensureGraphParityColumns(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureAddressChangesSeriesKey(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Store{
 		db:        db,
 		retention: retention,
@@ -236,7 +262,7 @@ func Open(path string, retention Retention) (*Store, error) {
 			return nil, cleanupErr
 		}
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','4') ON CONFLICT(key) DO UPDATE SET value='4'`); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version','5') ON CONFLICT(key) DO UPDATE SET value='5'`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("storage: record schema version: %w", err)
 	}
@@ -340,6 +366,37 @@ func ensureRollupStddev(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// ensureGraphParityColumns upgrades databases created before per-sample RTTs
+// and rank aggregates existed (v4 and earlier). New databases already get the
+// columns from schema. Existing rows keep unknown smoke data: rounds.pings_us
+// is NULL and rollup rank_known defaults to 0. No existing flag is rewritten.
+func ensureGraphParityColumns(ctx context.Context, db *sql.DB) error {
+	columns := []struct {
+		table, column, ddl string
+	}{
+		{"rounds", "pings_us", `ALTER TABLE rounds ADD COLUMN pings_us BLOB`},
+		{"rollup_5m", "rank_sum_us", `ALTER TABLE rollup_5m ADD COLUMN rank_sum_us BLOB`},
+		{"rollup_5m", "rank_n", `ALTER TABLE rollup_5m ADD COLUMN rank_n BLOB`},
+		{"rollup_5m", "rank_known", `ALTER TABLE rollup_5m ADD COLUMN rank_known INTEGER NOT NULL DEFAULT 0`},
+		{"rollup_1h", "rank_sum_us", `ALTER TABLE rollup_1h ADD COLUMN rank_sum_us BLOB`},
+		{"rollup_1h", "rank_n", `ALTER TABLE rollup_1h ADD COLUMN rank_n BLOB`},
+		{"rollup_1h", "rank_known", `ALTER TABLE rollup_1h ADD COLUMN rank_known INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, c := range columns {
+		ok, err := tableHasColumn(ctx, db, c.table, c.column)
+		if err != nil {
+			return err
+		}
+		if ok {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+			return fmt.Errorf("storage: add %s.%s: %w", c.table, c.column, err)
+		}
+	}
+	return nil
+}
+
 func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
@@ -362,6 +419,60 @@ func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool
 		return false, fmt.Errorf("storage: iterate %s schema: %w", table, err)
 	}
 	return found, nil
+}
+
+// ensureAddressChangesSeriesKey upgrades address_changes tables created
+// before the table was keyed by series. Old rows belong to a target and have
+// no per-series identity, so they are copied to every series of that target.
+// The legacy target index is redundant (and does not exist in the current
+// schema), so it is dropped as well.
+func ensureAddressChangesSeriesKey(ctx context.Context, db *sql.DB) error {
+	hasSeries, err := tableHasColumn(ctx, db, "address_changes", "series_id")
+	if err != nil {
+		return err
+	}
+	hasTarget, err := tableHasColumn(ctx, db, "address_changes", "target_id")
+	if err != nil {
+		return err
+	}
+	if hasTarget && !hasSeries {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("storage: begin address_changes migration: %w", err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS address_changes_new`); err != nil {
+			return fmt.Errorf("storage: prepare address_changes migration: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE address_changes_new (
+				series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+				changed_at INTEGER NOT NULL,
+				addr TEXT NOT NULL,
+				PRIMARY KEY(series_id, changed_at)
+			) STRICT`); err != nil {
+			return fmt.Errorf("storage: create address_changes_new: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO address_changes_new(series_id, changed_at, addr)
+			SELECT s.id, ac.changed_at, ac.addr
+			FROM address_changes ac JOIN series s ON s.target_id=ac.target_id`); err != nil {
+			return fmt.Errorf("storage: copy address_changes: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE address_changes`); err != nil {
+			return fmt.Errorf("storage: drop old address_changes: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE address_changes_new RENAME TO address_changes`); err != nil {
+			return fmt.Errorf("storage: rename address_changes: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("storage: commit address_changes migration: %w", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS address_changes_target_idx`); err != nil {
+		return fmt.Errorf("storage: drop legacy address_changes index: %w", err)
+	}
+	return nil
 }
 
 // SetClock replaces the clock. It exists for deterministic tests.

@@ -101,6 +101,8 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 			reason = RejectInvalid
 		} else if !validRTTFields(r) {
 			reason = RejectInvalid
+		} else if !validPings(r.PingsUS, r.Sent, r.Received) {
+			reason = RejectInvalid
 		}
 		ref, known := refs[r.SeriesKey]
 		if reason == "" && !known {
@@ -123,8 +125,8 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO rounds(series_id,scheduled_at,received_at,sent,recv,
 			rtt_min_us,rtt_median_us,rtt_avg_us,rtt_max_us,rtt_stddev_us,
-			error,duration_ms,resolved)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+			error,duration_ms,resolved,pings_us)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(series_id,scheduled_at) DO NOTHING`)
 	if err != nil {
 		return result, fmt.Errorf("storage: prepare round insert: %w", err)
@@ -157,12 +159,14 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 
 	dirty5 := newRollupDirty()
 	dirty1 := newRollupDirty()
+	var addrEvents []addressEvent
 	for _, c := range candidates {
 		r := c.round
 		res, err := stmt.ExecContext(ctx,
 			c.ref.id, r.ScheduledAt.Unix(), r.ReceivedAt.Unix(),
 			r.Sent, r.Received, r.RTTMinUS, r.RTTMedianUS, r.RTTAvgUS,
 			r.RTTMaxUS, r.RTTStddevUS, r.Error, r.DurationMS, r.Resolved,
+			encodePingsUS(r.PingsUS),
 		)
 		if err != nil {
 			return result, fmt.Errorf("storage: insert round: %w", err)
@@ -192,11 +196,19 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 			continue
 		}
 		result.Inserted = append(result.Inserted, r)
+		if addr := canonicalResolvedAddr(r); addr != "" {
+			addrEvents = append(addrEvents, addressEvent{
+				seriesID: c.ref.id, at: r.ScheduledAt.Unix(), addr: addr,
+			})
+		}
 		ts := r.ScheduledAt.Unix()
 		b5 := floorDiv(ts, 300) * 300
 		b1 := floorDiv(ts, 3600) * 3600
 		dirty5.addSeriesBucket(c.ref.id, b5, oldLimit.Unix(), r)
 		dirty1.addSeriesBucket(c.ref.id, b1, oldLimit.Unix(), r)
+	}
+	if err := recordAddressChanges(ctx, tx, addrEvents); err != nil {
+		return result, err
 	}
 	if err := recomputeRollups(ctx, tx, dirty5, dirty1); err != nil {
 		return result, err
@@ -245,6 +257,8 @@ type rollupDelta struct {
 	medSum    float64
 	stddevSum float64
 	valid     int64
+	rankSum   []uint64
+	rankN     []uint64
 }
 
 func (d *rollupDelta) add(r model.Round) {
@@ -264,6 +278,7 @@ func (d *rollupDelta) add(r model.Round) {
 		d.stddevSum += r.RTTStddevUS
 		d.valid++
 	}
+	d.rankSum, d.rankN = accumulatePings(d.rankSum, d.rankN, r.PingsUS, rankOffset(r.Sent, r.Received))
 }
 
 type rollupDirty struct {
@@ -342,6 +357,9 @@ func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64
 			if _, err := ins.ExecContext(ctx, k.bucket, k.seriesID, k.bucket, k.bucket+width); err != nil {
 				return fmt.Errorf("storage: insert %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
 			}
+			if err := refreshFullRank(ctx, tx, table, k, width); err != nil {
+				return err
+			}
 		}
 	}
 	if len(dirty.delta) > 0 {
@@ -371,6 +389,10 @@ func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64
 		}
 		defer up.Close()
 		for k, d := range dirty.delta {
+			old, err := readRankState(ctx, tx, table, k)
+			if err != nil {
+				return err
+			}
 			var minUS, maxUS any
 			if d.minUS != nil {
 				minUS = *d.minUS
@@ -381,6 +403,25 @@ func recomputeBuckets(ctx context.Context, tx *sql.Tx, table string, width int64
 			if _, err := up.ExecContext(ctx, k.seriesID, k.bucket, d.sentSum,
 				d.recvSum, minUS, maxUS, d.wAvgSum, d.medSum, d.stddevSum, d.valid); err != nil {
 				return fmt.Errorf("storage: merge %s series %d bucket %d: %w", table, k.seriesID, k.bucket, err)
+			}
+			switch {
+			case !old.existed:
+				// A new bucket is fully described by this delta.
+				if len(d.rankN) > 0 {
+					if err := writeRankState(ctx, tx, table, k, d.rankSum, d.rankN, true); err != nil {
+						return err
+					}
+				}
+			case !old.known:
+				// A legacy bucket whose rank aggregate is unknown stays
+				// unknown: the rounds that were merged before are lost.
+			case len(d.rankN) > 0:
+				sums := addRankVectors(old.sums, d.rankSum)
+				counts := append([]uint64(nil), old.counts...)
+				counts = addRankVectors(counts, d.rankN)
+				if err := writeRankState(ctx, tx, table, k, sums, counts, true); err != nil {
+					return err
+				}
 			}
 		}
 	}

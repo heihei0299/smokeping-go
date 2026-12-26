@@ -42,6 +42,11 @@ type bucketAgg struct {
 	// stddevUnknown is set when any contributing rollup row predates the
 	// stddev aggregate; such buckets report no stddev at all.
 	stddevUnknown bool
+	// rankSum/rankN merge only rollup rows with rank_known=1. Legacy rows
+	// without rank aggregates are ignored for smoke instead of invalidating
+	// the whole output bucket; a bucket with no known rows has no smoke.
+	rankSum []uint64
+	rankN   []uint64
 }
 
 func (a *bucketAgg) mergeMin(v *float64) {
@@ -145,7 +150,8 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		lastBucket := floorDiv(to.Unix()-src.width, src.width) * src.width
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT bucket, sent_sum, recv_sum, min_us, max_us,
-				weighted_avg_sum_us, median_sum_us, stddev_sum_us, valid_rounds, stddev_known
+				weighted_avg_sum_us, median_sum_us, stddev_sum_us, valid_rounds, stddev_known,
+				rank_sum_us, rank_n, rank_known, NULL
 			FROM `+src.table+`
 			WHERE series_id=? AND bucket>=? AND bucket<=?
 			ORDER BY bucket`, meta.ID, lower, lastBucket)
@@ -162,7 +168,7 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 				CASE WHEN recv>0 THEN rtt_median_us ELSE 0 END,
 				CASE WHEN recv>0 THEN rtt_stddev_us ELSE 0 END,
 				CASE WHEN recv>0 THEN 1 ELSE 0 END,
-				1
+				1, NULL, NULL, 0, pings_us
 			FROM rounds
 			WHERE series_id=? AND scheduled_at>=? AND scheduled_at<?
 			ORDER BY scheduled_at`, meta.ID, fromBound, toBound)
@@ -173,10 +179,12 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 	defer rows.Close()
 	aggs := make(map[int64]*bucketAgg)
 	for rows.Next() {
-		var t, sent, recv, valid, stddevKnown int64
+		var t, sent, recv, valid, stddevKnown, rankKnown int64
 		var minUS, maxUS sql.NullFloat64
 		var wAvg, med, stddev float64
-		if err := rows.Scan(&t, &sent, &recv, &minUS, &maxUS, &wAvg, &med, &stddev, &valid, &stddevKnown); err != nil {
+		var rankSumBuf, rankNBuf, pingsBuf []byte
+		if err := rows.Scan(&t, &sent, &recv, &minUS, &maxUS, &wAvg, &med, &stddev, &valid, &stddevKnown,
+			&rankSumBuf, &rankNBuf, &rankKnown, &pingsBuf); err != nil {
 			return res, fmt.Errorf("storage: scan point: %w", err)
 		}
 		bucket := floorDiv(t, stepSec) * stepSec
@@ -201,6 +209,34 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 		a.valid += valid
 		if stddevKnown == 0 {
 			a.stddevUnknown = true
+		}
+		if src.rollup {
+			if rankKnown == 0 {
+				// Legacy rollup rows without rank aggregates are ignored
+				// for smoke, matching the raw path's treatment of rounds
+				// without per-sample data. Their other aggregates still
+				// contribute to this bucket.
+				continue
+			}
+			sums, err := decodeRankU64(rankSumBuf)
+			if err != nil {
+				return res, fmt.Errorf("storage: decode rank_sum_us: %w", err)
+			}
+			counts, err := decodeRankU64(rankNBuf)
+			if err != nil {
+				return res, fmt.Errorf("storage: decode rank_n: %w", err)
+			}
+			if len(sums) != len(counts) {
+				return res, fmt.Errorf("storage: rank blobs differ in length (%d/%d)", len(sums), len(counts))
+			}
+			a.rankSum = addRankVectors(a.rankSum, sums)
+			a.rankN = addRankVectors(a.rankN, counts)
+		} else if len(pingsBuf) > 0 {
+			pings, err := decodePingsUS(pingsBuf)
+			if err != nil {
+				return res, fmt.Errorf("storage: decode pings_us: %w", err)
+			}
+			a.rankSum, a.rankN = accumulatePings(a.rankSum, a.rankN, pings, rankOffset(int(sent), int(recv)))
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -238,11 +274,75 @@ func (s *Store) QueryPoints(ctx context.Context, seriesKey string, from, to time
 					p.RTTMax = &maxMs
 				}
 			}
+			if len(a.rankN) > 0 {
+				smoke := make([]*float64, len(a.rankN))
+				hasSmoke := false
+				for i, n := range a.rankN {
+					if n == 0 {
+						continue
+					}
+					v := float64(a.rankSum[i]) / float64(n)
+					smoke[i] = &v
+					hasSmoke = true
+				}
+				if hasSmoke {
+					p.SmokeUS = smoke
+				}
+			}
 		}
 		points = append(points, p)
 	}
 	res.Points = points
+	if err := s.attachUptime(ctx, meta.ID, points); err != nil {
+		return res, err
+	}
 	return res, nil
+}
+
+// attachUptime sets each point's uptime from the latest address change for
+// the series at or before the point timestamp. Points before the first
+// recorded change keep UptimeS=nil (unknown).
+func (s *Store) attachUptime(ctx context.Context, seriesID int64, points []model.Point) error {
+	if seriesID == 0 || len(points) == 0 {
+		return nil
+	}
+	last := points[len(points)-1].Time
+	for i := len(points) - 2; i >= 0; i-- {
+		if points[i].Time > last {
+			last = points[i].Time
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT changed_at FROM address_changes
+		WHERE series_id=? AND changed_at<=? ORDER BY changed_at`, seriesID, last)
+	if err != nil {
+		return fmt.Errorf("storage: query address changes: %w", err)
+	}
+	defer rows.Close()
+	var changes []int64
+	for rows.Next() {
+		var at int64
+		if err := rows.Scan(&at); err != nil {
+			return fmt.Errorf("storage: scan address change: %w", err)
+		}
+		changes = append(changes, at)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: iterate address changes: %w", err)
+	}
+	idx := 0
+	var current int64 = -1
+	for i := range points {
+		for idx < len(changes) && changes[idx] <= points[i].Time {
+			current = changes[idx]
+			idx++
+		}
+		if current >= 0 {
+			up := points[i].Time - current
+			points[i].UptimeS = &up
+		}
+	}
+	return nil
 }
 
 func floorUnix(v, width int64) int64 {

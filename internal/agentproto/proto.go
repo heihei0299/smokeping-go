@@ -28,6 +28,15 @@ type Round struct {
 	Error       string    `json:"error,omitempty"`
 	DurationMS  int64     `json:"duration_ms"`
 	Resolved    string    `json:"resolved_addr,omitempty"`
+	// ResolvedSet is the sorted, deduplicated set of all addresses resolved
+	// for the round. Older agents omit it.
+	ResolvedSet []string `json:"resolved_set,omitempty"`
+	// PingsUS is optional per-sample RTT data (microseconds, ascending). Older
+	// agents omit it; the protocol version stays 1. Servers built before these
+	// fields existed decode requests with json.Decoder.DisallowUnknownFields,
+	// so they reject payloads carrying pings_us or resolved_set. Deploy the
+	// server before upgrading agents whenever these fields are enabled.
+	PingsUS []uint32 `json:"pings_us,omitempty"`
 }
 
 // FromModel converts a local result into its wire form.
@@ -37,6 +46,8 @@ func FromModel(r model.Round) Round {
 		Received: r.Received, RTTMinUS: r.RTTMinUS, RTTMedianUS: r.RTTMedianUS,
 		RTTAvgUS: r.RTTAvgUS, RTTMaxUS: r.RTTMaxUS, RTTStddevUS: r.RTTStddevUS,
 		Error: r.Error, DurationMS: r.DurationMS, Resolved: r.Resolved,
+		ResolvedSet: r.ResolvedSet,
+		PingsUS:     r.PingsUS,
 	}
 }
 
@@ -48,6 +59,8 @@ func (r Round) ToModel() model.Round {
 		Received: r.Received, RTTMinUS: r.RTTMinUS, RTTMedianUS: r.RTTMedianUS,
 		RTTAvgUS: r.RTTAvgUS, RTTMaxUS: r.RTTMaxUS, RTTStddevUS: r.RTTStddevUS,
 		Error: r.Error, DurationMS: r.DurationMS, Resolved: r.Resolved,
+		ResolvedSet: r.ResolvedSet,
+		PingsUS:     r.PingsUS,
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +56,6 @@ type cacheEntry struct {
 type inflight struct {
 	done          chan struct{}
 	err           error
-	addr          Address
 	sharedExpired bool // the shared lookup context itself expired or was canceled
 	waiters       int
 	cancel        context.CancelFunc
@@ -92,22 +92,63 @@ func New(ttl time.Duration) *Resolver {
 // Resolve returns the next address for host and family ("auto", "ipv4",
 // "ipv6"). Literal IPs bypass the lookup and cache.
 func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, error) {
-	if family == "" {
-		family = "auto"
-	}
-	if addr, ok, err := literal(host); ok || err != nil {
-		if err != nil {
-			return Address{}, err
-		}
-		if family == "ipv4" && addr.V6 {
-			return Address{}, fmt.Errorf("target %q is IPv6 but probe family is ipv4", host)
-		}
-		if family == "ipv6" && !addr.V6 {
-			return Address{}, fmt.Errorf("target %q is IPv4 but probe family is ipv6", host)
-		}
-		return addr, nil
+	family = normalizeFamily(family)
+	if addr, ok, err := literalAddress(host, family); ok || err != nil {
+		return addr, err
 	}
 	key := host + "\x00" + family
+	addrs, err := r.get(ctx, host, family, key, true)
+	if err != nil {
+		return Address{}, err
+	}
+	return addrs[0], nil
+}
+
+// Set returns every currently usable address for host and family ("auto",
+// "ipv4", "ipv6"), sorted and deduplicated. Unlike Resolve it does not
+// advance the round-robin rotation cursor. Literal IPs bypass the lookup and
+// cache, like Resolve.
+func (r *Resolver) Set(ctx context.Context, host, family string) ([]Address, error) {
+	family = normalizeFamily(family)
+	if addr, ok, err := literalAddress(host, family); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return []Address{addr}, nil
+	}
+	key := host + "\x00" + family
+	addrs, err := r.get(ctx, host, family, key, false)
+	if err != nil {
+		return nil, err
+	}
+	return sortedAddresses(addrs), nil
+}
+
+func normalizeFamily(family string) string {
+	if family == "" {
+		return "auto"
+	}
+	return family
+}
+
+func literalAddress(host, family string) (Address, bool, error) {
+	addr, ok, err := literal(host)
+	if err != nil || !ok {
+		return Address{}, ok, err
+	}
+	if family == "ipv4" && addr.V6 {
+		return Address{}, true, fmt.Errorf("target %q is IPv6 but probe family is ipv4", host)
+	}
+	if family == "ipv6" && !addr.V6 {
+		return Address{}, true, fmt.Errorf("target %q is IPv4 but probe family is ipv6", host)
+	}
+	return addr, true, nil
+}
+
+// get returns the current address set for key. With take=true it consumes
+// the next address for Resolve and returns a one-element slice; with
+// take=false it returns the complete cached set without moving the cursor.
+func (r *Resolver) get(ctx context.Context, host, family, key string, take bool) ([]Address, error) {
 	retries := 0
 	attempts := 0
 
@@ -115,10 +156,15 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 		now := time.Now()
 		r.mu.Lock()
 		if e, ok := r.cache[key]; ok && now.Before(e.expires) && len(e.addrs) > 0 {
-			addr := e.addrs[e.next%len(e.addrs)]
-			e.next = (e.next + 1) % len(e.addrs)
+			if take {
+				addr := e.addrs[e.next%len(e.addrs)]
+				e.next = (e.next + 1) % len(e.addrs)
+				r.mu.Unlock()
+				return []Address{addr}, nil
+			}
+			addrs := append([]Address(nil), e.addrs...)
 			r.mu.Unlock()
-			return addr, nil
+			return addrs, nil
 		}
 		if f, ok := r.flights[key]; ok {
 			f.waiters++
@@ -128,11 +174,11 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 			case <-f.done:
 			case <-ctx.Done():
 				r.leaveFlight(key, f)
-				return Address{}, ctx.Err()
+				return nil, ctx.Err()
 			}
 			r.leaveFlight(key, f)
 			if err := ctx.Err(); err != nil {
-				return Address{}, err
+				return nil, err
 			}
 			if f.err != nil {
 				// The shared lookup has its own timeout. A waiter whose own
@@ -143,9 +189,9 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 					continue
 				}
 				if f.sharedExpired {
-					return Address{}, sharedLookupTimeoutError(host, attempts, f.err)
+					return nil, sharedLookupTimeoutError(host, attempts, f.err)
 				}
-				return Address{}, f.err
+				return nil, f.err
 			}
 			continue
 		}
@@ -171,11 +217,11 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 		case <-f.done:
 		case <-ctx.Done():
 			r.leaveFlight(key, f)
-			return Address{}, ctx.Err()
+			return nil, ctx.Err()
 		}
 		r.leaveFlight(key, f)
 		if err := ctx.Err(); err != nil {
-			return Address{}, err
+			return nil, err
 		}
 		if f.err != nil {
 			if f.sharedExpired && retries < maxLookupRetries {
@@ -183,12 +229,28 @@ func (r *Resolver) Resolve(ctx context.Context, host, family string) (Address, e
 				continue
 			}
 			if f.sharedExpired {
-				return Address{}, sharedLookupTimeoutError(host, attempts, f.err)
+				return nil, sharedLookupTimeoutError(host, attempts, f.err)
 			}
-			return Address{}, f.err
+			return nil, f.err
 		}
-		return f.addr, nil
+		// The successful lookup has been published to the cache; loop so
+		// Resolve consumes the next address there and Set returns the full
+		// set without touching the rotation cursor.
 	}
+}
+
+// sortedAddresses returns a sorted, deduplicated copy suitable for Set.
+func sortedAddresses(addrs []Address) []Address {
+	out := append([]Address(nil), addrs...)
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	dedup := out[:0]
+	for _, a := range out {
+		if len(dedup) > 0 && dedup[len(dedup)-1].String() == a.String() {
+			continue
+		}
+		dedup = append(dedup, a)
+	}
+	return dedup
 }
 
 func sharedLookupTimeoutError(host string, attempts int, err error) error {
@@ -228,7 +290,7 @@ func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *i
 	current := r.flights[key] == f
 	if err == nil {
 		if current {
-			r.cache[key] = &cacheEntry{addrs: addrs, expires: time.Now().Add(r.TTL), next: 1 % len(addrs)}
+			r.cache[key] = &cacheEntry{addrs: addrs, expires: time.Now().Add(r.TTL)}
 		}
 	} else if cur, ok := r.cache[key]; ok && cur == seen {
 		// Only evict the entry observed at miss time. A concurrent success
@@ -239,9 +301,6 @@ func (r *Resolver) lookupFlight(host, family, key string, seen *cacheEntry, f *i
 		delete(r.flights, key)
 	}
 	r.mu.Unlock()
-	if err == nil {
-		f.addr = addrs[0]
-	}
 	f.err = err
 	f.sharedExpired = sharedExpired
 	close(f.done)

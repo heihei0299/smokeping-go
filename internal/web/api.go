@@ -117,6 +117,10 @@ func (s *Server) handleAPISeries(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	normalizeSmoke(res.Points, samples)
+	if countSmoke(res.Points) > maxSmokeValues {
+		clearSmoke(res.Points)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"series":           meta,
 		"from":             res.From,
@@ -343,6 +347,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 		step = autoStep(rt.Storage, from, to, now)
 	}
 	out := make([]graphSeries, 0, len(keys))
+	smokeValues := 0
 	for _, key := range keys {
 		meta, err := s.deps.Store.LookupSeries(r.Context(), key)
 		if err != nil {
@@ -376,6 +381,8 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		normalizeSmoke(res.Points, samples)
+		smokeValues += countSmoke(res.Points)
 		out = append(out, graphSeries{
 			SeriesKey: key,
 			Meta:      meta,
@@ -383,6 +390,11 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			Samples:   samples,
 			Stats:     computeGraphStats(res.Points),
 		})
+	}
+	if smokeValues > maxSmokeValues {
+		for i := range out {
+			clearSmoke(out[i].Points)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"from":         from,

@@ -655,3 +655,86 @@ func TestResolverSharedLookupTimeoutRetriesConcurrentHealthyWaiter(t *testing.T)
 		t.Fatalf("lookup calls = %d, want 2", got)
 	}
 }
+
+func TestSetReturnsSortedStableSetWhileResolveRotates(t *testing.T) {
+	var calls atomic.Int32
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			calls.Add(1)
+			return []net.IPAddr{
+				{IP: net.ParseIP("192.0.2.2")},
+				{IP: net.ParseIP("192.0.2.1")},
+				{IP: net.ParseIP("192.0.2.2")},
+			}, nil
+		},
+	}
+	first, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || first.IP.String() != "192.0.2.2" {
+		t.Fatalf("first Resolve = %+v err=%v", first, err)
+	}
+	second, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || second.IP.String() != "192.0.2.1" {
+		t.Fatalf("second Resolve = %+v err=%v", second, err)
+	}
+	for i := 0; i < 3; i++ {
+		set, err := r.Set(context.Background(), "example.test", "ipv4")
+		if err != nil {
+			t.Fatalf("Set %d: %v", i, err)
+		}
+		if len(set) != 2 || set[0].IP.String() != "192.0.2.1" || set[1].IP.String() != "192.0.2.2" {
+			t.Fatalf("Set %d = %+v, want sorted [192.0.2.1 192.0.2.2]", i, set)
+		}
+	}
+	third, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || third.IP.String() != "192.0.2.2" {
+		t.Fatalf("third Resolve after Set = %+v err=%v, want unchanged rotation", third, err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("lookup calls = %d, want 1", got)
+	}
+}
+
+func TestSetFirstDoesNotAdvanceCursor(t *testing.T) {
+	r := &Resolver{
+		TTL: time.Minute,
+		Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("192.0.2.9")},
+				{IP: net.ParseIP("192.0.2.8")},
+			}, nil
+		},
+	}
+	set, err := r.Set(context.Background(), "example.test", "ipv4")
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if len(set) != 2 || set[0].IP.String() != "192.0.2.8" || set[1].IP.String() != "192.0.2.9" {
+		t.Fatalf("Set = %+v, want sorted [192.0.2.8 192.0.2.9]", set)
+	}
+	first, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || first.IP.String() != "192.0.2.9" {
+		t.Fatalf("Resolve after Set = %+v err=%v, want first lookup address", first, err)
+	}
+	second, err := r.Resolve(context.Background(), "example.test", "ipv4")
+	if err != nil || second.IP.String() != "192.0.2.8" {
+		t.Fatalf("second Resolve = %+v err=%v", second, err)
+	}
+}
+
+func TestSetLiteralAndFamilyRules(t *testing.T) {
+	r := &Resolver{Lookup: func(context.Context, string) ([]net.IPAddr, error) {
+		t.Fatal("literal IP must not call DNS")
+		return nil, nil
+	}}
+	set, err := r.Set(context.Background(), "127.0.0.1", "auto")
+	if err != nil || len(set) != 1 || set[0].IP.String() != "127.0.0.1" || set[0].V6 {
+		t.Fatalf("literal Set = %+v err=%v", set, err)
+	}
+	if _, err := r.Set(context.Background(), "127.0.0.1", "ipv6"); err == nil {
+		t.Fatal("literal family mismatch should fail")
+	}
+	if _, err := r.Set(context.Background(), "2001:db8::1", "ipv4"); err == nil {
+		t.Fatal("literal ipv6 family mismatch should fail")
+	}
+}

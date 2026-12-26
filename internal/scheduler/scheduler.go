@@ -562,6 +562,11 @@ func executeRoundWithProber(ctx context.Context, res *resolve.Resolver, asg mode
 
 	rctx, cancel := context.WithTimeout(ctx, p.Timeout)
 	addr, err := res.Resolve(rctx, asg.Host, p.Family)
+	var resolvedSet []string
+	if err == nil {
+		setAddrs, setErr := res.Set(rctx, asg.Host, p.Family)
+		resolvedSet = resolvedSetFor(addr, setAddrs, setErr)
+	}
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -617,6 +622,7 @@ func executeRoundWithProber(ctx context.Context, res *resolve.Resolver, asg mode
 	base.ReceivedAt = nowFn()
 	base.DurationMS = time.Since(started).Milliseconds()
 	base.Resolved = addr.String()
+	base.ResolvedSet = resolvedSet
 	base.Sent = out.Sent
 	base.Received = out.Received
 	if base.Received < 0 {
@@ -628,6 +634,37 @@ func executeRoundWithProber(ctx context.Context, res *resolve.Resolver, asg mode
 	base.Error = out.Error
 	applyRTTStats(&base, out.RTTs)
 	return Execution{Round: base}
+}
+
+// resolvedSetFor builds the canonical address-set field for a round. If the
+// resolver's set lookup succeeds it is used; otherwise the round falls back
+// to the single address that Resolve selected (or nil when none exists).
+func resolvedSetFor(addr resolve.Address, addrs []resolve.Address, setErr error) []string {
+	if setErr == nil && len(addrs) > 0 {
+		seen := make(map[string]struct{}, len(addrs))
+		set := make([]string, 0, len(addrs))
+		for _, a := range addrs {
+			s := a.String()
+			if s == "" {
+				continue
+			}
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			set = append(set, s)
+		}
+		if len(set) > 0 {
+			sort.Strings(set)
+			return set
+		}
+	}
+	if len(addr.IP) > 0 {
+		if s := addr.String(); s != "" {
+			return []string{s}
+		}
+	}
+	return nil
 }
 
 func applyRTTStats(r *model.Round, rtts []time.Duration) {
@@ -662,4 +699,12 @@ func applyRTTStats(r *model.Round, rtts []time.Duration) {
 		sq += d * d
 	}
 	r.RTTStddevUS = math.Sqrt(sq / float64(len(vals)))
+	r.PingsUS = make([]uint32, len(vals))
+	for i, v := range vals {
+		us := math.Round(v)
+		if us > float64(model.MaxPingUS) {
+			us = float64(model.MaxPingUS)
+		}
+		r.PingsUS[i] = uint32(us)
+	}
 }

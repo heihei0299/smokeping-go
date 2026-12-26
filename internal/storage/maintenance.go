@@ -67,6 +67,9 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 	); err != nil {
 		return st, err
 	}
+	if err := s.deleteExpiredAddressChanges(ctx, r1Cut); err != nil {
+		return st, err
+	}
 
 	// Series deletion updates the in-memory cache under s.mu. Scope the lock
 	// to this transaction and cache refresh so the later orphan fallback does
@@ -356,6 +359,40 @@ func (s *Store) deleteExpiredRounds(ctx context.Context, cutoff int64) (int64, e
 
 func bucketCut(t time.Time, width int64) int64 {
 	return floorDiv(t.Unix(), width) * width
+}
+
+// deleteExpiredAddressChanges removes address_changes rows older than the
+// rollup_1h retention cutoff, but keeps the latest row at or before that
+// cutoff for every series so the uptime background for retained points can
+// still be anchored to the last known address change.
+func (s *Store) deleteExpiredAddressChanges(ctx context.Context, cutoff int64) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("storage: cleanup address changes: %w", err)
+		}
+		res, err := s.db.ExecContext(ctx, `
+			DELETE FROM address_changes WHERE rowid IN (
+				SELECT old.rowid FROM address_changes AS old
+				WHERE old.changed_at < ?
+				  AND EXISTS (
+					SELECT 1 FROM address_changes AS newer
+					WHERE newer.series_id=old.series_id
+					  AND newer.changed_at>old.changed_at
+					  AND newer.changed_at<=?
+				  )
+				LIMIT ?
+			)`, cutoff, cutoff, retentionBatchSize)
+		if err != nil {
+			return fmt.Errorf("storage: cleanup address changes: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("storage: cleanup address changes result: %w", err)
+		}
+		if n < retentionBatchSize {
+			return nil
+		}
+	}
 }
 
 func (s *Store) reloadCache(ctx context.Context) error {
