@@ -292,8 +292,11 @@ type graphSeries struct {
 	ProbeDesc string `json:"probe_desc,omitempty"`
 	// Samples is the number of ping samples per round for the probe; the
 	// original detail graph derives its loss-colour bins from it.
-	Samples int        `json:"samples"`
-	Stats   graphStats `json:"stats"`
+	Samples int `json:"samples"`
+	// IntervalSeconds is the probe interval; the detail graph prints it on
+	// the "probe: <samples> <desc> every <interval>s" legend line.
+	IntervalSeconds int64      `json:"interval_seconds"`
+	Stats           graphStats `json:"stats"`
 }
 
 const maxGraphSeries = 24
@@ -381,22 +384,25 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 		}
 		samples := 0
 		probeDesc := ""
+		intervalSeconds := int64(0)
 		for i := range rt.Assignments {
 			if rt.Assignments[i].SeriesKey == key {
 				samples = rt.Assignments[i].Probe.Samples
 				probeDesc = probeDescription(rt.Assignments[i].Probe)
+				intervalSeconds = int64(rt.Assignments[i].Probe.Interval / time.Second)
 				break
 			}
 		}
 		normalizeSmoke(res.Points, samples)
 		smokeValues += countSmoke(res.Points)
 		out = append(out, graphSeries{
-			SeriesKey: key,
-			Meta:      meta,
-			Points:    res.Points,
-			Samples:   samples,
-			ProbeDesc: probeDesc,
-			Stats:     computeGraphStats(res.Points),
+			SeriesKey:       key,
+			Meta:            meta,
+			Points:          res.Points,
+			Samples:         samples,
+			ProbeDesc:       probeDesc,
+			IntervalSeconds: intervalSeconds,
+			Stats:           computeGraphStats(res.Points),
 		})
 	}
 	if smokeValues > maxSmokeValues {

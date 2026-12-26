@@ -44,22 +44,22 @@
   <div class="chart-toolbar">
     <div>
       <h2>{{.Selected.ProbeName}} 延迟详情</h2>
-      <p class="muted">黑色中位 RTT 线、浅灰样本范围带、深色 ±标准差带与按每轮丢包个数着色的中位线轨迹（0 丢包为绿色）；可框选放大，双击重置。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
-    </div>
-    <div class="range-buttons" role="group" aria-label="时间范围">
-      <button type="button" data-range="1h">1 小时</button>
-      <button type="button" data-range="3h">3 小时</button>
-      <button type="button" data-range="24h" class="active">24 小时</button>
-      <button type="button" data-range="7d">7 天</button>
-      <button type="button" data-range="30d">30 天</button>
-      <button type="button" data-range="1y">1 年</button>
+      <p class="muted">按原版 SmokePing detail 图绘制：多层烟雾灰带、按每轮丢包个数着色的中位带、固定 Seconds 纵轴；每个时间档独立取数与缩放，可框选放大，双击重置。<a href="/compare?series_key={{.Selected.Key}}">加入多主机对比</a></p>
     </div>
   </div>
   <div id="chart-message" class="chart-message" role="status" aria-live="polite"></div>
-  <div id="chart-stats" class="chart-stats" aria-label="统计信息"></div>
-  <div id="chart" class="chart"></div>
+  <div id="detail-ranges" class="detail-ranges">
+    {{range .DetailRanges}}
+    <article class="detail-range" data-range-seconds="{{.RangeSeconds}}" data-description="{{.Description}}">
+      <h3 class="detail-title">{{.Description}}</h3>
+      <div class="detail-message" role="status" aria-live="polite"></div>
+      <div class="detail-plot"></div>
+      <div class="detail-legend" aria-label="图例"></div>
+    </article>
+    {{end}}
+  </div>
   <details class="data-table-wrap">
-    <summary>查看数据表</summary>
+    <summary id="data-table-summary">查看数据表（第一个时间档）</summary>
     <div class="table-scroll">
       <table class="data-table" id="series-table">
         <thead><tr><th>时间</th><th>中位 ms</th><th>平均 ms</th><th>最小 ms</th><th>最大 ms</th><th>标准差 ms</th><th>丢包 %</th></tr></thead>

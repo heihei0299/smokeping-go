@@ -17,6 +17,13 @@ type CompareOption struct {
 	Selected bool
 }
 
+// DetailRangeView is one configured detail-graph time tier rendered on the
+// target page. The browser fetches each tier independently from /api/v1/graph.
+type DetailRangeView struct {
+	Description  string
+	RangeSeconds int64
+}
+
 // PageData is the view model shared by the HTML layout templates.
 type PageData struct {
 	Title          string
@@ -25,6 +32,7 @@ type PageData struct {
 	Target         TargetView
 	Selected       SeriesView
 	HasSelected    bool
+	DetailRanges   []DetailRangeView
 	Alerts         []AlertRecord
 	Notifications  []NotificationRecord
 	CompareOptions []CompareOption
@@ -134,9 +142,20 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request) {
 			alerts = append(alerts, rec)
 		}
 	}
+	ranges := rt.Presentation.Detail.Ranges
+	if len(ranges) == 0 {
+		ranges = config.DefaultPresentation().Detail.Ranges
+	}
+	detailRanges := make([]DetailRangeView, 0, len(ranges))
+	for _, row := range ranges {
+		detailRanges = append(detailRanges, DetailRangeView{
+			Description:  row.Description,
+			RangeSeconds: int64(row.Range / time.Second),
+		})
+	}
 	s.render(w, r, "target", PageData{
 		Title: target.Title, Target: *target, Selected: selected,
-		HasSelected: true, Alerts: alerts,
+		HasSelected: true, DetailRanges: detailRanges, Alerts: alerts,
 	})
 }
 

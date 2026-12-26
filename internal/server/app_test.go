@@ -153,7 +153,7 @@ alerts:
 		t.Fatalf("target page missing alert record")
 	}
 	js := getBody(t, ts.URL+"/static/app.js", http.StatusOK)
-	if !strings.Contains(js, "/api/v1/series") {
+	if !strings.Contains(js, "/api/v1/graph") {
 		t.Fatal("embedded app.js not served")
 	}
 	resp, err := http.Get(ts.URL + "/")
