@@ -133,3 +133,37 @@ func TestRevokeAgent(t *testing.T) {
 		t.Fatalf("second revoke = (%v, %v), want (false, nil)", ok, err)
 	}
 }
+
+func TestEnrollRejectsActiveCredential(t *testing.T) {
+	s := openAgentTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0)
+	var first, second [32]byte
+	first[0], second[0] = 9, 10
+	if err := s.CreateAgentJoinToken(ctx, first, "edge1", now.Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateAgentJoinToken(ctx, second, "edge1", now.Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollAgentCredential(ctx, AgentEnrollment{
+		TokenHash: first, AgentID: "edge1", PublicKey: []byte("pubkey-one"),
+		Host: "host1", SessionID: "sid1", SessionExpiresAt: now.Add(time.Hour), Now: now,
+	}); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	err := s.EnrollAgentCredential(ctx, AgentEnrollment{
+		TokenHash: second, AgentID: "edge1", PublicKey: []byte("pubkey-two"),
+		Host: "host2", SessionID: "sid2", SessionExpiresAt: now.Add(time.Hour), Now: now,
+	})
+	if !errors.Is(err, ErrAgentAlreadyEnrolled) {
+		t.Fatalf("re-enroll error = %v, want ErrAgentAlreadyEnrolled", err)
+	}
+	cred, ok, err := s.AgentCredential(ctx, "edge1")
+	if err != nil || !ok {
+		t.Fatalf("credential lookup = (%v, %v)", ok, err)
+	}
+	if string(cred.PublicKey) != "pubkey-one" || cred.Host != "host1" || cred.SessionID != "sid1" {
+		t.Fatalf("active credential was replaced: %+v", cred)
+	}
+}

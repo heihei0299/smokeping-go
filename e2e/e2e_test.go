@@ -42,7 +42,6 @@ import (
 )
 
 const (
-	agentToken          = "e2e-agent-token-0123456789abcdef"
 	webhookSecret       = "e2e-secret-value"
 	webhookCustomHeader = "X-E2E-Test"
 	webhookCustomValue  = "smokeping"
@@ -305,10 +304,9 @@ alerts:
     notify: [local-webhook]
 agents:
   edge-1:
-    token: %q
     public_key: %q
     host: host-a
-`, p.httpPort, p.dataDir, p.tcpPort, p.udpPort, p.closedPort, p.webhookURL, webhookSecret, agentToken, p.agentPublicKey)
+`, p.httpPort, p.dataDir, p.tcpPort, p.udpPort, p.closedPort, p.webhookURL, webhookSecret, p.agentPublicKey)
 }
 
 func buildAgentConfig(httpPort int, stateDir, keyFile string) string {

@@ -82,7 +82,7 @@ targets:
 | `workers` | `64` | 本地探测轮次的最大并发数，1–4096。修改需要重启。 |
 | `freshness` | `10m` | 30s–24h。超过该窗口未见到新轮次的系列会标为过期，新到达的过期轮次也不会进入告警队列。 |
 | `tls_cert`、`tls_key` | 未设置 | 必须同时设置。设置后服务直接使用 TLS（最低 TLS 1.2）。修改需要重启。 |
-| `tls_client_ca` | 未设置 | 客户端证书 CA（PEM 文件）。设置后 `POST /api/v1/agent/*` 还要求已验证的客户端证书，证书 CN、URI SAN 或 DNS SAN 必须等于 agent ID；Web 界面不强制客户端证书。需要同时设置 `tls_cert`/`tls_key`。修改需要重启。 |
+| `tls_client_ca` | 未设置 | 客户端证书 CA（PEM 文件）。设置后 `POST /api/v1/agent/*` 还要求已验证的客户端证书：CN 或 DNS SAN 必须等于 agent ID，URI SAN 必须等于 agent ID 或为 `spiffe://<trust-domain>/agent/<agentID>`（路径完全匹配）；Web 界面不强制客户端证书。该选项要求服务端直接终止 TLS，TLS 由反向代理终止时不要设置。需要同时设置 `tls_cert`/`tls_key`。修改需要重启。 |
 | `base_url` | 未设置 | 告警通知中详情链接的前缀，末尾 `/` 会被去掉。链接格式为 `<base_url>/target/<target-id>?probe=<probe-name>`。 |
 | `allow_insecure_agents` | `false` | 是否允许非回环连接以明文 HTTP 调用 agent 同步接口。通常应保持关闭，由 HTTPS 或带 TLS 的同机反向代理保护。 |
 
@@ -369,12 +369,12 @@ agents:
     host: host-b
 ```
 
-`agents` 的键是 agent ID，必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`。每个 agent 至少配置 `token`、`public_key` 或 `enrollment: true` 之一：
+`agents` 的键是 agent ID，必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`。每个 agent 至少配置 `token`、`public_key` 或 `enrollment: true` 之一；`token` 不能与 `public_key` 或 `enrollment: true` 同时配置：
 
 | 字段 | 说明 |
 |---|---|
-| `token` | 旧版静态 bearer token，24–4096 字节，支持 `${NAME}` 和 `@file:`；服务端运行时只保存 SHA-256 摘要。 |
-| `public_key` | base64 编码的 Ed25519 公钥（32 字节）。配置后该 agent 只能用 v2 请求签名认证，bearer token 被拒绝。用 `smokeping agent keygen` 生成密钥对并打印公钥。 |
+| `token` | 旧版静态 bearer token，24–4096 字节，支持 `${NAME}` 和 `@file:`；服务端运行时只保存 SHA-256 摘要。仅用于未配置 `public_key` 且未启用 `enrollment` 的 agent。 |
+| `public_key` | base64 编码的 Ed25519 公钥（32 字节）。配置后该 agent 只能用 v2 请求签名认证，bearer 请求一律 401 拒绝。用 `smokeping agent keygen` 生成密钥对并打印公钥。 |
 | `host` | 主机分组标识，规则同 agent ID；用于按主机批量吊销（`agent_auth.revoked_hosts`）和日志归属。 |
 | `enrollment` | `false`。为 `true` 时允许该 agent 用一次性 join token 登记并绑定自己的公钥，无需预先填写 `public_key`。登记后的公钥保存在 SQLite 的 `agent_credentials` 表中。 |
 
@@ -382,9 +382,9 @@ agents:
 
 1. 中心配置为 agent 打开 `enrollment: true` 并重载配置。
 2. 运行 `smokeping agent join-token --config SERVER_CONFIG --agent ID [--ttl 10m]`，把输出的 token 交给 agent 配置的 `agent.enrollment_token`。
-3. agent 首次启动时调用 `POST /api/v1/agent/enroll`（`Authorization: Bearer <join token>`，请求体包含 `agent_id`、`public_key`、可选的 `host`/`attestation`），成功后拿到短时 session 凭据；token 立即作废，过期或重复使用返回 401。
+3. agent 首次启动时调用 `POST /api/v1/agent/enroll`（`Authorization: Bearer <join token>`，请求体包含 `agent_id`、`public_key`、可选的 `host`/`attestation`），成功后拿到短时 session 凭据；token 立即作废，过期或重复使用返回 401。已有有效凭据的 agent 再次登记返回 409，不会覆盖现有公钥或会话；`host` 优先取中心配置的 `agents.<id>.host`，仅在其为空时才采用请求中的值。
 4. session 到期前 agent 调用 `POST /api/v1/agent/renew`（v2 请求签名，不要求仍持有有效 session）换发新 session；登记后的 agent 在 `/sync` 上必须携带有效的 `X-Agent-Session`。
-5. 吊销：`smokeping agent revoke --config SERVER_CONFIG --agent ID` 或 `--host HOST`；被吊销的 agent 无法续签或重新登记。
+5. 吊销：`smokeping agent revoke --config SERVER_CONFIG --agent ID` 或 `--host HOST`；被吊销的 agent 无法续签或重新登记。该命令只作用于通过登记流程绑定的凭据；静态 `public_key` 的 agent 需通过移除配置、`agent_auth.revoked_hosts` 或更换公钥吊销。静态密钥的轮换方式是更新中心 `public_key` 后 `SIGHUP`，并同步替换 agent 的 `key_file`。
 
 `agent_auth` 块控制服务端签名校验与吊销：
 
@@ -402,7 +402,7 @@ agent_auth:
 | `clock_skew` | `5m` | 10s–15m。请求时间戳与中心时钟允许的最大偏差；nonce 缓存窗口为它的两倍。 |
 | `max_nonce_per_agent` | `1024` | 16–65536。单个 agent 在窗口内可缓存的 nonce 数量。 |
 | `revoked_hosts` | 空 | 列出的 host 上全部 agent 的 v2 请求被拒绝。 |
-| `signing_key_file` | `<server.data_dir>/agent-auth.key` | 中心 Ed25519 签名密钥，用于签发 session 凭据和签名 assignment 响应。不存在时自动生成（0600）。修改需要重启。 |
+| `signing_key_file` | `<server.data_dir>/agent-auth.key` | 中心 Ed25519 签名密钥，用于签发 session 凭据和签名 assignment 响应。不存在时自动生成（0600）。修改需要重启。当前不支持双密钥重叠轮换：更换该密钥后，已登记 agent 需要重新获取 session，固定了旧公钥的 agent 需更新 `server_public_key` 或删除 `<state_dir>/server.key` 后重新登记。 |
 | `session_ttl` | `1h` | 1m–168h。登记/续签签发的 session 有效期。 |
 | `enrollment_ttl` | `10m` | 1m–24h。`agent join-token` 默认的 join token 有效期。 |
 | `attestation.mode` | `none` | `none`、`k8s`、`cloud` 或 `tpm`。启用后登记与续签都必须携带可验证的平台证明。 |
@@ -439,8 +439,8 @@ agent:
 | `poll_interval` | `30s` | 1s–10m，两次同步轮询之间的等待时间。 |
 | `max_offline` | `24h` | 1m–720h。连续无法同步达到该时长后暂停本地探测，直到下一次同步成功。 |
 | `allow_insecure` | `false` | 允许非回环明文 HTTP，并关闭中心 TLS 证书校验。 |
-| `enrollment_token` | 未设置 | 24–4096 字节，支持 `${NAME}` 和 `@file:`。首次登记和 session 恢复时使用；成功后服务端立即作废该 token。 |
-| `server_public_key` | 未设置 | 中心签名公钥（base64 Ed25519）。配置后校验 assignment 响应签名；未配置时首次登记会固定响应返回的公钥并保存到 `<state_dir>/server.key`。 |
+| `enrollment_token` | 未设置 | 24–4096 字节，支持 `${NAME}` 和 `@file:`。首次登记和 session 恢复时使用；成功后服务端立即作废该 token。不能与 `token` 或显式 `key_file` 同时配置。 |
+| `server_public_key` | 未设置 | 中心签名公钥（base64 Ed25519）。配置后校验 assignment 响应签名；未配置时首次登记会固定响应返回的公钥并保存到 `<state_dir>/server.key`。静态 `public_key` 且未登记过的 agent 必须显式配置该项，否则只接受未签名 assignment 并给出一次警告。 |
 | `attestation_file` | 未设置 | 绝对路径，登记与续签时作为 `X-Agent-Attestation` 发送。`k8s`/`cloud` 模式存放 JWT（如 projected ServiceAccount token）；`tpm` 模式存放 `{"quote":"<base64 TPM2B_ATTEST>","signature":"<base64 TPMT_SIGNATURE>"}`，由 `smokeping agent tpm-attestation` 生成。 |
 | `client_cert`、`client_key` | 未设置 | 必须同时设置的绝对路径 PEM 文件，用于与 `server.tls_client_ca` 配合的可选 mTLS。 |
 
@@ -454,8 +454,8 @@ agent 只发起出站连接，不需要开放入站端口。同步响应只包�
 
 认证有两种协议，由 `X-Agent-Protocol` 选择：
 
-- 省略或 `1`：`Authorization: Bearer <token>`，服务端按注册 token 的 SHA-256 摘要做常数时间比较。
-- `2`：请求签名认证。请求头 `X-Agent-Id`、`X-Agent-Timestamp`（Unix 秒）、`X-Agent-Nonce`（base64url 随机串）、`X-Agent-Signature`（base64 Ed25519 签名）。签名原文为七行：`smokeping-agent-v2`、`POST`、`/api/v1/agent/sync`、agent ID、时间戳、nonce、消息体 SHA-256（十六进制）。服务端依次校验协议头、agent 是否注册了 `public_key`、host 是否被吊销、时间窗、签名、nonce 未被使用；签名通过后才写入 nonce 缓存。认证失败返回 `401`，响应头 `X-Agent-Time` 给出服务端当前 Unix 秒，便于诊断时钟偏差。请求体里的 `agent_id` 必须与 `X-Agent-Id` 一致。
+- 省略或 `1`：`Authorization: Bearer <token>`，服务端按注册 token 的 SHA-256 摘要做常数时间比较。配置了 `public_key` 或 `enrollment: true` 的 agent 会拒绝该路径（401），即使其配置中残留 token 摘要。
+- `2`：请求签名认证。请求头 `X-Agent-Id`、`X-Agent-Timestamp`（Unix 秒）、`X-Agent-Nonce`（base64url 随机串）、`X-Agent-Signature`（base64 Ed25519 签名）。签名原文为七行：`smokeping-agent-v2`、`POST`、`/api/v1/agent/sync`、agent ID、时间戳、nonce、消息体 SHA-256（十六进制）。服务端依次校验协议头、agent 是否配置了静态 `public_key` 或已登记凭据、host 是否被吊销、时间窗、签名、nonce 未被使用；签名通过后才写入 nonce 缓存。nonce 缓存在进程内跨配置重载保留，进程重启后清空。认证失败返回 `401`，响应头 `X-Agent-Time` 给出服务端当前 Unix 秒，便于诊断时钟偏差。请求体里的 `agent_id` 必须与 `X-Agent-Id` 一致。
 
 v2 请求还可以携带：
 

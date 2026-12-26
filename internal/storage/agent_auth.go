@@ -36,6 +36,9 @@ var (
 	ErrJoinTokenRejected = errors.New("storage: join token rejected")
 	// ErrAgentRevoked means the credential was revoked and cannot re-enroll.
 	ErrAgentRevoked = errors.New("storage: agent credential revoked")
+	// ErrAgentAlreadyEnrolled means an active credential exists; re-enrollment
+	// would silently replace its key and session, so it is refused.
+	ErrAgentAlreadyEnrolled = errors.New("storage: agent already enrolled")
 )
 
 // CreateAgentJoinToken stores the hash of a one-time enrollment token.
@@ -61,18 +64,6 @@ func (s *Store) EnrollAgentCredential(ctx context.Context, in AgentEnrollment) e
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var revokedAt int64
-	err = tx.QueryRowContext(ctx, `SELECT revoked_at FROM agent_credentials WHERE agent_id = ?`, in.AgentID).Scan(&revokedAt)
-	switch {
-	case err == nil:
-		if revokedAt != 0 {
-			return ErrAgentRevoked
-		}
-	case errors.Is(err, sql.ErrNoRows):
-	default:
-		return fmt.Errorf("storage: enroll: %w", err)
-	}
-
 	res, err := tx.ExecContext(ctx, `
 		UPDATE agent_join_tokens SET used_at = ?
 		WHERE token_hash = ? AND agent_id = ? AND used_at = 0 AND expires_at > ?`,
@@ -84,6 +75,22 @@ func (s *Store) EnrollAgentCredential(ctx context.Context, in AgentEnrollment) e
 		return fmt.Errorf("storage: enroll: %w", err)
 	} else if n != 1 {
 		return ErrJoinTokenRejected
+	}
+
+	// A token is checked before the credential row so an unknown or consumed
+	// token is always reported as a rejected token. Any error below rolls the
+	// token consumption back.
+	var revokedAt int64
+	err = tx.QueryRowContext(ctx, `SELECT revoked_at FROM agent_credentials WHERE agent_id = ?`, in.AgentID).Scan(&revokedAt)
+	switch {
+	case err == nil:
+		if revokedAt != 0 {
+			return ErrAgentRevoked
+		}
+		return ErrAgentAlreadyEnrolled
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return fmt.Errorf("storage: enroll: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `

@@ -91,10 +91,20 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		agentID = authIdent.ID
 	} else {
 		agentID, ok = s.authenticateAgent(rt, r.Header.Get("Authorization"))
-		authIdent = agentIdentity{ID: agentID}
-		if !ok {
+		if ok {
+			if agentRequiresSignedAuth(rt.Agents[agentID]) {
+				ok = false
+				authReason = "agent requires signed authentication"
+				agentID = ""
+			} else if s.requestRequiresClientCert(rt) && !clientCertMatchesAgent(r, agentID) {
+				ok = false
+				authReason = "client certificate missing or mismatched"
+				agentID = ""
+			}
+		} else {
 			authReason = "invalid bearer token"
 		}
+		authIdent = agentIdentity{ID: agentID}
 	}
 	if !ok {
 		s.auditAgentAuth("sync", "unauthorized", authIdent, agentID, requestID, authReason)

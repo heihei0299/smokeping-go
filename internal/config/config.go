@@ -249,8 +249,8 @@ type Notifier struct {
 // AgentRegistration holds the hash of one agent's bearer token.
 type AgentRegistration struct {
 	TokenHash [32]byte
-	// PublicKey enables protocol v2 request-signature authentication. When it
-	// is set the agent's static token is ignored.
+	// PublicKey enables protocol v2 request-signature authentication. It
+	// cannot be combined with a static token; the bearer path is disabled.
 	PublicKey ed25519.PublicKey
 	// Host groups agents that live on the same machine so one revocation can
 	// disable all of them.
@@ -1021,6 +1021,9 @@ func compileAgents(raw map[string]agentRegistrationYAML, rt *Runtime, errs *[]st
 		if !hasKey && !hasToken && !a.Enrollment {
 			problems = append(problems, "token, public_key, or enrollment is required")
 		}
+		if strings.TrimSpace(a.Token) != "" && (hasKey || a.Enrollment) {
+			problems = append(problems, "token cannot be combined with public_key or enrollment")
+		}
 		reg.Enrollment = a.Enrollment
 		if a.Host != "" {
 			if !idPattern.MatchString(a.Host) {
@@ -1222,6 +1225,9 @@ func compileAgentClient(y *agentClientYAML, rt *Runtime, errs *[]string) {
 	}
 	if strings.TrimSpace(y.KeyFile) != "" {
 		c.KeyFile = y.KeyFile
+	}
+	if c.Token != "" && (c.EnrollmentToken != "" || c.KeyFile != "") {
+		add("token cannot be combined with enrollment_token or key_file")
 	}
 	if c.StateDir == "" {
 		add("state_dir is required")

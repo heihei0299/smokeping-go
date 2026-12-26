@@ -51,17 +51,19 @@ func (s *Server) agentClockSkew(rt *config.Runtime) time.Duration {
 	return defaultAgentClockSkew
 }
 
-// nonceCacheFor returns the replay cache for the current configuration. A
-// config reload builds a new cache because the TTL and per-agent limit may
-// have changed.
+// nonceCacheFor returns the process-wide replay cache, updating its TTL and
+// per-agent limit from the current configuration. The cache survives config
+// reloads so a captured request cannot be replayed across a SIGHUP.
 func (s *Server) nonceCacheFor(rt *config.Runtime) *agentauth.NonceCache {
+	ttl := 2 * s.agentClockSkew(rt)
+	maxPer := rt.AgentAuth.MaxNoncePerAgent
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	if s.nonceRT == rt && s.nonceCache != nil {
-		return s.nonceCache
+	if s.nonceCache == nil {
+		s.nonceCache = agentauth.NewNonceCacheLimit(ttl, maxPer)
+	} else {
+		s.nonceCache.SetPolicy(ttl, maxPer)
 	}
-	s.nonceCache = agentauth.NewNonceCacheLimit(2*s.agentClockSkew(rt), rt.AgentAuth.MaxNoncePerAgent)
-	s.nonceRT = rt
 	return s.nonceCache
 }
 
@@ -169,8 +171,16 @@ func (s *Server) requestRequiresClientCert(rt *config.Runtime) bool {
 	return strings.TrimSpace(rt.Server.TLSClientCA) != ""
 }
 
+// agentRequiresSignedAuth reports whether the agent may only authenticate with
+// protocol v2 request signatures. A static public_key or enrollment binding
+// disables the legacy bearer-token path for that agent.
+func agentRequiresSignedAuth(reg config.AgentRegistration) bool {
+	return len(reg.PublicKey) == ed25519.PublicKeySize || reg.Enrollment
+}
+
 // clientCertMatchesAgent requires a verified client certificate whose CN or
-// URI/DNS SAN identifies the agent.
+// DNS SAN equals the agent ID, or whose URI SAN is exactly the agent ID or a
+// SPIFFE ID ending in /agent/<agentID> with an exact path.
 func clientCertMatchesAgent(r *http.Request, agentID string) bool {
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
 		return false
@@ -180,7 +190,10 @@ func clientCertMatchesAgent(r *http.Request, agentID string) bool {
 		return true
 	}
 	for _, u := range leaf.URIs {
-		if u.String() == agentID || strings.HasSuffix(u.Path, "/agent/"+agentID) {
+		if u.String() == agentID {
+			return true
+		}
+		if u.Scheme == "spiffe" && u.Host != "" && u.Path == "/agent/"+agentID {
 			return true
 		}
 	}

@@ -107,3 +107,28 @@ func TestNonceCache(t *testing.T) {
 		t.Fatal("empty agent or nonce must be rejected")
 	}
 }
+
+func TestNonceCachePolicyAndEviction(t *testing.T) {
+	c := NewNonceCache(time.Minute)
+	now := time.Unix(1700000000, 0)
+	if !c.CheckAndAdd("edge1", "a", now.Add(0)) || !c.CheckAndAdd("edge1", "b", now.Add(time.Second)) ||
+		!c.CheckAndAdd("edge1", "c", now.Add(2*time.Second)) {
+		t.Fatal("initial nonces must be accepted")
+	}
+	c.SetPolicy(30*time.Second, 2)
+	if !c.CheckAndAdd("edge1", "d", now.Add(3*time.Second)) {
+		t.Fatal("new nonce must be accepted after eviction instead of rejecting")
+	}
+	if c.CheckAndAdd("edge1", "c", now.Add(4*time.Second)) {
+		t.Fatal("recent nonce must still be rejected")
+	}
+	if c.CheckAndAdd("edge1", "d", now.Add(4*time.Second)) {
+		t.Fatal("new nonce must be rejected on replay")
+	}
+	c.mu.Lock()
+	n := len(c.entries["edge1"])
+	c.mu.Unlock()
+	if n > 2 {
+		t.Fatalf("bucket size = %d, want <= 2", n)
+	}
+}

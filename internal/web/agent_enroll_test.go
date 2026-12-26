@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -196,5 +197,58 @@ func TestClientCertMatchesAgent(t *testing.T) {
 	}
 	if clientCertMatchesAgent(req, "edge2") {
 		t.Fatal("mismatched CN must be rejected")
+	}
+	leaf.Subject.CommonName = "other"
+	leaf.URIs = []*url.URL{{Scheme: "https", Host: "evil.example", Path: "/agent/edge1"}}
+	if clientCertMatchesAgent(req, "edge1") {
+		t.Fatal("non-SPIFFE URI suffix must be rejected")
+	}
+	leaf.URIs = []*url.URL{{Scheme: "spiffe", Host: "td", Path: "/agent/edge1"}}
+	if !clientCertMatchesAgent(req, "edge1") {
+		t.Fatal("SPIFFE URI with exact /agent/<id> path must be accepted")
+	}
+}
+
+func TestAgentEnrollRejectsActiveCredential(t *testing.T) {
+	key1, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := enrollRuntime()
+	s, store := enrollTestServer(t, rt, signer)
+	token1 := "join-token-one-0123456789abcdef01"
+	token2 := "join-token-two-0123456789abcdef02"
+	if err := store.CreateAgentJoinToken(context.Background(), sha256.Sum256([]byte(token1)),
+		"edge1", time.Now().Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAgentJoinToken(context.Background(), sha256.Sum256([]byte(token2)),
+		"edge1", time.Now().Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, enrollRequest("edge1", agentauth.EncodePublicKey(key1.Public()), token1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first enroll status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, enrollRequest("edge1", agentauth.EncodePublicKey(key2.Public()), token2))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("re-enroll status = %d, want 409; body=%s", rec.Code, rec.Body.String())
+	}
+	cred, ok, err := store.AgentCredential(context.Background(), "edge1")
+	if err != nil || !ok {
+		t.Fatalf("credential lookup = (%v, %v)", ok, err)
+	}
+	if string(cred.PublicKey) != string(key1.Public()) {
+		t.Fatal("active credential key was replaced by re-enrollment")
 	}
 }

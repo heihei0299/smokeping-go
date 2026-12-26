@@ -376,3 +376,54 @@ agent_auth:
 		})
 	}
 }
+
+func TestParseAgentRejectsCombinedAuthMethods(t *testing.T) {
+	key, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("t", 24)
+	for name, doc := range map[string]string{
+		"token with public_key": validServerConfig + `
+agents:
+  edge-1:
+    token: ` + token + `
+    public_key: "` + agentauth.EncodePublicKey(key.Public()) + `"
+`,
+		"token with enrollment": validServerConfig + `
+agents:
+  edge-1:
+    token: ` + token + `
+    enrollment: true
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(doc), "test.yaml", ModeServer); err == nil {
+				t.Fatal("expected configuration error")
+			}
+		})
+	}
+
+	for name, doc := range map[string]string{
+		"token with enrollment_token": `agent:
+  id: edge-1
+  server_url: "https://monitor.example.com"
+  token: ` + token + `
+  enrollment_token: ` + token + `
+  state_dir: "/tmp/agent-state"
+`,
+		"token with key_file": `agent:
+  id: edge-1
+  server_url: "https://monitor.example.com"
+  token: ` + token + `
+  key_file: "/tmp/agent.key"
+  state_dir: "/tmp/agent-state"
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(doc), "agent.yaml", ModeAgent); err == nil {
+				t.Fatal("expected configuration error")
+			}
+		})
+	}
+}

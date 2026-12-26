@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -129,6 +130,50 @@ func TestAgentSyncV2RejectsReplayedNonce(t *testing.T) {
 	rec := serveSigned(s, signedSyncRequest(key, "edge1", body, ts, nonce))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("replayed nonce status = %d, want 401", rec.Code)
+	}
+}
+
+func TestAgentSyncBearerDisabledForSignedAgent(t *testing.T) {
+	key, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := "legacy-token-0123456789abcdef012345"
+	rt := signedRuntime(t, key, "host1")
+	reg := rt.Agents["edge1"]
+	reg.TokenHash = sha256.Sum256([]byte(token))
+	rt.Agents["edge1"] = reg
+	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+		return agentproto.SyncResponse{}, nil
+	})
+	rec := doRequest(s, http.MethodPost, agentauth.SyncPath, syncBody("edge1"), "application/json", "Bearer "+token, false)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bearer request against keyed agent status = %d, want 401; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAgentNonceReplaySurvivesConfigReload(t *testing.T) {
+	key, err := agentauth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := signedRuntime(t, key, "host1")
+	s := New(Deps{
+		Config: func() *config.Runtime { return current },
+		SyncAgent: func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
+			return agentproto.SyncResponse{}, nil
+		},
+		Version: "test",
+		Logger:  testLogger(),
+	})
+	req := signedSyncRequest(key, "edge1", syncBody("edge1"), time.Now().Unix(), nextNonce())
+	if rec := serveSigned(s, req); rec.Code != http.StatusOK {
+		t.Fatalf("first signed sync status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	current = signedRuntime(t, key, "host1")
+	current.AgentAuth.ClockSkew = 10 * time.Minute
+	if rec := serveSigned(s, req); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed nonce after reload status = %d, want 401; body=%s", rec.Code, rec.Body.String())
 	}
 }
 

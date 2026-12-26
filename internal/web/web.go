@@ -101,7 +101,6 @@ type Server struct {
 	authMu     sync.Mutex
 	authRT     *config.Runtime
 	authTokens []agentTokenEntry
-	nonceRT    *config.Runtime
 	nonceCache *agentauth.NonceCache
 
 	attestMu       sync.Mutex
@@ -560,6 +559,9 @@ func (s *Server) agentTokensFor(rt *config.Runtime) []agentTokenEntry {
 	}
 	tokens := make([]agentTokenEntry, 0, len(rt.Agents))
 	for id, reg := range rt.Agents {
+		if agentRequiresSignedAuth(reg) {
+			continue
+		}
 		tokens = append(tokens, agentTokenEntry{id: id, hash: reg.TokenHash})
 	}
 	sort.Slice(tokens, func(i, j int) bool { return tokens[i].id < tokens[j].id })
@@ -577,6 +579,9 @@ func (s *Server) authenticateAgent(rt *config.Runtime, header string) (string, b
 func authenticateAgent(rt *config.Runtime, header string) (string, bool) {
 	tokens := make([]agentTokenEntry, 0, len(rt.Agents))
 	for id, reg := range rt.Agents {
+		if agentRequiresSignedAuth(reg) {
+			continue
+		}
 		tokens = append(tokens, agentTokenEntry{id: id, hash: reg.TokenHash})
 	}
 	return authenticateTokens(tokens, header)

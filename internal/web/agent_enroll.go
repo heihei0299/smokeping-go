@@ -109,6 +109,10 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
+	if err := ensureSingleJSONDocument(dec); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
 	if !agentIDPattern.MatchString(req.AgentID) {
 		writeAPIError(w, http.StatusBadRequest, "invalid agent id")
 		return
@@ -175,6 +179,10 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, storage.ErrJoinTokenRejected) || errors.Is(err, storage.ErrAgentRevoked) {
 			reject(http.StatusUnauthorized, "invalid join token", "join token rejected")
+			return
+		}
+		if errors.Is(err, storage.ErrAgentAlreadyEnrolled) {
+			reject(http.StatusConflict, "agent is already enrolled", "agent already enrolled")
 			return
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to enroll agent")

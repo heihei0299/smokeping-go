@@ -242,6 +242,21 @@ func NewNonceCacheLimit(ttl time.Duration, maxPer int) *NonceCache {
 	}
 }
 
+// SetPolicy updates the retention TTL and per-agent limit without discarding
+// existing entries. Entries older than the new TTL are pruned on the next
+// CheckAndAdd call.
+func (c *NonceCache) SetPolicy(ttl time.Duration, maxPer int) {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if maxPer <= 0 {
+		maxPer = 1024
+	}
+	c.mu.Lock()
+	c.ttl, c.maxPer = ttl, maxPer
+	c.mu.Unlock()
+}
+
 // CheckAndAdd records nonce for agentID and returns false when it was already
 // present inside the TTL window. Callers must authenticate the signature before
 // calling this so unauthenticated traffic cannot grow the cache.
@@ -265,8 +280,17 @@ func (c *NonceCache) CheckAndAdd(agentID, nonce string, now time.Time) bool {
 	if _, dup := agentEntries[nonce]; dup {
 		return false
 	}
-	if len(agentEntries) >= c.maxPer {
-		return false
+	// Evict the oldest entry instead of rejecting a new nonce: a full bucket
+	// must not turn a busy agent into an authentication outage.
+	for len(agentEntries) >= c.maxPer {
+		oldestKey := ""
+		var oldest time.Time
+		for seen, expiry := range agentEntries {
+			if oldestKey == "" || expiry.Before(oldest) {
+				oldestKey, oldest = seen, expiry
+			}
+		}
+		delete(agentEntries, oldestKey)
 	}
 	agentEntries[nonce] = now
 	return true
