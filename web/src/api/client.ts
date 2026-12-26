@@ -25,6 +25,24 @@ export interface RequestOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 20000;
+const GRAPH_CACHE_TTL_MS = 5000;
+const GRAPH_CACHE_MAX_ENTRIES = 64;
+
+interface GraphCacheEntry {
+  key: string;
+  baseKey: string;
+  hasWindow: boolean;
+  toMs: number;
+  expiresAt: number | null;
+  promise: Promise<GraphResponse>;
+}
+
+const graphCache = new Map<string, GraphCacheEntry>();
+let graphCacheSeq = 0;
+
+export function clearGraphCache() {
+  graphCache.clear();
+}
 
 function errorMessageFromBody(text: string): string | null {
   if (!text) return null;
@@ -103,11 +121,78 @@ export function graphURL(query: GraphQuery): string {
   if (query.uptime === false) q.set("uptime", "0");
   if (query.smoke === false) q.set("smoke", "0");
   if (query.compact !== false) q.set("compact", "1");
+  if (query.fields) q.set("fields", query.fields);
   return `/api/v1/graph?${q.toString()}`;
 }
 
+function waitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function fetchGraph(query: GraphQuery, opts: RequestOptions = {}): Promise<GraphResponse> {
-  return getJSON<GraphResponse>(graphURL(query), opts);
+  const url = graphURL(query);
+  const parsed = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+  const fromMs = Date.parse(parsed.get("from") || "");
+  const toMs = Date.parse(parsed.get("to") || "");
+  const hasWindow = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs;
+  parsed.delete("from");
+  parsed.delete("to");
+  const baseKey = hasWindow ? `${parsed.toString()}|span=${toMs - fromMs}` : url;
+  const now = Date.now();
+  let entry: GraphCacheEntry | undefined;
+  for (const [key, candidate] of graphCache) {
+    if (candidate.expiresAt !== null && candidate.expiresAt <= now) {
+      graphCache.delete(key);
+      continue;
+    }
+    if (candidate.baseKey !== baseKey) continue;
+    if (!hasWindow || (candidate.hasWindow && Math.abs(candidate.toMs - toMs) <= GRAPH_CACHE_TTL_MS)) {
+      entry = candidate;
+      break;
+    }
+  }
+  if (!entry) {
+    const key = `graph-${++graphCacheSeq}`;
+    const promise = getJSON<GraphResponse>(url);
+    entry = {
+      key,
+      baseKey,
+      hasWindow,
+      toMs,
+      expiresAt: null,
+      promise,
+    };
+    graphCache.set(key, entry);
+    promise.then(
+      () => {
+        entry!.expiresAt = Date.now() + GRAPH_CACHE_TTL_MS;
+      },
+      () => {
+        graphCache.delete(key);
+      },
+    );
+    while (graphCache.size > GRAPH_CACHE_MAX_ENTRIES) {
+      const oldest = graphCache.keys().next().value;
+      if (oldest === undefined) break;
+      graphCache.delete(oldest);
+    }
+  }
+  return waitWithSignal(entry.promise, opts.signal);
 }
 
 export function mergeGraphSeries(responses: GraphResponse[]): Map<string, GraphSeries> {

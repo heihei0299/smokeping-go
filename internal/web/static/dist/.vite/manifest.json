@@ -1,67 +1,85 @@
 {
-  "_GraphFooter-DlEgBFUr.js": {
-    "file": "assets/GraphFooter-DlEgBFUr.js",
+  "_GraphFooter-zf0TptjB.js": {
+    "file": "assets/GraphFooter-zf0TptjB.js",
     "name": "GraphFooter",
     "imports": [
-      "_presentation-d4z6D1uT.js"
+      "_presentation-CbOXADQs.js"
     ]
   },
-  "_NavigatorForm-BOcKzmPu.js": {
-    "file": "assets/NavigatorForm-BOcKzmPu.js",
+  "_NavigatorForm-geBHdPJN.js": {
+    "file": "assets/NavigatorForm-geBHdPJN.js",
     "name": "NavigatorForm",
     "imports": [
-      "_presentation-d4z6D1uT.js"
+      "_presentation-CbOXADQs.js"
     ]
   },
-  "_presentation-CnsZ1jie.css": {
-    "file": "assets/presentation-CnsZ1jie.css",
-    "src": "_presentation-CnsZ1jie.css"
+  "_overlay-Bu91VVZi.js": {
+    "file": "assets/overlay-Bu91VVZi.js",
+    "name": "overlay",
+    "imports": [
+      "_presentation-CbOXADQs.js"
+    ]
   },
-  "_presentation-d4z6D1uT.js": {
-    "file": "assets/presentation-d4z6D1uT.js",
+  "_presentation-CbOXADQs.js": {
+    "file": "assets/presentation-CbOXADQs.js",
     "name": "presentation",
-    "css": [
-      "assets/presentation-CnsZ1jie.css"
+    "dynamicImports": [
+      "src/charts/createChart.ts"
     ]
   },
-  "_status-BKZedTRS.js": {
-    "file": "assets/status-BKZedTRS.js",
+  "_status-Be1Cu7sR.js": {
+    "file": "assets/status-Be1Cu7sR.js",
     "name": "status",
     "imports": [
-      "_presentation-d4z6D1uT.js"
+      "_presentation-CbOXADQs.js"
+    ]
+  },
+  "src/charts/createChart.ts": {
+    "file": "assets/createChart-DFde4IvI.js",
+    "name": "createChart",
+    "src": "src/charts/createChart.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "_presentation-CbOXADQs.js",
+      "_overlay-Bu91VVZi.js"
+    ],
+    "css": [
+      "assets/createChart-CnsZ1jie.css"
     ]
   },
   "src/entries/compare.tsx": {
-    "file": "assets/compare-CvkRuj0k.js",
+    "file": "assets/compare-Dy0Ft9ti.js",
     "name": "compare",
     "src": "src/entries/compare.tsx",
     "isEntry": true,
     "imports": [
-      "_presentation-d4z6D1uT.js",
-      "_GraphFooter-DlEgBFUr.js",
-      "_NavigatorForm-BOcKzmPu.js"
+      "_presentation-CbOXADQs.js",
+      "_overlay-Bu91VVZi.js",
+      "_GraphFooter-zf0TptjB.js",
+      "_NavigatorForm-geBHdPJN.js"
     ]
   },
   "src/entries/overview.tsx": {
-    "file": "assets/overview-h8ScFQl5.js",
+    "file": "assets/overview-CeDGsuhD.js",
     "name": "overview",
     "src": "src/entries/overview.tsx",
     "isEntry": true,
     "imports": [
-      "_presentation-d4z6D1uT.js",
-      "_GraphFooter-DlEgBFUr.js",
-      "_status-BKZedTRS.js"
+      "_presentation-CbOXADQs.js",
+      "_overlay-Bu91VVZi.js",
+      "_GraphFooter-zf0TptjB.js",
+      "_status-Be1Cu7sR.js"
     ]
   },
   "src/entries/target.tsx": {
-    "file": "assets/target-BHXCiH59.js",
+    "file": "assets/target-mi_MMpi_.js",
     "name": "target",
     "src": "src/entries/target.tsx",
     "isEntry": true,
     "imports": [
-      "_presentation-d4z6D1uT.js",
-      "_NavigatorForm-BOcKzmPu.js",
-      "_status-BKZedTRS.js"
+      "_presentation-CbOXADQs.js",
+      "_NavigatorForm-geBHdPJN.js",
+      "_status-Be1Cu7sR.js"
     ]
   }
 }

@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { GraphResponse, PresentationConfig } from "../api/types";
-import {
-  createOverlayChart,
-  observeResize,
-  updateOverlayChart,
-  type OverlayChartHandle,
-} from "../charts/createChart";
+import type { OverlayChartHandle } from "../charts/createChart";
+import { useChartLoad } from "../charts/loader";
+import { observeResize } from "../charts/runtime";
 import { fitChartWidth, seriesLabel } from "../lib/detail";
 import { overlayLegendStats } from "../lib/overlay";
 import { ChartLegend } from "./ChartLegend";
@@ -56,6 +53,14 @@ export function CompareChart(props: CompareChartProps) {
   const hasData = !!data && series.length > 0;
   const [localError, setLocalError] = useState<string | null>(null);
   const [rebuild, setRebuild] = useState(0);
+  const { module: chartModule, error: chartError } = useChartLoad();
+
+  useEffect(() => {
+    if (!chartError) return;
+    const text = "对比图渲染失败。";
+    setLocalError(text);
+    onRenderErrorRef.current?.(text);
+  }, [chartError]);
 
   useEffect(() => {
     const chartEl = chartRef.current;
@@ -70,10 +75,11 @@ export function CompareChart(props: CompareChartProps) {
       return;
     }
     chartEl.replaceChildren();
+    if (!chartModule) return;
     try {
       const dataNow = data as GraphResponse;
       const seriesNow = series;
-      const handle = createOverlayChart(
+      const handle = chartModule.createOverlayChart(
         chartEl,
         seriesNow,
         compareOptions(dataNow, presentation, rangeSeconds),
@@ -106,12 +112,12 @@ export function CompareChart(props: CompareChartProps) {
     }
     // Same-selection responses are handled by the update effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasData, seriesKeys, presentation, rebuild]);
+  }, [hasData, seriesKeys, presentation, rebuild, chartModule]);
 
   useEffect(() => {
     const chartEl = chartRef.current;
     const handle = handleRef.current;
-    if (!chartEl || !handle || !data || !series.length) return;
+    if (!chartEl || !handle || !data || !series.length || !chartModule) return;
     const applied = appliedRef.current;
     if (
       applied &&
@@ -125,7 +131,13 @@ export function CompareChart(props: CompareChartProps) {
     try {
       setLocalError(null);
       onRenderErrorRef.current?.(null);
-      if (!updateOverlayChart(handle, series, compareOptions(data, presentation, rangeSeconds))) {
+      if (
+        !chartModule.updateOverlayChart(
+          handle,
+          series,
+          compareOptions(data, presentation, rangeSeconds),
+        )
+      ) {
         setRebuild((n) => n + 1);
         return;
       }
@@ -138,7 +150,7 @@ export function CompareChart(props: CompareChartProps) {
       setRebuild((n) => n + 1);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, series, presentation, rangeSeconds]);
+  }, [data, series, presentation, rangeSeconds, chartModule]);
 
   const items = useMemo(
     () =>

@@ -64,4 +64,30 @@ for (const [key, chunk] of entries) {
     css_brotli: css.brotli,
   });
 }
-console.log(JSON.stringify({ entries: rows, shared_chunks: [...shared] }, null, 2));
+const asyncChunks = Object.entries(manifest)
+  .filter(([, chunk]) => chunk.isDynamicEntry)
+  .map(([key, chunk]) => {
+    const js = chunk.file ? sizeOf(chunk.file) : { raw: 0, gzip: 0, brotli: 0 };
+    let css = { raw: 0, gzip: 0, brotli: 0 };
+    for (const rel of chunk.css || []) {
+      const s = sizeOf(rel);
+      css = {
+        raw: css.raw + s.raw,
+        gzip: css.gzip + s.gzip,
+        brotli: css.brotli + s.brotli,
+      };
+    }
+    return {
+      chunk: key,
+      file: chunk.file,
+      js_raw: js.raw,
+      js_gzip: js.gzip,
+      js_brotli: js.brotli,
+      css_raw: css.raw,
+      css_gzip: css.gzip,
+      css_brotli: css.brotli,
+    };
+  });
+console.log(
+  JSON.stringify({ entries: rows, shared_chunks: [...shared], async_chunks: asyncChunks }, null, 2),
+);

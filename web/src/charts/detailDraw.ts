@@ -28,38 +28,38 @@ interface BBox {
 // the rest of a large missing-data gap.
 function paintBackgroundRuns(
   ctx: CanvasRenderingContext2D,
-  u: uPlot,
   bbox: BBox,
   rows: DetailRows,
   colorAt: (i: number) => string | null | undefined,
+  xPos: number[],
+  endPos: number[],
 ) {
-  const xs = rows.xs;
   let runColor: string | null = null;
   let runStart = 0;
-  let runEnd: number | null = null;
+  let runEndX: number | null = null;
   const flush = () => {
-    if (runColor !== null && runEnd !== null && runEnd > xs[runStart]) {
-      const x0 = u.valToPos(xs[runStart], "x", true);
-      const x1 = u.valToPos(runEnd, "x", true);
+    if (runColor !== null && runEndX !== null && runEndX > xPos[runStart]) {
+      const x0 = xPos[runStart];
+      const x1 = runEndX;
       if (x1 > x0) {
         ctx.fillStyle = runColor;
         ctx.fillRect(x0, bbox.top, x1 - x0, bbox.height);
       }
     }
     runColor = null;
-    runEnd = null;
+    runEndX = null;
   };
-  for (let i = 0; i < xs.length; i++) {
+  for (let i = 0; i < rows.xs.length; i++) {
     const color = colorAt(i);
-    const end = detailIntervalEnd(xs, i, rows.step);
+    const endX = endPos[i];
     if (color && color === runColor) {
-      runEnd = end;
+      runEndX = endX;
     } else {
       flush();
       if (color) {
         runColor = color;
         runStart = i;
-        runEnd = end;
+        runEndX = endX;
       }
     }
   }
@@ -77,6 +77,8 @@ function paintBackgroundRunsBelow(
   colorAt: (i: number) => string | null | undefined,
   topAt: (i: number) => number | null | undefined,
   validTop: (v: unknown) => boolean,
+  xPos: number[],
+  endPos: number[],
 ) {
   const xs = rows.xs;
   const bottom = bbox.top + bbox.height;
@@ -104,8 +106,8 @@ function paintBackgroundRunsBelow(
     const color = colorAt(i);
     const top = topAt(i);
     if (color && validTop(top)) {
-      const point = { x: u.valToPos(xs[i], "x", true), y: u.valToPos(top as number, "y", true) };
-      const endX = u.valToPos(detailIntervalEnd(xs, i, rows.step), "x", true);
+      const point = { x: xPos[i], y: u.valToPos(top as number, "y", true) };
+      const endX = endPos[i];
       if (color === runColor) {
         run.push(point);
         runEndX = endX;
@@ -125,22 +127,22 @@ function paintBackgroundRunsBelow(
 function detailFillPointsBand(
   ctx: CanvasRenderingContext2D,
   u: uPlot,
-  xs: number[],
   run: number[],
   lo: number[],
   hi: number[],
   color: string,
+  xPos: number[],
 ) {
   if (run.length < 2) return;
   ctx.beginPath();
   for (let k = 0; k < run.length; k++) {
-    const x = u.valToPos(xs[run[k]], "x", true);
+    const x = xPos[run[k]];
     const y = u.valToPos(hi[k], "y", true);
     if (k === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
   for (let k = run.length - 1; k >= 0; k--) {
-    ctx.lineTo(u.valToPos(xs[run[k]], "x", true), u.valToPos(lo[k], "y", true));
+    ctx.lineTo(xPos[run[k]], u.valToPos(lo[k], "y", true));
   }
   ctx.closePath();
   ctx.fillStyle = color;
@@ -153,11 +155,11 @@ function detailFillPointsBand(
 function detailFillLossRun(
   ctx: CanvasRenderingContext2D,
   u: uPlot,
-  xs: number[],
   run: number[],
   median: (number | null)[],
   swidth: number,
   color: string,
+  xPos: number[],
 ) {
   if (run.length < 2) return;
   const top: number[] = [];
@@ -175,21 +177,50 @@ function detailFillLossRun(
   }
   ctx.beginPath();
   for (let k = 0; k < run.length; k++) {
-    const x = u.valToPos(xs[run[k]], "x", true);
+    const x = xPos[run[k]];
     if (k === 0) ctx.moveTo(x, top[k]);
     else ctx.lineTo(x, top[k]);
   }
   for (let k = run.length - 1; k >= 0; k--) {
-    ctx.lineTo(u.valToPos(xs[run[k]], "x", true), bottom[k]);
+    ctx.lineTo(xPos[run[k]], bottom[k]);
   }
   ctx.closePath();
   ctx.fillStyle = color;
   ctx.fill();
 }
 
-function prefersDark(): boolean {
-  return !!(typeof window !== "undefined" && window.matchMedia &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches);
+let darkInitialized = false;
+let darkMatches = false;
+let darkQuery: MediaQueryList | null = null;
+const darkListeners = new Set<() => void>();
+
+function initDarkMode() {
+  if (darkInitialized) return;
+  darkInitialized = true;
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+  darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  darkMatches = darkQuery.matches;
+  const onChange = (event: MediaQueryListEvent) => {
+    darkMatches = event.matches;
+    for (const listener of darkListeners) listener();
+  };
+  if (darkQuery.addEventListener) darkQuery.addEventListener("change", onChange);
+  else if (typeof darkQuery.addListener === "function") darkQuery.addListener(onChange);
+}
+
+export function prefersDark(): boolean {
+  initDarkMode();
+  return darkMatches;
+}
+
+// watchDarkMode lets a mounted chart redraw when the OS theme changes; the
+// matchMedia call itself is cached instead of running on every draw.
+export function watchDarkMode(listener: () => void): () => void {
+  initDarkMode();
+  darkListeners.add(listener);
+  return () => {
+    darkListeners.delete(listener);
+  };
 }
 
 // drawDetailChart follows SmokePing 2.9.0's layer order: optional full-height
@@ -210,6 +241,12 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
   const axisValid = (v: unknown): v is number => num(v) && (log ? v > 0 : v >= 0);
   const bandValid = (lo: unknown, hi: unknown) => axisValid(lo) && num(hi) && hi >= (lo as number);
   const xs = rows.xs;
+  const xPos = new Array<number>(xs.length);
+  const endPos = new Array<number>(xs.length);
+  for (let i = 0; i < xs.length; i++) {
+    xPos[i] = u.valToPos(xs[i], "x", true);
+    endPos[i] = u.valToPos(detailIntervalEnd(xs, i, rows.step), "x", true);
+  }
   const palette = st.palette;
   ctx.save();
   ctx.beginPath();
@@ -234,7 +271,7 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
       return idx >= 0 ? up.colors[idx] : null;
     };
   }
-  if (bgColorAt) paintBackgroundRuns(ctx, u, bbox, rows, bgColorAt);
+  if (bgColorAt) paintBackgroundRuns(ctx, bbox, rows, bgColorAt, xPos, endPos);
 
   // 1. Smoke layers: floor(p/2) opaque grey bands between rank pairs.
   if (rows.samples >= 3) {
@@ -247,7 +284,7 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
       let lo: number[] = [];
       let hi: number[] = [];
       const flush = () => {
-        detailFillPointsBand(ctx, u, xs, run, lo, hi, color);
+        detailFillPointsBand(ctx, u, run, lo, hi, color, xPos);
         run = [];
         lo = [];
         hi = [];
@@ -272,7 +309,7 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
   for (const run of smokeFallbackRuns(rows, axisValid)) {
     const lo = run.map((i) => rows.min[i] as number);
     const hi = run.map((i) => rows.max[i] as number);
-    detailFillPointsBand(ctx, u, xs, run, lo, hi, "rgba(148,163,184,0.28)");
+    detailFillPointsBand(ctx, u, run, lo, hi, "rgba(148,163,184,0.28)", xPos);
   }
 
   // 2. Background redraw over the lower smoke region.
@@ -281,7 +318,7 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
       const ranks = rows.smoke[i];
       return ranks && ranks.length >= 2 ? ranks[1] : null;
     };
-    paintBackgroundRunsBelow(ctx, u, bbox, rows, bgColorAt, topAt, axisValid);
+    paintBackgroundRunsBelow(ctx, u, bbox, rows, bgColorAt, topAt, axisValid, xPos, endPos);
   }
 
   // 3. Median line LINE1 #202020 (dark theme uses the panel foreground).
@@ -291,7 +328,7 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
   for (let i = 0; i < xs.length; i++) {
     const v = rows.median[i];
     if (valid(v)) {
-      const x = u.valToPos(xs[i], "x", true);
+      const x = xPos[i];
       const y = u.valToPos(v, "y", true);
       if (!started) {
         ctx.moveTo(x, y);
@@ -313,7 +350,7 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
   let runColor: string | null = null;
   const flushLoss = () => {
     if (run.length && runColor) {
-      detailFillLossRun(ctx, u, xs, run, rows.median, swidth, runColor);
+      detailFillLossRun(ctx, u, run, rows.median, swidth, runColor, xPos);
     }
     run = [];
     runColor = null;
@@ -338,7 +375,14 @@ export function drawDetailChart(u: uPlot, st: DetailDrawState) {
 
   // 5. Nodata area: loss UNKNOWN fills the full height.
   if (st.nodataColor) {
-    paintBackgroundRuns(ctx, u, bbox, rows, (i) => (!num(rows.loss[i]) ? st.nodataColor : null));
+    paintBackgroundRuns(
+      ctx,
+      bbox,
+      rows,
+      (i) => (!num(rows.loss[i]) ? st.nodataColor : null),
+      xPos,
+      endPos,
+    );
   }
   ctx.restore();
 }

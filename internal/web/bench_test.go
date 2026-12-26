@@ -98,6 +98,19 @@ func BenchmarkGraphAPI24Series(b *testing.B) {
 	}
 }
 
+// BenchmarkGraphAPI48Series measures the larger overview batch used for
+// 1000-target pages (halved request count with the same per-request fields).
+func BenchmarkGraphAPI48Series(b *testing.B) {
+	s, path := benchmarkGraphServer(b, 48)
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func BenchmarkGraphAPI1Series(b *testing.B) {
 	s, path := benchmarkGraphServer(b, 1)
 	b.ResetTimer()

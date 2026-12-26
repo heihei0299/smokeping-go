@@ -108,4 +108,32 @@ func TestGraphAPICompactOmitsMissingFieldsOnly(t *testing.T) {
 	if emptySeen == 0 {
 		t.Fatalf("fixture did not produce an empty bucket: %v", full)
 	}
+	overlay := load("&compact=1&fields=overlay")
+	if len(overlay) != len(full) {
+		t.Fatalf("overlay point count = %d, want %d", len(overlay), len(full))
+	}
+	for i := range overlay {
+		o, f := overlay[i], full[i]
+		for key := range o {
+			switch key {
+			case "t", "has_data", "rtt_median_ms", "rtt_stddev_ms":
+			default:
+				t.Fatalf("overlay point %d contains non-chart field %q: %v", i, key, o)
+			}
+		}
+		if o["t"] != f["t"] || o["has_data"] != f["has_data"] {
+			t.Fatalf("overlay point %d identity changed: %v != %v", i, o, f)
+		}
+		for _, field := range []string{"rtt_median_ms", "rtt_stddev_ms"} {
+			want, exists := f[field]
+			got, ok := o[field]
+			if exists && want != nil {
+				if !ok || got != want {
+					t.Fatalf("overlay point %d %s = %v, want %v", i, field, got, want)
+				}
+			} else if ok {
+				t.Fatalf("overlay point %d has unexpected %s: %v", i, field, got)
+			}
+		}
+	}
 }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  clearGraphCache,
   fetchGraph,
   fetchTarget,
   fetchTargets,
@@ -9,6 +10,7 @@ import {
 } from "./client";
 
 afterEach(() => {
+  clearGraphCache();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -21,6 +23,7 @@ describe("API client", () => {
       uptime: false,
       smoke: false,
       step: "60s",
+      fields: "overlay",
     });
     const parsed = new URL(url, "http://example.test");
     expect(parsed.pathname).toBe("/api/v1/graph");
@@ -30,6 +33,7 @@ describe("API client", () => {
     expect(parsed.searchParams.get("smoke")).toBe("0");
     expect(parsed.searchParams.get("step")).toBe("60s");
     expect(parsed.searchParams.get("compact")).toBe("1");
+    expect(parsed.searchParams.get("fields")).toBe("overlay");
 
     const legacy = new URL(
       graphURL({ seriesKeys: ["k"], compact: false }),
@@ -151,5 +155,74 @@ describe("API client", () => {
       _to: "2026-01-01T01:00:00Z",
     });
     expect(merged.get("b")?._to).toBe("2026-01-01T01:00:00Z");
+  });
+
+  it("caches short graph windows and expires them", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T01:00:05Z"));
+    const payload = {
+      from: "2026-01-01T00:00:00Z",
+      to: "2026-01-01T01:00:00Z",
+      step_seconds: 60,
+      unit: "ms",
+      series: [],
+    };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const query = {
+      seriesKeys: ["a"],
+      from: "2026-01-01T00:00:00Z",
+      to: "2026-01-01T01:00:00Z",
+      uptime: false,
+      smoke: false,
+    };
+    await fetchGraph(query);
+    await fetchGraph({
+      ...query,
+      from: "2026-01-01T00:00:01Z",
+      to: "2026-01-01T01:00:01Z",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await fetchGraph({ ...query, seriesKeys: ["b"] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(5001);
+    await fetchGraph(query);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("shares an in-flight graph request across waiters and aborts only the waiter", async () => {
+    let respond: ((response: Response) => void) | undefined;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    const query = { seriesKeys: ["a"] };
+    const aborted = fetchGraph(query, { signal: controller.signal });
+    const shared = fetchGraph(query);
+    controller.abort();
+    await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+    respond?.(
+      new Response(JSON.stringify({ from: "", to: "", step_seconds: 60, unit: "ms", series: [] }), {
+        status: 200,
+      }),
+    );
+    await expect(shared).resolves.toMatchObject({ series: [] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache failed graph responses", async () => {
+    const payload = { from: "", to: "", step_seconds: 60, unit: "ms", series: [] };
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(fetchGraph({ seriesKeys: ["a"] })).rejects.toThrow("network down");
+    await fetchGraph({ seriesKeys: ["a"] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

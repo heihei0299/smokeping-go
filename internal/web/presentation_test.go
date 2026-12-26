@@ -317,10 +317,14 @@ func TestEmbeddedViteEntryAndDistAssets(t *testing.T) {
 	if !strings.Contains(body, `<link rel="preload" as="fetch" href="/api/v1/targets" crossorigin="anonymous">`) {
 		t.Fatal("home page is missing the targets preload link")
 	}
+	// uPlot CSS travels with the lazily imported chart chunk; only the global
+	// app stylesheet is linked synchronously from the page shell.
+	if !strings.Contains(body, `rel="stylesheet" href="/static/app.css`) {
+		t.Fatal("home page is missing the global stylesheet")
+	}
 	cssRe := regexp.MustCompile(`<link rel="stylesheet" href="(/static/dist/assets/[^"]+\.css)">`)
-	cssMatches := cssRe.FindAllStringSubmatch(body, -1)
-	if len(cssMatches) == 0 {
-		t.Fatal("home page is missing the bundled stylesheet")
+	if cssMatches := cssRe.FindAllStringSubmatch(body, -1); len(cssMatches) != 0 {
+		t.Fatalf("home page eagerly links the async chart stylesheet: %v", cssMatches)
 	}
 
 	scriptPath := scriptMatches[0][1]

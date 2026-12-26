@@ -9,7 +9,7 @@
 // are started as real Go binaries against temporary SQLite stores and seeded
 // through POST /api/v1/agent/sync; no production seed endpoint is added.
 
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -18,12 +18,17 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "@playwright/test";
+import {
+  buildRounds as buildSharedRounds,
+  freePort,
+  startServer as startFixtureServer,
+  sync as syncShared,
+} from "../lib/smoke-fixture.mjs";
 import {
   ORIGINAL_REF,
   VARIANTS,
@@ -110,17 +115,6 @@ function buildBinaries() {
   }
 }
 
-function freePort() {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const port = srv.address().port;
-      srv.close(() => resolvePort(port));
-    });
-  });
-}
-
 function bool(v) {
   return v ? "true" : "false";
 }
@@ -202,147 +196,19 @@ targets:
 }
 
 async function startServer(version, binary, variant) {
-  const port = await freePort();
-  const dir = mkdtempSync(join(binDir, `${variant.id}-${version}-`));
-  const dataDir = join(dir, "data");
-  const cfgPath = join(dir, "config.yaml");
-  writeFileSync(cfgPath, configYAML(variant, port, dataDir), { mode: 0o600 });
-  const base = `http://127.0.0.1:${port}`;
-  let logs = "";
-  const child = spawn(binary, ["serve", "--config", cfgPath, "--log-level", "warn"], {
-    cwd: dir,
-    stdio: ["ignore", "pipe", "pipe"],
+  return startFixtureServer({
+    binary,
+    label: `smokeping-parity-${variant.id}-${version}`,
+    configFor: ({ port, dataDir }) => configYAML(variant, port, dataDir),
   });
-  child.stdout.on("data", (chunk) => (logs += chunk));
-  child.stderr.on("data", (chunk) => (logs += chunk));
-
-  const cleanup = async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGTERM");
-      const deadline = Date.now() + 5000;
-      while (child.exitCode === null && Date.now() < deadline) await sleep(50);
-      if (child.exitCode === null) child.kill("SIGKILL");
-    }
-    rmSync(dir, { recursive: true, force: true });
-  };
-
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${base}/readyz`);
-      if (res.ok) return { base, cleanup, logs: () => logs };
-    } catch {
-      // still starting
-    }
-    if (child.exitCode !== null) {
-      throw new Error(`[parity] ${version}/${variant.id} exited early: ${logs}`);
-    }
-    await sleep(150);
-  }
-  await cleanup();
-  throw new Error(`[parity] timed out waiting for ${version}/${variant.id}: ${logs}`);
 }
 
-async function sync(base, results) {
-  const res = await fetch(`${base}/api/v1/agent/sync`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${agentToken}`,
-    },
-    body: JSON.stringify({ protocol: 1, agent_id: "edge1", results }),
-  });
-  if (res.status === 429) {
-    const raw = res.headers.get("retry-after");
-    const waitSec = Math.max(1, Math.ceil(Number(raw) || 1));
-    await sleep(waitSec * 1000 + 250);
-    return sync(base, results);
-  }
-  const text = await res.text();
-  if (!res.ok) throw new Error(`agent sync failed: HTTP ${res.status} ${text}`);
-  return JSON.parse(text);
-}
-
-function sortedPings(values) {
-  return values.slice().sort((a, b) => a - b);
+function sync(base, results) {
+  return syncShared(base, results, { agentToken });
 }
 
 function buildRounds(assignments) {
-  const rounds = [];
-  const baseUS = {
-    alpha: 40_000,
-    beta: { icmp: 26_000, tcp: 45_000 },
-    gappy: 18_000,
-    lossy: 20_000,
-  };
-  const baseFor = (a) =>
-    typeof baseUS[a.target_id] === "number"
-      ? baseUS[a.target_id]
-      : baseUS[a.target_id][a.probe_name];
-
-  // 30 hours of one-minute rounds: covers both quick ranges and the three
-  // short configured detail tiers. Older detail tiers still exercise the
-  // long-span x-axis behaviour with the data that is present.
-  for (let idx = 0; idx < assignments.length; idx++) {
-    const a = assignments[idx];
-    if (a.target_id === "empty") continue;
-    const sent = Math.max(1, Number(a.probe.samples || 5));
-    for (let offset = 1; offset <= 1800; offset++) {
-      // A 31-minute hole in gappy exercises buildDetailRows() gap markers and
-      // nodata_color painting.
-      if (a.target_id === "gappy" && offset >= 90 && offset <= 120) continue;
-      const t = t0Sec - offset * 60;
-      let received = 0;
-      let pings = [];
-      let values = { min: 0, median: 0, avg: 0, max: 0, stddev: 0 };
-      if (a.target_id === "lossy") {
-        received = 0;
-      } else {
-        let loss = 0;
-        if ((offset + idx * 7) % 37 === 0) loss++;
-        if ((offset + idx * 11) % 151 === 0) loss++;
-        if ((offset + idx * 13) % 419 === 0) loss++;
-        loss = Math.min(loss, sent - 1);
-        received = sent - loss;
-        const base = baseFor(a);
-        const wave = Math.round(1500 * Math.sin(offset / 11 + idx));
-        const jitter = (offset * 37) % 1500;
-        const spike = a.target_id === "alpha" && offset >= 600 && offset <= 606 ? 40_000 : 0;
-        pings = sortedPings(
-          Array.from({ length: received }, (_v, j) => base + j * 2000 + wave + jitter + spike),
-        );
-        if (pings.length) {
-          const sum = pings.reduce((acc, v) => acc + v, 0);
-          const avg = sum / pings.length;
-          const variance =
-            pings.reduce((acc, v) => acc + (v - avg) * (v - avg), 0) / pings.length;
-          values = {
-            min: pings[0],
-            median: pings[Math.floor(pings.length / 2)],
-            avg: Math.round(avg),
-            max: pings[pings.length - 1],
-            stddev: Math.round(Math.sqrt(variance)),
-          };
-        }
-      }
-      rounds.push({
-        series_key: a.series_key,
-        scheduled_at: new Date(t * 1000).toISOString(),
-        sent,
-        received,
-        rtt_min_us: values.min,
-        rtt_median_us: values.median,
-        rtt_avg_us: values.avg,
-        rtt_max_us: values.max,
-        rtt_stddev_us: values.stddev,
-        duration_ms: 5,
-        resolved_addr: "192.0.2.1",
-        resolved_set: ["192.0.2.1"],
-        pings_us: pings,
-      });
-    }
-  }
-  return rounds;
+  return buildSharedRounds(assignments, { t0Sec });
 }
 
 async function seed(base, assignments) {
@@ -440,7 +306,7 @@ function pixelDiff(a, b) {
   };
 }
 
-function chartPayloadHash(data) {
+function chartPayloadHash(data, overlayOnly = false) {
   // meta.created_at differs between two server starts and is not chart data.
   const series = (data.series || []).map((s) => ({
     series_key: s.series_key,
@@ -449,19 +315,29 @@ function chartPayloadHash(data) {
     interval_seconds: s.interval_seconds,
     // compact=1 omits nil optional point fields; normalize both encodings
     // to the full endpoint's explicit null shape before hashing.
-    points: (s.points || []).map((p) => ({
-      t: p.t,
-      has_data: p.has_data,
-      rtt_median_ms: p.rtt_median_ms ?? null,
-      rtt_avg_ms: p.rtt_avg_ms ?? null,
-      rtt_min_ms: p.rtt_min_ms ?? null,
-      rtt_max_ms: p.rtt_max_ms ?? null,
-      rtt_stddev_ms: p.rtt_stddev_ms ?? null,
-      loss_pct: p.loss_pct ?? null,
-      round_count: p.round_count ?? null,
-      smoke_us: p.smoke_us ?? null,
-      uptime_s: p.uptime_s ?? null,
-    })),
+    points: (s.points || []).map((p) => {
+      if (overlayOnly) {
+        return {
+          t: p.t,
+          has_data: p.has_data,
+          rtt_median_ms: p.rtt_median_ms ?? null,
+          rtt_stddev_ms: p.rtt_stddev_ms ?? null,
+        };
+      }
+      return {
+        t: p.t,
+        has_data: p.has_data,
+        rtt_median_ms: p.rtt_median_ms ?? null,
+        rtt_avg_ms: p.rtt_avg_ms ?? null,
+        rtt_min_ms: p.rtt_min_ms ?? null,
+        rtt_max_ms: p.rtt_max_ms ?? null,
+        rtt_stddev_ms: p.rtt_stddev_ms ?? null,
+        loss_pct: p.loss_pct ?? null,
+        round_count: p.round_count ?? null,
+        smoke_us: p.smoke_us ?? null,
+        uptime_s: p.uptime_s ?? null,
+      };
+    }),
     stats: s.stats,
   }));
   const payload = {
@@ -477,7 +353,7 @@ function chartPayloadHash(data) {
 function normalizeGraphUrl(raw) {
   const url = new URL(raw, "http://parity.invalid");
   const params = Array.from(url.searchParams.entries())
-    .filter(([key]) => key !== "compact")
+    .filter(([key]) => key !== "compact" && key !== "fields")
     .sort(([a], [b]) => a.localeCompare(b));
   return `${url.pathname}?${new URLSearchParams(params).toString()}`;
 }
@@ -564,7 +440,10 @@ async function captureVersion(browser, base, assignments, variant, version, t0) 
           const url = new URL(response.url());
           let sha256 = null;
           try {
-            sha256 = chartPayloadHash(await response.json());
+            sha256 = chartPayloadHash(
+              await response.json(),
+              sc.kind === "overview" || sc.kind === "compare",
+            );
           } catch {
             sha256 = "unparseable";
           }
@@ -832,7 +711,7 @@ function writeReport(comparison) {
       `- 执行错误：${allErrors.length} 条。\n`,
   );
   lines.push(
-    "Graph API 一致指请求 URL 完全一致，且响应中的时间范围、步长、系列、点与统计载荷一致（忽略 `meta.created_at` 的服务启动时间差）。\n",
+    "Graph API 一致指请求 URL 一致（忽略 `compact`/`fields` 编码开关），且响应中的时间范围、步长、系列、点与统计载荷一致（忽略 `meta.created_at` 的服务启动时间差）。overview/compare 的 `fields=overlay` 响应按绘图所需的 `t`/`has_data`/median/stddev 投影后与全量响应比较；详情场景比较完整点字段。\n",
   );
   if (allErrors.length) {
     lines.push("### 执行错误\n");

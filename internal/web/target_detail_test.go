@@ -65,7 +65,7 @@ func TestTargetPageShellStartupParamsAndAPI(t *testing.T) {
 		`data-series-key="` + assignment.SeriesKey + `"`,
 		`data-presentation="`,
 		`type="module" src="/static/dist/assets/`,
-		`rel="stylesheet" href="/static/dist/assets/`,
+		`rel="stylesheet" href="/static/app.css`,
 		`rel="modulepreload"`,
 		`<link rel="preload" as="fetch" href="/api/v1/targets/alpha" crossorigin="anonymous">`,
 	} {

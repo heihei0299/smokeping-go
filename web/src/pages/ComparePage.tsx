@@ -94,6 +94,15 @@ export function ComparePage() {
     error?: string;
   }>({ status: "loading", targets: [] });
   const options = useMemo(() => buildOptions(targetState.targets), [targetState.targets]);
+  const [filter, setFilter] = useState("");
+  const filteredOptions = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(
+      (o) => o.label.toLowerCase().includes(q) || o.key.toLowerCase().includes(q),
+    );
+  }, [options, filter]);
+  const shownOptions = filteredOptions.slice(0, 200);
   const requestedInfo = useMemo(() => parseRequested(window.location.search), []);
   const [picked, setPicked] = useState<Set<string>>(() => new Set(requestedInfo.selected));
   const valid = useMemo(() => {
@@ -153,6 +162,7 @@ export function ComparePage() {
           to: new Date(toSec * 1000).toISOString(),
           uptime: false,
           smoke: false,
+          fields: "overlay",
         },
         { signal: controller.signal },
       );
@@ -279,8 +289,23 @@ export function ComparePage() {
         {targetState.status === "ready" &&
           (options.length ? (
             <form method="get" action="/compare" class="compare-form">
+              {options.length > 40 && (
+                <input
+                  type="search"
+                  class="compare-filter"
+                  placeholder="筛选探测系列…"
+                  aria-label="筛选探测系列"
+                  value={filter}
+                  onInput={(event) => setFilter(event.currentTarget.value)}
+                />
+              )}
+              {filteredOptions.length > 200 && (
+                <p class="muted">
+                  共 {filteredOptions.length} 项匹配，仅显示前 200 项，请继续筛选。
+                </p>
+              )}
               <ul class="compare-options">
-                {options.map((o) => (
+                {shownOptions.map((o) => (
                   <li key={o.key}>
                     <label>
                       <input
@@ -295,6 +320,15 @@ export function ComparePage() {
                   </li>
                 ))}
               </ul>
+              {Array.from(picked)
+                .filter(
+                  (key) =>
+                    options.some((o) => o.key === key) &&
+                    !shownOptions.some((o) => o.key === key),
+                )
+                .map((key) => (
+                  <input type="hidden" name="series_key" value={key} key={`picked-${key}`} />
+                ))}
               <button type="submit" class="button">
                 绘制对比图
               </button>

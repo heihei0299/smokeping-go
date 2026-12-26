@@ -125,7 +125,12 @@ export function OverviewPage() {
       return () => controller.abort();
     }
     const chunks: string[][] = [];
-    for (let i = 0; i < keys.length; i += 24) chunks.push(keys.slice(i, i + 24));
+    // Keep the 40-target view at the original 24-series batch so the first
+    // batch arrives sooner, but use larger batches for very large target sets.
+    const batchSize = keys.length > 240 ? 48 : 24;
+    for (let i = 0; i < keys.length; i += batchSize) {
+      chunks.push(keys.slice(i, i + batchSize));
+    }
     const nav = parseRangeParams(window.location.search);
     const nowSec = Math.floor(Date.now() / 1000);
     const toSec = nav.active ? (nav.end as number) : nowSec;
@@ -136,6 +141,7 @@ export function OverviewPage() {
       to: new Date(toSec * 1000).toISOString(),
       uptime: false,
       smoke: false,
+      fields: "overlay" as const,
     };
     const failChunk = (err: unknown) => {
       if (isAbortError(err) || seq !== miniSeq.current) return;

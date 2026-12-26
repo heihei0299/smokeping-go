@@ -1,0 +1,188 @@
+{
+  "generated_at": "2026-12-26T13:07:11.690Z",
+  "dataset": {
+    "targets": 1000,
+    "rounds": 180
+  },
+  "runs": 1,
+  "payloads": {
+    "compare_24h": {
+      "series": 24,
+      "points": 11520,
+      "decoded_bytes": 604004,
+      "gzip_bytes": 35464
+    },
+    "detail_stack": {
+      "ranges": 4,
+      "decoded_bytes": 99458
+    }
+  },
+  "scenarios": {
+    "overview_cold": {
+      "runs": 1,
+      "first_chart_ms": 1599.5,
+      "targets_start_ms": 20,
+      "targets_requests": 1,
+      "graph_requests": 21,
+      "graph_decoded_bytes": 29074211,
+      "graph_transfer_bytes": 1952581,
+      "long_tasks": 11,
+      "tbt_ms": 622,
+      "canvas_added": 18,
+      "js_heap_bytes": 94035511,
+      "graph_payload_bytes": 29074211
+    },
+    "overview_switch": {
+      "runs": 1,
+      "first_chart_ms": 1599.5,
+      "targets_start_ms": 20,
+      "targets_requests": 1,
+      "graph_requests": 42,
+      "graph_decoded_bytes": 49325701,
+      "graph_transfer_bytes": 3122236,
+      "long_tasks": 2,
+      "tbt_ms": 32,
+      "canvas_added": 0,
+      "js_heap_bytes": 104190266,
+      "switch_ms": 1280
+    },
+    "overview_warm": {
+      "runs": 1,
+      "first_chart_ms": 1017.1999998092651,
+      "targets_start_ms": 17.5,
+      "targets_requests": 1,
+      "graph_requests": 21,
+      "graph_decoded_bytes": 29074211,
+      "graph_transfer_bytes": 1952581,
+      "long_tasks": 12,
+      "tbt_ms": 488,
+      "canvas_added": 18,
+      "js_heap_bytes": 89153662,
+      "graph_payload_bytes": 29074211
+    },
+    "detail_stack": {
+      "runs": 1,
+      "first_chart_ms": 257.5,
+      "targets_requests": 0,
+      "graph_requests": 4,
+      "graph_decoded_bytes": 116683,
+      "graph_transfer_bytes": 19649,
+      "long_tasks": 0,
+      "tbt_ms": 0,
+      "canvas_added": 4,
+      "js_heap_bytes": 5131099,
+      "stack_ready_ms": 471.5,
+      "graph_payload_bytes": 116683
+    },
+    "detail_quick": {
+      "runs": 1,
+      "first_chart_ms": 257.5,
+      "targets_requests": 0,
+      "graph_requests": 6,
+      "graph_decoded_bytes": 192826,
+      "graph_transfer_bytes": 33378,
+      "long_tasks": 0,
+      "tbt_ms": 0,
+      "canvas_added": 0,
+      "js_heap_bytes": 6860175,
+      "switch_ms": 169
+    },
+    "compare": {
+      "runs": 1,
+      "first_chart_ms": 246.09999990463257,
+      "targets_start_ms": 14.199999809265137,
+      "targets_requests": 1,
+      "graph_requests": 1,
+      "graph_decoded_bytes": 40586,
+      "graph_transfer_bytes": 3913,
+      "long_tasks": 0,
+      "tbt_ms": 0,
+      "canvas_added": 1,
+      "js_heap_bytes": 5283252,
+      "graph_payload_bytes": 40586
+    }
+  },
+  "samples": [
+    {
+      "overview_cold": {
+        "first_chart_ms": 1599.5,
+        "targets_start_ms": 20,
+        "targets_requests": 1,
+        "graph_requests": 21,
+        "graph_decoded_bytes": 29074211,
+        "graph_transfer_bytes": 1952581,
+        "long_tasks": 11,
+        "tbt_ms": 622,
+        "canvas_added": 18,
+        "js_heap_bytes": 94035511,
+        "graph_payload_bytes": 29074211
+      },
+      "overview_switch": {
+        "first_chart_ms": 1599.5,
+        "targets_start_ms": 20,
+        "targets_requests": 1,
+        "graph_requests": 42,
+        "graph_decoded_bytes": 49325701,
+        "graph_transfer_bytes": 3122236,
+        "long_tasks": 2,
+        "tbt_ms": 32,
+        "canvas_added": 0,
+        "js_heap_bytes": 104190266,
+        "switch_ms": 1280
+      },
+      "overview_warm": {
+        "first_chart_ms": 1017.1999998092651,
+        "targets_start_ms": 17.5,
+        "targets_requests": 1,
+        "graph_requests": 21,
+        "graph_decoded_bytes": 29074211,
+        "graph_transfer_bytes": 1952581,
+        "long_tasks": 12,
+        "tbt_ms": 488,
+        "canvas_added": 18,
+        "js_heap_bytes": 89153662,
+        "graph_payload_bytes": 29074211
+      },
+      "detail_stack": {
+        "first_chart_ms": 257.5,
+        "targets_start_ms": null,
+        "targets_requests": 0,
+        "graph_requests": 4,
+        "graph_decoded_bytes": 116683,
+        "graph_transfer_bytes": 19649,
+        "long_tasks": 0,
+        "tbt_ms": 0,
+        "canvas_added": 4,
+        "js_heap_bytes": 5131099,
+        "stack_ready_ms": 471.5,
+        "graph_payload_bytes": 116683
+      },
+      "detail_quick": {
+        "first_chart_ms": 257.5,
+        "targets_start_ms": null,
+        "targets_requests": 0,
+        "graph_requests": 6,
+        "graph_decoded_bytes": 192826,
+        "graph_transfer_bytes": 33378,
+        "long_tasks": 0,
+        "tbt_ms": 0,
+        "canvas_added": 0,
+        "js_heap_bytes": 6860175,
+        "switch_ms": 169
+      },
+      "compare": {
+        "first_chart_ms": 246.09999990463257,
+        "targets_start_ms": 14.199999809265137,
+        "targets_requests": 1,
+        "graph_requests": 1,
+        "graph_decoded_bytes": 40586,
+        "graph_transfer_bytes": 3913,
+        "long_tasks": 0,
+        "tbt_ms": 0,
+        "canvas_added": 1,
+        "js_heap_bytes": 5283252,
+        "graph_payload_bytes": 40586
+      }
+    }
+  ]
+}

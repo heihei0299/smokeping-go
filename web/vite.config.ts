@@ -9,6 +9,7 @@ export default defineConfig({
   base: "/static/dist/",
   plugins: [preact()],
   build: {
+    target: "es2022",
     outDir: "../internal/web/static/dist",
     emptyOutDir: true,
     manifest: true,

@@ -14,7 +14,7 @@
 - 图表对：110 对；像素一致 110 对，存在差异 0 对，缺图/数量不一致 0 对。
 - 执行错误：0 条。
 
-Graph API 一致指请求 URL 完全一致，且响应中的时间范围、步长、系列、点与统计载荷一致（忽略 `meta.created_at` 的服务启动时间差）。
+Graph API 一致指请求 URL 一致（忽略 `compact`/`fields` 编码开关），且响应中的时间范围、步长、系列、点与统计载荷一致（忽略 `meta.created_at` 的服务启动时间差）。overview/compare 的 `fields=overlay` 响应按绘图所需的 `t`/`has_data`/median/stddev 投影后与全量响应比较；详情场景比较完整点字段。
 
 ## 逐场景结果
 

@@ -55,7 +55,7 @@
 | 详情绘图层（smoke/loss/uptime/nodata/median band/findmax） | `web/src/charts/detailDraw.ts`、`web/src/lib/detail.ts` | `web/src/charts/detailDraw.test.ts` + `fixtures.test.ts` + `components.test.tsx` |
 | `initDetail` / `initMinis` / `initCompare` | `web/src/pages/*.tsx` + `web/src/components/*.tsx` | Vitest 组件/生命周期 + Playwright 关键流程 |
 
-测试数量：旧 32 个 Node 用例全部有 Vitest 对应断言；新增 API 客户端、畸形数据、fixture、组件 DOM、绘图分层与图表生命周期（20 次切换销毁重建）测试，共 74 个 Vitest 用例。Playwright 6 个场景覆盖总览范围切换、详情堆叠/快捷范围/Navigator、对比增删重绘、无数据/接口错误、无效时间输入报错、逗号分隔/重复/无效 `series_key` 的对比选择解析。
+测试数量：旧 32 个 Node 用例全部有 Vitest 对应断言；新增 API 客户端（含图数据 TTL 缓存与 in-flight 去重、`fields=overlay` 查询）、畸形数据、fixture、组件 DOM、绘图分层、暗色偏好缓存与图表生命周期（20 次切换销毁重建）、异步图表加载器测试，共 87 个 Vitest 用例。Playwright 6 个场景覆盖总览范围切换、详情堆叠/快捷范围/Navigator、对比增删重绘、无数据/接口错误、无效时间输入报错、逗号分隔/重复/无效 `series_key` 的对比选择解析。
 
 ## 5. 资源体积（gzip -9）
 

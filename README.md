@@ -43,7 +43,7 @@ npm run test:e2e       # 构建临时 Go 二进制并通过 agent sync API 注�
 
 - 建议 Node 24 LTS（Vite 8 / Vitest 5 的 engines 要求）；本机 Node 26 也可运行。
 - 修改前端源码后必须重新执行 `npm run build` 并把 `internal/web/static/dist/` 一起提交；`push` / `pull_request` 触发的 `.github/workflows/ci.yml` 会执行 `go vet`、Go 测试、前端 typecheck/Vitest/build，并检查 dist 无差异且没有新增未跟踪文件。
-- 图表数据请求默认带 `compact=1`（空的可选点字段省略，前端按缺失/null 等价处理）；静态资源优先返回预压缩的 brotli/gzip sidecar。`cd web && npm run perf:bundle` 可输出现有入口闭包的原始/gzip-9/brotli-11 体积。
+- 图表代码（uPlot 及其绘制层）通过 `charts/loader.ts` 异步加载，入口仅保留轻量运行时；总览与对比的 graph 请求带 `compact=1&fields=overlay`（只返回绘图需要的 median/stddev 与统计），详情请求带 `compact=1`。静态资源优先返回预压缩的 brotli/gzip sidecar。`cd web && npm run perf:bundle` 可输出入口/异步闭包体积；`PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm run perf:measure` 运行 40 目标 ×180 轮、5 次中位数的性能 harness（口径见 `web/testdata/perf/README.md`）。
 - Playwright 首次运行需要 `npx playwright install chromium`；浏览器测试的 Go 服务、临时 SQLite 与合成轮次由 `web/test/e2e/start-server.mjs` 启动，不增加生产 seed 命令。
 - 联调 HMR 时先运行 `npm run dev`（Vite dev server 默认 `http://127.0.0.1:5173`，base 为 `/static/dist/`），再用 `SMOKEPING_WEB_DEV_SERVER=http://127.0.0.1:5173 ./bin/smokeping serve --config examples/config.yaml` 启动 Go。只有设置该环境变量时页面模板才加载 Vite dev client/入口并把 CSP 放行到该来源；该来源只接受 loopback 主机（`localhost`、`127.0.0.1`、`::1`），其他地址会启动失败。生产模式只读取嵌入的 `dist`，不依赖 Node，页面不包含内联脚本。
 

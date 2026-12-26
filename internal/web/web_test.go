@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -1407,12 +1408,12 @@ func TestGraphAPIStatsSamplesAndValidation(t *testing.T) {
 	if strings.Contains(rec.Body.String(), secretKey) {
 		t.Fatalf("404 response must not echo the unknown series_key: %s", rec.Body.String())
 	}
-	many := make([]string, 25)
+	many := make([]string, 49)
 	for i := range many {
-		many[i] = "key-" + string(rune('a'+i))
+		many[i] = fmt.Sprintf("key-%02d", i)
 	}
 	if rec := doRequest(s, http.MethodGet, "/api/v1/graph?range=24h&series_key="+strings.Join(many, ","), nil, "", "", false); rec.Code != http.StatusBadRequest {
-		t.Fatalf("25 series keys status = %d, want 400", rec.Code)
+		t.Fatalf("49 series keys status = %d, want 400", rec.Code)
 	}
 }
 

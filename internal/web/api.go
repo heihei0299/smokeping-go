@@ -429,6 +429,7 @@ type graphSeries struct {
 	IntervalSeconds int64      `json:"interval_seconds"`
 	Stats           graphStats `json:"stats"`
 	compact         bool
+	overlay         bool
 }
 
 // compactPoint keeps the default point shape for external callers, while
@@ -458,7 +459,47 @@ type compactGraphSeries struct {
 	Stats           graphStats       `json:"stats"`
 }
 
+// overlayPoint is the minimal point shape used by overview/compare charts.
+// Those views only draw the median and its standard-deviation band; stats
+// still reflect the full point set.
+type overlayPoint struct {
+	Time      int64    `json:"t"`
+	HasData   bool     `json:"has_data"`
+	RTTMedian *float64 `json:"rtt_median_ms,omitempty"`
+	RTTStddev *float64 `json:"rtt_stddev_ms,omitempty"`
+}
+
+type overlayGraphSeries struct {
+	SeriesKey       string           `json:"series_key"`
+	Meta            model.SeriesMeta `json:"meta"`
+	Points          []overlayPoint   `json:"points"`
+	ProbeDesc       string           `json:"probe_desc,omitempty"`
+	Samples         int              `json:"samples"`
+	IntervalSeconds int64            `json:"interval_seconds"`
+	Stats           graphStats       `json:"stats"`
+}
+
 func (s graphSeries) MarshalJSON() ([]byte, error) {
+	if s.overlay {
+		points := make([]overlayPoint, len(s.Points))
+		for i, p := range s.Points {
+			points[i] = overlayPoint{
+				Time:      p.Time,
+				HasData:   p.HasData,
+				RTTMedian: p.RTTMedian,
+				RTTStddev: p.RTTStddev,
+			}
+		}
+		return json.Marshal(overlayGraphSeries{
+			SeriesKey:       s.SeriesKey,
+			Meta:            s.Meta,
+			Points:          points,
+			ProbeDesc:       s.ProbeDesc,
+			Samples:         s.Samples,
+			IntervalSeconds: s.IntervalSeconds,
+			Stats:           s.Stats,
+		})
+	}
 	if !s.compact {
 		type plain graphSeries
 		return json.Marshal(plain(s))
@@ -490,7 +531,10 @@ func (s graphSeries) MarshalJSON() ([]byte, error) {
 	})
 }
 
-const maxGraphSeries = 24
+// maxGraphSeries bounds one /api/v1/graph request. Large overview requests
+// use 48-series batches (URLs stay below common proxy limits while halving the
+// round trips for large target sets); the compare picker keeps its 24 limit.
+const maxGraphSeries = 48
 
 // handleAPIGraph serves one or more series over a shared range for the
 // overview, detail and multihost charts. series_key may be repeated or given
@@ -580,6 +624,12 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 	omitSmoke := q.Get("smoke") == "0"
 	omitUptime := q.Get("uptime") == "0"
 	compact := q.Get("compact") == "1"
+	fields := q.Get("fields")
+	if fields != "" && fields != "overlay" {
+		writeAPIError(w, http.StatusBadRequest, "fields must be overlay")
+		return
+	}
+	overlay := fields == "overlay"
 	pointOpts := storage.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
 	type queryResult struct {
 		points        []model.Point
@@ -654,6 +704,7 @@ func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
 			IntervalSeconds: info.interval,
 			Stats:           st,
 			compact:         compact,
+			overlay:         overlay,
 		})
 	}
 	if smokeValues > maxSmokeValues {

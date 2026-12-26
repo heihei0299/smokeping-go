@@ -208,6 +208,7 @@ export interface GraphQuery {
   uptime?: boolean;
   smoke?: boolean;
   compact?: boolean;
+  fields?: "overlay";
 }
 
 export type LegendKind = "overview" | "multihost";

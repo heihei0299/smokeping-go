@@ -1,12 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { GraphSeries, PresentationConfig } from "../api/types";
-import {
-  createOverlayChart,
-  observeResize,
-  observeVisible,
-  updateOverlayChart,
-  type OverlayChartHandle,
-} from "../charts/createChart";
+import type { OverlayChartHandle } from "../charts/createChart";
+import { useChartLoad } from "../charts/loader";
+import { observeResize, observeVisible } from "../charts/runtime";
 import { fitChartWidth, overviewLabels } from "../lib/detail";
 import { parseISO } from "../lib/time";
 import { overlayLegendStats } from "../lib/overlay";
@@ -59,6 +55,7 @@ export function MiniGraph(props: MiniGraphProps) {
   );
   const [visible, setVisible] = useState(typeof IntersectionObserver === "undefined");
   const [rebuild, setRebuild] = useState(0);
+  const { module: chartModule, error: chartError } = useChartLoad();
   const keys = useMemo(() => props.seriesKeys.split(",").filter(Boolean), [props.seriesKeys]);
   const present = useMemo(
     () =>
@@ -86,8 +83,13 @@ export function MiniGraph(props: MiniGraphProps) {
       plotEl.replaceChildren();
       return;
     }
+    if (!chartModule) return;
     try {
-      const handle = createOverlayChart(plotEl, present, miniOptions(present, props.presentation));
+      const handle = chartModule.createOverlayChart(
+        plotEl,
+        present,
+        miniOptions(present, props.presentation),
+      );
       handleRef.current = handle;
       appliedRef.current = { present, presentation: props.presentation };
       const unobserve = observeResize(plotEl, () => {
@@ -110,11 +112,11 @@ export function MiniGraph(props: MiniGraphProps) {
     // The data effect below updates an existing handle in place; only a
     // structural change or a failed update rebuilds the chart.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canShow, props.seriesKeys, props.presentation, rebuild]);
+  }, [canShow, props.seriesKeys, props.presentation, rebuild, chartModule]);
 
   useEffect(() => {
     const handle = handleRef.current;
-    if (!visible || props.status === "error" || !present.length || !handle) return;
+    if (!visible || props.status === "error" || !present.length || !handle || !chartModule) return;
     const applied = appliedRef.current;
     if (
       applied &&
@@ -124,7 +126,7 @@ export function MiniGraph(props: MiniGraphProps) {
       return;
     }
     try {
-      if (!updateOverlayChart(handle, present, miniOptions(present, props.presentation))) {
+      if (!chartModule.updateOverlayChart(handle, present, miniOptions(present, props.presentation))) {
         setRebuild((n) => n + 1);
         return;
       }
@@ -134,7 +136,7 @@ export function MiniGraph(props: MiniGraphProps) {
     }
     // version changes only for targets touched by an arriving overview batch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, props.version, props.status, props.seriesKeys, props.presentation]);
+  }, [visible, props.version, props.status, props.seriesKeys, props.presentation, chartModule]);
 
   const items = useMemo(() => {
     const labels = overviewLabels(present, present.length > 1);
@@ -154,6 +156,8 @@ export function MiniGraph(props: MiniGraphProps) {
     >
       {props.status === "error" ? (
         <span>{`趋势图加载失败：${props.error || "未知错误"}`}</span>
+      ) : chartError ? (
+        <span>趋势图渲染失败。</span>
       ) : canShow ? (
         <>
           <div class="mini-plot" ref={plotRef} />

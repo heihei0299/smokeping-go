@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type uPlot from "uplot";
 import type { DetailRows } from "../lib/detail";
 import { detailLossPalette, uptimePalette } from "../lib/colors";
@@ -203,5 +203,55 @@ describe("overlay axes", () => {
     expect(compact[1].size).toBe(34);
     expect(compact[0].font).toBe("8px system-ui, sans-serif");
     expect(compact[1].labelSize).toBe(10);
+  });
+});
+
+describe("detail dark mode preference", () => {
+  it("caches matchMedia and notifies chart listeners on theme changes", async () => {
+    vi.resetModules();
+    const original = window.matchMedia;
+    let matches = false;
+    let listener: ((event: MediaQueryListEvent) => void) | null = null;
+    const mql = {
+      get matches() {
+        return matches;
+      },
+      addEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
+        listener = cb;
+      },
+      removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList;
+    const matchMedia = vi.fn(() => mql);
+    Object.defineProperty(window, "matchMedia", {
+      value: matchMedia,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const mod = await import("./detailDraw");
+      expect(mod.prefersDark()).toBe(false);
+      expect(mod.prefersDark()).toBe(false);
+      expect(matchMedia).toHaveBeenCalledTimes(1);
+      const changed = vi.fn();
+      const unwatch = mod.watchDarkMode(changed);
+      matches = true;
+      (listener as ((event: MediaQueryListEvent) => void) | null)?.(
+        { matches: true } as MediaQueryListEvent,
+      );
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(mod.prefersDark()).toBe(true);
+      unwatch();
+      (listener as ((event: MediaQueryListEvent) => void) | null)?.(
+        { matches: false } as MediaQueryListEvent,
+      );
+      expect(changed).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        value: original,
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+    }
   });
 });

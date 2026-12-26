@@ -61,11 +61,20 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock("../charts/createChart", () => ({
-  createDetailChart: mocks.createDetailChart,
-  createOverlayChart: mocks.createOverlayChart,
-  updateDetailChart: mocks.updateDetailChart,
-  updateOverlayChart: mocks.updateOverlayChart,
+vi.mock("../charts/loader", () => {
+  const chartModule = {
+    createDetailChart: mocks.createDetailChart,
+    createOverlayChart: mocks.createOverlayChart,
+    updateDetailChart: mocks.updateDetailChart,
+    updateOverlayChart: mocks.updateOverlayChart,
+  };
+  return {
+    loadChart: () => Promise.resolve(),
+    useChartLoad: () => ({ module: chartModule, error: null }),
+  };
+});
+
+vi.mock("../charts/runtime", () => ({
   observeResize: mocks.observeResize,
   observeVisible: mocks.observeVisible,
 }));

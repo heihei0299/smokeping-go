@@ -13,7 +13,8 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "capture:charts": "node scripts/chart-parity/capture.mjs",
-    "perf:bundle": "node scripts/perf/bundle-size.mjs"
+    "perf:bundle": "node scripts/perf/bundle-size.mjs",
+    "perf:measure": "node scripts/perf/measure.mjs"
   },
   "dependencies": {
     "preact": "11.3.0",
