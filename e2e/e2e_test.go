@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 )
 
 const (
@@ -884,7 +885,7 @@ func TestE2E(t *testing.T) {
 		body := []byte(`{"protocol":1,"agent_id":"edge-1","results":[]}`)
 		ts := time.Now().Unix()
 		nonce := "e2e-fixed-nonce"
-		canonical := agentauth.Canonical(http.MethodPost, agentauth.SyncPath, edgeAgentID, ts, nonce, body)
+		canonical := agentauth.Canonical(http.MethodPost, agentroutes.SyncPath, edgeAgentID, ts, nonce, body)
 		headers := map[string]string{
 			"Content-Type":            "application/json",
 			agentauth.ProtocolHeader:  agentauth.ProtocolVersion,

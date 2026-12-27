@@ -16,6 +16,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/httplimit"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
@@ -92,9 +93,9 @@ func New(deps Deps) *Server {
 		authFailures: httplimit.NewAuthFailureTracker(5, time.Second, 5*time.Minute),
 		syncSem:      make(chan struct{}, 16),
 	}
-	s.mux.HandleFunc("POST "+agentauth.SyncPath, s.handleAgentSync)
-	s.mux.HandleFunc("POST "+agentauth.EnrollPath, s.handleAgentEnroll)
-	s.mux.HandleFunc("POST "+agentauth.RenewPath, s.handleAgentRenew)
+	s.mux.HandleFunc("POST "+agentroutes.SyncPath, s.handleAgentSync)
+	s.mux.HandleFunc("POST "+agentroutes.EnrollPath, s.handleAgentEnroll)
+	s.mux.HandleFunc("POST "+agentroutes.RenewPath, s.handleAgentRenew)
 	return s
 }
 

@@ -148,7 +148,7 @@ func runServe(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := server.ValidateRuntime(rt, true); err != nil {
+	if err := config.ValidateRuntime(rt, true); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}

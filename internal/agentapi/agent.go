@@ -14,6 +14,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/httplimit"
 )
 
@@ -117,7 +118,7 @@ func (s *Server) authenticateSyncRequest(w http.ResponseWriter, r *http.Request,
 			return agentIdentity{}, nil, false
 		}
 		body = raw
-		authIdent, ok, authReason = s.authenticateAgentV2(r.Context(), rt, r, body, agentauth.SyncPath, time.Now(), true)
+		authIdent, ok, authReason = s.authenticateAgentV2(r.Context(), rt, r, body, agentroutes.SyncPath, time.Now(), true)
 		agentID = authIdent.ID
 	} else {
 		agentID, ok = s.authenticateAgent(rt, r.Header.Get("Authorization"))

@@ -17,6 +17,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 )
 
 const (
@@ -205,7 +206,7 @@ func (c *Client) enroll(ctx context.Context) error {
 		return fmt.Errorf("agent: encode enrollment: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimRight(c.cfg.ServerURL, "/")+agentauth.EnrollPath, bytes.NewReader(payload))
+		strings.TrimRight(c.cfg.ServerURL, "/")+agentroutes.EnrollPath, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("agent: build enrollment request: %w", err)
 	}
@@ -226,11 +227,11 @@ func (c *Client) enroll(ctx context.Context) error {
 func (c *Client) renew(ctx context.Context) error {
 	body := []byte("{}")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimRight(c.cfg.ServerURL, "/")+agentauth.RenewPath, bytes.NewReader(body))
+		strings.TrimRight(c.cfg.ServerURL, "/")+agentroutes.RenewPath, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("agent: build renewal request: %w", err)
 	}
-	if err := c.setRequestHeaders(req, agentauth.RenewPath, body); err != nil {
+	if err := c.setRequestHeaders(req, agentroutes.RenewPath, body); err != nil {
 		return err
 	}
 	resp, err := c.doCredentialRequest(req)

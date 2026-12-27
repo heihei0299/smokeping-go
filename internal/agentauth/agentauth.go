@@ -40,14 +40,6 @@ const (
 
 	canonicalPrefix = "smokeping-agent-v2"
 
-	// SyncPath is the API route bound into signatures. It is independent of
-	// any deployment prefix in the configured server URL.
-	SyncPath = "/api/v1/agent/sync"
-	// EnrollPath and RenewPath are bound into signatures for credential
-	// issuance and renewal requests.
-	EnrollPath = "/api/v1/agent/enroll"
-	RenewPath  = "/api/v1/agent/renew"
-
 	NonceBytes = 16
 )
 
@@ -176,7 +168,7 @@ func Fingerprint(pub ed25519.PublicKey) string {
 }
 
 // Canonical builds the bytes covered by an agent signature. The endpoint path
-// is the path the server routes on (for example /api/v1/agent/sync), not the
+// is the path the server routes on (for example the sync route), not the
 // configured base URL prefix.
 func Canonical(method, path, agentID string, ts int64, nonce string, body []byte) []byte {
 	sum := sha256.Sum256(body)

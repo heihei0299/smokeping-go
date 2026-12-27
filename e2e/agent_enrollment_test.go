@@ -16,6 +16,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 )
 
 const enrollAgentID = "edge-2"
@@ -220,12 +221,12 @@ func TestE2EAgentEnrollment(t *testing.T) {
 	}
 	syncBody := []byte(fmt.Sprintf(`{"protocol":1,"agent_id":%q,"results":[]}`, enrollAgentID))
 
-	if resp, err := signedPOST(agentauth.SyncPath, stored.Session, syncBody); err != nil || resp.Status != http.StatusOK {
+	if resp, err := signedPOST(agentroutes.SyncPath, stored.Session, syncBody); err != nil || resp.Status != http.StatusOK {
 		t.Fatalf("signed sync with enrolled session: status=%v err=%v, want 200", resp.Status, err)
 	}
 	t.Logf("signed sync with enrolled session -> 200")
 
-	renewResp, err := signedPOST(agentauth.RenewPath, "", []byte(`{}`))
+	renewResp, err := signedPOST(agentroutes.RenewPath, "", []byte(`{}`))
 	if err != nil {
 		t.Fatalf("signed renew: %v", err)
 	}
@@ -239,12 +240,12 @@ func TestE2EAgentEnrollment(t *testing.T) {
 	if cred.Session == "" || cred.Session == stored.Session {
 		t.Fatal("renew did not issue a distinct session")
 	}
-	if resp, err := signedPOST(agentauth.SyncPath, stored.Session, syncBody); err != nil {
+	if resp, err := signedPOST(agentroutes.SyncPath, stored.Session, syncBody); err != nil {
 		t.Fatalf("sync with replaced session: %v", err)
 	} else if resp.Status != http.StatusUnauthorized {
 		t.Fatalf("sync with replaced session: HTTP %d, want 401", resp.Status)
 	}
-	if resp, err := signedPOST(agentauth.SyncPath, cred.Session, syncBody); err != nil {
+	if resp, err := signedPOST(agentroutes.SyncPath, cred.Session, syncBody); err != nil {
 		t.Fatalf("sync with renewed session: %v", err)
 	} else if resp.Status != http.StatusOK {
 		t.Fatalf("sync with renewed session: HTTP %d, want 200", resp.Status)
@@ -261,7 +262,7 @@ func TestE2EAgentEnrollment(t *testing.T) {
 	}
 	t.Logf("host revocation: %s", strings.TrimSpace(stdout))
 
-	if resp, err := signedPOST(agentauth.SyncPath, cred.Session, syncBody); err != nil {
+	if resp, err := signedPOST(agentroutes.SyncPath, cred.Session, syncBody); err != nil {
 		t.Fatalf("signed sync after revocation: %v", err)
 	} else if resp.Status != http.StatusUnauthorized {
 		t.Fatalf("signed sync after revocation: HTTP %d, want 401", resp.Status)

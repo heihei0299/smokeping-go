@@ -18,6 +18,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
@@ -74,7 +75,7 @@ func signedPathRequest(key *agentauth.Key, agentID, path string, body []byte, ts
 
 func enrollRequest(agentID, publicKey, joinToken string) *http.Request {
 	body := []byte(`{"protocol":2,"agent_id":"` + agentID + `","public_key":"` + publicKey + `"}`)
-	req := httptest.NewRequest(http.MethodPost, agentauth.EnrollPath, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, agentroutes.EnrollPath, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+joinToken)
 	return req
@@ -122,12 +123,12 @@ func TestAgentEnrollSessionRenewAndRevocation(t *testing.T) {
 
 	body := syncBody("edge1")
 	// Without a session credential the enrolled agent is rejected.
-	rec = serveSigned(s, signedPathRequest(key, "edge1", agentauth.SyncPath, body, time.Now().Unix(), nextNonce(), ""))
+	rec = serveSigned(s, signedPathRequest(key, "edge1", agentroutes.SyncPath, body, time.Now().Unix(), nextNonce(), ""))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("sync without session status = %d, want 401", rec.Code)
 	}
 	// With the session credential, sync succeeds and assignments are signed.
-	rec = serveSigned(s, signedPathRequest(key, "edge1", agentauth.SyncPath, body, time.Now().Unix(), nextNonce(), cred.Session))
+	rec = serveSigned(s, signedPathRequest(key, "edge1", agentroutes.SyncPath, body, time.Now().Unix(), nextNonce(), cred.Session))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("sync with session status = %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -140,7 +141,7 @@ func TestAgentEnrollSessionRenewAndRevocation(t *testing.T) {
 	}
 
 	// Renewal returns a new session and invalidates the old one.
-	rec = serveSigned(s, signedPathRequest(key, "edge1", agentauth.RenewPath, []byte("{}"), time.Now().Unix(), nextNonce(), cred.Session))
+	rec = serveSigned(s, signedPathRequest(key, "edge1", agentroutes.RenewPath, []byte("{}"), time.Now().Unix(), nextNonce(), cred.Session))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("renew status = %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -151,18 +152,18 @@ func TestAgentEnrollSessionRenewAndRevocation(t *testing.T) {
 	if renewed.Session == "" || renewed.Session == cred.Session {
 		t.Fatal("renewal must issue a new session")
 	}
-	rec = serveSigned(s, signedPathRequest(key, "edge1", agentauth.SyncPath, body, time.Now().Unix(), nextNonce(), cred.Session))
+	rec = serveSigned(s, signedPathRequest(key, "edge1", agentroutes.SyncPath, body, time.Now().Unix(), nextNonce(), cred.Session))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("old session status = %d, want 401", rec.Code)
 	}
-	rec = serveSigned(s, signedPathRequest(key, "edge1", agentauth.SyncPath, body, time.Now().Unix(), nextNonce(), renewed.Session))
+	rec = serveSigned(s, signedPathRequest(key, "edge1", agentroutes.SyncPath, body, time.Now().Unix(), nextNonce(), renewed.Session))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("new session status = %d, want 200", rec.Code)
 	}
 
 	// Revoking the host disables every enrolled agent on it.
 	rt.AgentAuth.RevokedHosts["host1"] = true
-	rec = serveSigned(s, signedPathRequest(key, "edge1", agentauth.SyncPath, body, time.Now().Unix(), nextNonce(), renewed.Session))
+	rec = serveSigned(s, signedPathRequest(key, "edge1", agentroutes.SyncPath, body, time.Now().Unix(), nextNonce(), renewed.Session))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked host status = %d, want 401", rec.Code)
 	}
@@ -186,7 +187,7 @@ func TestAgentEnrollRejectsNonEnrollmentAgent(t *testing.T) {
 
 func TestClientCertMatchesAgent(t *testing.T) {
 	leaf := &x509.Certificate{Subject: pkix.Name{CommonName: "edge1"}}
-	req := httptest.NewRequest(http.MethodPost, agentauth.SyncPath, nil)
+	req := httptest.NewRequest(http.MethodPost, agentroutes.SyncPath, nil)
 	if clientCertMatchesAgent(req, "edge1") {
 		t.Fatal("request without TLS must not match")
 	}

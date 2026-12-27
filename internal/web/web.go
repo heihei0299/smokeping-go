@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/httplimit"
 	"github.com/heihei0299/smokeping-go/internal/web/api"
 	"github.com/heihei0299/smokeping-go/internal/web/assets"
@@ -114,9 +115,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/notifications", s.api.Notifications)
 	s.mux.HandleFunc("GET /api/v1/status", s.api.Status)
 	if s.deps.AgentHandler != nil {
-		s.mux.Handle("POST /api/v1/agent/sync", s.deps.AgentHandler)
-		s.mux.Handle("POST /api/v1/agent/enroll", s.deps.AgentHandler)
-		s.mux.Handle("POST /api/v1/agent/renew", s.deps.AgentHandler)
+		s.mux.Handle("POST "+agentroutes.SyncPath, s.deps.AgentHandler)
+		s.mux.Handle("POST "+agentroutes.EnrollPath, s.deps.AgentHandler)
+		s.mux.Handle("POST "+agentroutes.RenewPath, s.deps.AgentHandler)
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /readyz", s.handleReady)
@@ -145,7 +146,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && assets.AcceptsGzip(r) &&
 		!strings.HasPrefix(r.URL.Path, "/static/") &&
-		!strings.HasPrefix(r.URL.Path, "/api/v1/agent/") {
+		!strings.HasPrefix(r.URL.Path, agentroutes.Prefix) {
 		cw := assets.NewCompressWriter(w, r)
 		s.mux.ServeHTTP(cw, r)
 		cw.Finish()

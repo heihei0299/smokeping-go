@@ -24,7 +24,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/alert"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
@@ -541,7 +540,7 @@ func deliverSMTPWithKeyLogger(ctx context.Context, n settings.Notifier, payload 
 	if logger == nil {
 		logger = slog.Default()
 	}
-	var ev alert.Payload
+	var ev alertEnvelope
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return fmt.Errorf("decode alert payload: %w", err)
 	}
@@ -646,11 +645,21 @@ func smtpAddress(raw, tlsMode string) (hostPort, host string, err error) {
 	return net.JoinHostPort(h, strconv.Itoa(port)), h, nil
 }
 
-func buildMail(n settings.Notifier, ev alert.Payload) []byte {
+// alertEnvelope is the minimal subset of the outbox JSON payload that SMTP
+// rendering needs. Its tags match the wire payload so decoding stays
+// compatible with the alert producer.
+type alertEnvelope struct {
+	Event       string `json:"event"`
+	Rule        string `json:"rule"`
+	TargetTitle string `json:"target_title"`
+	Text        string `json:"text"`
+}
+
+func buildMail(n settings.Notifier, ev alertEnvelope) []byte {
 	return buildMailWithKey(n, ev, "")
 }
 
-func buildMailWithKey(n settings.Notifier, ev alert.Payload, dedupeKey string) []byte {
+func buildMailWithKey(n settings.Notifier, ev alertEnvelope, dedupeKey string) []byte {
 	subject := fmt.Sprintf("[SmokePing] %s: %s", strings.ToUpper(ev.Event), ev.Rule)
 	if ev.TargetTitle != "" {
 		subject += " - " + ev.TargetTitle

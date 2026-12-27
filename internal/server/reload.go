@@ -109,7 +109,7 @@ func (m *runtimeManager) reload(ctx context.Context) error {
 	if len(rt.Assignments) == 0 {
 		return errors.New("configuration contains no measurement assignments")
 	}
-	if err := ValidateRuntime(rt, true); err != nil {
+	if err := config.ValidateRuntime(rt, true); err != nil {
 		return err
 	}
 	if err := m.registerSeries(ctx, rt.Assignments); err != nil {

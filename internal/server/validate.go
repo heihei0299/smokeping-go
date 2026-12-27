@@ -3,9 +3,6 @@ package server
 import (
 	"errors"
 	"fmt"
-
-	"github.com/heihei0299/smokeping-go/internal/config"
-	"github.com/heihei0299/smokeping-go/internal/probe"
 )
 
 // ErrReloadPrunePending classifies a reload that took effect but could not
@@ -28,30 +25,3 @@ func (e *ReloadPruneError) Error() string {
 func (e *ReloadPruneError) Unwrap() error { return e.Err }
 
 func (e *ReloadPruneError) Is(target error) bool { return target == ErrReloadPrunePending }
-
-// ValidateRuntime checks probe requirements that depend on the type and the
-// current operating system. If localOnly is true, probes assigned to remote
-// agents are skipped because those execute on the agent's platform.
-func ValidateRuntime(rt *config.Runtime, localOnly bool) error {
-	if rt == nil {
-		return errors.New("nil configuration")
-	}
-	if localOnly {
-		for i := range rt.Assignments {
-			a := &rt.Assignments[i]
-			if a.AgentID != "" {
-				continue
-			}
-			if err := probe.ValidateSpec(a.Probe); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, p := range rt.Probes {
-		if err := probe.ValidateSpec(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}

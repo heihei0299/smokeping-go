@@ -16,6 +16,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/httplimit"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
@@ -151,7 +152,7 @@ func (s *Server) handleAgentRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	id, ok, reason := s.authenticateAgentV2(r.Context(), rt, r, body, agentauth.RenewPath, now, false)
+	id, ok, reason := s.authenticateAgentV2(r.Context(), rt, r, body, agentroutes.RenewPath, now, false)
 	if !ok {
 		s.rejectAgentRenew(w, r, gate, requestID, reason)
 		return

@@ -13,6 +13,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agent"
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/config"
 )
 
@@ -41,7 +42,7 @@ func TestAgentSignsSyncRequestsWithConfiguredKey(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		canonical := agentauth.Canonical(http.MethodPost, agentauth.SyncPath, agentID, ts, r.Header.Get(agentauth.NonceHeader), body)
+		canonical := agentauth.Canonical(http.MethodPost, agentroutes.SyncPath, agentID, ts, r.Header.Get(agentauth.NonceHeader), body)
 		if !agentauth.Verify(pub, canonical, r.Header.Get(agentauth.SignatureHeader)) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return

@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/config"
-	"github.com/heihei0299/smokeping-go/internal/server"
 )
 
 // CheckResult is the validated configuration summary printed by the check
@@ -58,7 +57,7 @@ func CheckConfig(cfgPath string, agentMode bool) (CheckResult, error) {
 			MaxOffline:   rt.AgentClient.MaxOffline,
 		}, nil
 	}
-	if err := server.ValidateRuntime(rt, true); err != nil {
+	if err := config.ValidateRuntime(rt, true); err != nil {
 		return CheckResult{}, err
 	}
 	return CheckResult{

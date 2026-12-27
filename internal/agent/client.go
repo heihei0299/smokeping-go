@@ -21,6 +21,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/probe"
 	"github.com/heihei0299/smokeping-go/internal/resolve"
@@ -302,12 +303,12 @@ func (c *Client) postSyncTimed(ctx context.Context, req agentproto.SyncRequest) 
 func (c *Client) doSyncOnce(ctx context.Context, body []byte) (agentproto.SyncResponse, time.Time, time.Time, int, error) {
 	var resp agentproto.SyncResponse
 	started, finished := time.Time{}, time.Time{}
-	url := strings.TrimRight(c.cfg.ServerURL, "/") + agentauth.SyncPath
+	url := strings.TrimRight(c.cfg.ServerURL, "/") + agentroutes.SyncPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return resp, started, finished, 0, fmt.Errorf("agent: build sync request: %w", err)
 	}
-	if err := c.setRequestHeaders(httpReq, agentauth.SyncPath, body); err != nil {
+	if err := c.setRequestHeaders(httpReq, agentroutes.SyncPath, body); err != nil {
 		return resp, started, finished, 0, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, syncRequestTimeout)

@@ -19,6 +19,7 @@ import (
 	"github.com/heihei0299/smokeping-go/internal/agent"
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/config"
 )
 
@@ -41,7 +42,7 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		switch r.URL.Path {
-		case agentauth.EnrollPath:
+		case agentroutes.EnrollPath:
 			if r.Header.Get("Authorization") != "Bearer "+enrollToken {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -66,7 +67,7 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 				ExpiresAt: time.Now().Add(time.Hour), SessionTTLSeconds: 3600,
 				ServerPublicKey: agentauth.EncodePublicKey(signer.Public()),
 			})
-		case agentauth.SyncPath:
+		case agentroutes.SyncPath:
 			mu.Lock()
 			pub := agentPub
 			mu.Unlock()
@@ -75,7 +76,7 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			canonical := agentauth.Canonical(http.MethodPost, agentauth.SyncPath,
+			canonical := agentauth.Canonical(http.MethodPost, agentroutes.SyncPath,
 				r.Header.Get(agentauth.IDHeader), ts, r.Header.Get(agentauth.NonceHeader), body)
 			if !agentauth.Verify(pub, canonical, r.Header.Get(agentauth.SignatureHeader)) {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -187,7 +188,7 @@ func TestAgentRejectsUnsignedAssignments(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		ts, _ := strconv.ParseInt(r.Header.Get(agentauth.TimestampHeader), 10, 64)
-		canonical := agentauth.Canonical(http.MethodPost, agentauth.SyncPath,
+		canonical := agentauth.Canonical(http.MethodPost, agentroutes.SyncPath,
 			r.Header.Get(agentauth.IDHeader), ts, r.Header.Get(agentauth.NonceHeader), body)
 		if !agentauth.Verify(pub, canonical, r.Header.Get(agentauth.SignatureHeader)) {
 			w.WriteHeader(http.StatusUnauthorized)

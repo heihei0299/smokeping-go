@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heihei0299/smokeping-go/internal/alert"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
@@ -252,10 +251,10 @@ func TestSMTPDelivery(t *testing.T) {
 		}
 	}()
 
-	payload, _ := json.Marshal(alert.Payload{
-		Event: "firing", Rule: "loss-high", TargetTitle: "Core Router",
-		TargetID: "router", Host: "127.0.0.1", Probe: "icmp", LossPct: 100,
-		Text: "[FIRING] alert loss-high for Core Router: loss 100.0%",
+	payload, _ := json.Marshal(map[string]any{
+		"event": "firing", "rule": "loss-high", "target_title": "Core Router",
+		"target_id": "router", "host": "127.0.0.1", "probe": "icmp", "loss_pct": 100,
+		"text": "[FIRING] alert loss-high for Core Router: loss 100.0%",
 	})
 	n := settings.Notifier{
 		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
@@ -457,7 +456,7 @@ func TestSMTPQuitFailureAfterAcceptedDataIsSuccess(t *testing.T) {
 			}
 		}
 	}()
-	payload, _ := json.Marshal(alert.Payload{Event: "firing", Rule: "loss", Text: "down"})
+	payload, _ := json.Marshal(map[string]any{"event": "firing", "rule": "loss", "text": "down"})
 	n := settings.Notifier{
 		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
 		From: "monitor@example.test", To: []string{"ops@example.test"},
@@ -545,7 +544,7 @@ func TestSMTPPartialRecipientFailureStillDelivers(t *testing.T) {
 			}
 		}
 	}()
-	payload, _ := json.Marshal(alert.Payload{Event: "firing", Rule: "loss", Text: "down"})
+	payload, _ := json.Marshal(map[string]any{"event": "firing", "rule": "loss", "text": "down"})
 	n := settings.Notifier{
 		Name: "mail", Type: "smtp", Host: ln.Addr().String(),
 		From: "monitor@example.test", To: []string{"bad@example.test", "good@example.test"},

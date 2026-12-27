@@ -114,7 +114,7 @@ func New(cfgPath string, rt *config.Runtime, version string, logger *slog.Logger
 	if len(rt.Assignments) == 0 {
 		return nil, errors.New("server: configuration contains no measurement assignments")
 	}
-	if err := ValidateRuntime(rt, true); err != nil {
+	if err := config.ValidateRuntime(rt, true); err != nil {
 		return nil, fmt.Errorf("server: %w", err)
 	}
 	if rt.Server.TLSClientCA != "" && rt.Server.TLSCert == "" {

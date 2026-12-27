@@ -16,6 +16,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/agentauth"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
+	"github.com/heihei0299/smokeping-go/internal/agentroutes"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 )
 
@@ -68,7 +69,7 @@ func doRequest(s *Server, method, target string, body []byte, contentType, autho
 }
 
 func doAgentRequest(s *Server, remote, xff, xreal, authorization string, body []byte) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, agentauth.SyncPath, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, agentroutes.SyncPath, bytes.NewReader(body))
 	req.RemoteAddr = remote
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", authorization)
@@ -98,13 +99,13 @@ func signedRuntime(t *testing.T, key *agentauth.Key, host string) *Config {
 }
 
 func signedSyncRequest(key *agentauth.Key, agentID string, body []byte, ts int64, nonce string) *http.Request {
-	req := httptest.NewRequest(http.MethodPost, agentauth.SyncPath, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, agentroutes.SyncPath, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(agentauth.ProtocolHeader, agentauth.AuthProtocolVersion)
 	req.Header.Set(agentauth.IDHeader, agentID)
 	req.Header.Set(agentauth.TimestampHeader, strconv.FormatInt(ts, 10))
 	req.Header.Set(agentauth.NonceHeader, nonce)
-	canonical := agentauth.Canonical(http.MethodPost, agentauth.SyncPath, agentID, ts, nonce, body)
+	canonical := agentauth.Canonical(http.MethodPost, agentroutes.SyncPath, agentID, ts, nonce, body)
 	req.Header.Set(agentauth.SignatureHeader, agentauth.Sign(key, canonical))
 	return req
 }
@@ -158,7 +159,7 @@ func TestAgentSyncV2RejectsBadSignature(t *testing.T) {
 		t.Fatal("authentication failure must include the server time hint header")
 	}
 	// A bearer token must not bypass the public key once one is registered.
-	rec = doRequest(s, http.MethodPost, agentauth.SyncPath, syncBody("edge1"), "application/json", "Bearer any-token", false)
+	rec = doRequest(s, http.MethodPost, agentroutes.SyncPath, syncBody("edge1"), "application/json", "Bearer any-token", false)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bearer request against keyed agent status = %d, want 401", rec.Code)
 	}
@@ -211,7 +212,7 @@ func TestAgentSyncBearerDisabledForSignedAgent(t *testing.T) {
 	s := newTestServer(rt, func(context.Context, string, agentproto.SyncRequest) (agentproto.SyncResponse, error) {
 		return agentproto.SyncResponse{}, nil
 	})
-	rec := doRequest(s, http.MethodPost, agentauth.SyncPath, syncBody("edge1"), "application/json", "Bearer "+token, false)
+	rec := doRequest(s, http.MethodPost, agentroutes.SyncPath, syncBody("edge1"), "application/json", "Bearer "+token, false)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bearer request against keyed agent status = %d, want 401; body=%s", rec.Code, rec.Body.String())
 	}
@@ -286,7 +287,7 @@ func TestAgentSyncV2RevokedHost(t *testing.T) {
 
 func TestAgentSyncUnsignedRejectsUnknownProtocol(t *testing.T) {
 	s := newTestServer(testRuntime(), nil)
-	req := httptest.NewRequest(http.MethodPost, agentauth.SyncPath, bytes.NewReader(syncBody("edge1")))
+	req := httptest.NewRequest(http.MethodPost, agentroutes.SyncPath, bytes.NewReader(syncBody("edge1")))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(agentauth.ProtocolHeader, "99")
 	rec := serveSigned(s, req)
@@ -297,7 +298,7 @@ func TestAgentSyncUnsignedRejectsUnknownProtocol(t *testing.T) {
 
 func TestAgentRoutesNotFoundAndMethodNotAllowed(t *testing.T) {
 	s := newTestServer(testRuntime(), nil)
-	for _, path := range []string{agentauth.SyncPath, agentauth.EnrollPath, agentauth.RenewPath} {
+	for _, path := range []string{agentroutes.SyncPath, agentroutes.EnrollPath, agentroutes.RenewPath} {
 		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("GET %s status = %d, want 405", path, rec.Code)
@@ -325,7 +326,7 @@ func TestAgentSyncUnauthorized(t *testing.T) {
 		return agentproto.SyncResponse{}, nil
 	})
 	body := []byte(`{"protocol":1,"agent_id":"edge1"}`)
-	rec := doRequest(s, http.MethodPost, agentauth.SyncPath, body, "application/json", "", false)
+	rec := doRequest(s, http.MethodPost, agentroutes.SyncPath, body, "application/json", "", false)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("missing token status = %d, want 401", rec.Code)
 	}
@@ -335,7 +336,7 @@ func TestAgentSyncUnauthorized(t *testing.T) {
 	if got := rec.Body.String(); got != "{\"error\":\"invalid agent token\"}\n" {
 		t.Fatalf("body = %q", got)
 	}
-	rec = doRequest(s, http.MethodPost, agentauth.SyncPath, body, "application/json", "Bearer wrong", false)
+	rec = doRequest(s, http.MethodPost, agentroutes.SyncPath, body, "application/json", "Bearer wrong", false)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong token status = %d, want 401", rec.Code)
 	}
