@@ -1,0 +1,16 @@
+{
+  "series_key": "series-1",
+  "scheduled_at": "2026-01-01T12:00:00Z",
+  "sent": 4,
+  "received": 3,
+  "rtt_min_us": 1200.5,
+  "rtt_median_us": 1500,
+  "rtt_avg_us": 1450.25,
+  "rtt_max_us": 2000,
+  "rtt_stddev_us": 210.5,
+  "error": "1 of 4 probes lost",
+  "duration_ms": 320,
+  "resolved_addr": "192.0.2.1",
+  "resolved_set": ["192.0.2.1", "192.0.2.2"],
+  "pings_us": [1200, 1400, 1700]
+}

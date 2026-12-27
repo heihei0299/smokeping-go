@@ -1,0 +1,38 @@
+{
+  "protocol": 1,
+  "server_time": "2026-01-01T12:00:05Z",
+  "server_received_at": "2026-01-01T12:00:00Z",
+  "server_sent_at": "2026-01-01T12:00:05Z",
+  "config_version": "cfg-42",
+  "assignments": [
+    {
+      "series_key": "series-1",
+      "target_id": "target-1",
+      "target_title": "Web",
+      "group": "core",
+      "probe_name": "icmp",
+      "agent_id": "agent-1",
+      "probe": {
+        "name": "icmp",
+        "type": "icmp",
+        "family": "ipv4",
+        "samples": 4,
+        "spacing": 50000000,
+        "timeout": 1000000000,
+        "interval": 60000000000,
+        "payload_size": 56
+      },
+      "host": "192.0.2.1"
+    }
+  ],
+  "accepted": 3,
+  "duplicates": 1,
+  "rejected": [
+    {
+      "series_key": "series-2",
+      "scheduled_at": "2026-01-01T12:00:00Z",
+      "reason": "stale"
+    }
+  ],
+  "assignments_signature": "c2lnbmF0dXJl"
+}

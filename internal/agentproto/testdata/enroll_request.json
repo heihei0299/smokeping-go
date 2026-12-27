@@ -1,0 +1,7 @@
+{
+  "protocol": 1,
+  "agent_id": "agent-1",
+  "public_key": "MCowBQYDK2VwAyEAexamplekey",
+  "host": "agent-host-1",
+  "attestation": "attestation-token"
+}

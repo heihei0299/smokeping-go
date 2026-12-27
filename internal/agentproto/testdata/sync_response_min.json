@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "server_time": "2026-01-01T12:00:00Z",
+  "server_received_at": "0001-01-01T00:00:00Z",
+  "server_sent_at": "0001-01-01T00:00:00Z",
+  "config_version": "cfg-42",
+  "assignments": null,
+  "accepted": 0,
+  "duplicates": 0
+}
