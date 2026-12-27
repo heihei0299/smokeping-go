@@ -44,7 +44,9 @@ targets:`)
 }
 
 // BenchmarkAppRound64Concurrent compares scheduler-style concurrent round
-// persistence with alert evaluation enabled.
+// persistence through the synchronous Round path. This fixture has no alert
+// rules, so alert queue admission and draining are skipped; rule-driven
+// evaluation is covered by the server alert tests.
 func BenchmarkAppRound64Concurrent(b *testing.B) {
 	app, assignments, base := benchmarkApp64(b)
 	ctx := context.Background()

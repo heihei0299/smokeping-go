@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/model"
 	_ "modernc.org/sqlite"
 )
 
@@ -27,11 +28,20 @@ type Store struct {
 	db        *sql.DB
 	retention Retention
 	now       func() time.Time
+	queries   queryStatements
+	alerts    alertStatements
+	writes    ingestWriteStatements
 
 	// writeMu serializes ingest and retention maintenance so both compute
 	// their retention cutoffs and mutate raw/rollup data with one consistent
 	// view of the clock.
 	writeMu sync.Mutex
+	// addrLatest caches the newest address_changes row per series. Ingest
+	// happens while writeMu is held, and retention only removes rows older
+	// than the newest one, so the cache stays authoritative for the lifetime
+	// of the store and turns the common unchanged-address ingest into a map
+	// lookup instead of a database read.
+	addrLatest map[int64]addressChange
 
 	mu    sync.RWMutex
 	cache map[string]seriesRef
@@ -40,6 +50,11 @@ type Store struct {
 type seriesRef struct {
 	id      int64
 	agentID string
+	// meta is the complete series row as last loaded or registered. Keeping it
+	// in the existing series cache lets metadata reads avoid a SQL round trip
+	// and row scan on every graph request and alert evaluation batch. It is a
+	// pointer so hot ingestion paths that only carry seriesRef stay small.
+	meta *model.SeriesMeta
 }
 
 const schema = `
@@ -221,8 +236,10 @@ func Open(path string, retention Retention) (*Store, error) {
 	u := url.URL{Scheme: "file", Path: abs}
 	// _txlock=immediate acquires the write lock when a transaction starts, so
 	// read-modify-write invariants (alert watermarks, ingest cutoffs) cannot
-	// race with another writer between their read and write statements.
-	dsn := u.String() + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	// race with another writer between their read and write statements. The
+	// larger per-connection page cache keeps hot index pages resident across
+	// repeated status and graph reads.
+	dsn := u.String() + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("storage: open: %w", err)
@@ -290,22 +307,45 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	queries, err := prepareQueryStatements(ctx, db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	alerts, err := prepareAlertStatements(ctx, db)
+	if err != nil {
+		queries.close()
+		db.Close()
+		return nil, err
+	}
+	writes, err := prepareIngestWriteStatements(ctx, db)
+	if err != nil {
+		alerts.close()
+		queries.close()
+		db.Close()
+		return nil, err
+	}
+	s.queries = queries
+	s.alerts = alerts
+	s.writes = writes
 	return s, nil
 }
 
 func (s *Store) loadCache(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, series_key, agent_id FROM series`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, series_key, target_id, probe_name, agent_id, host, probe_type,
+			port, mode, family, target_title, group_name, created_at, retired_at
+		FROM series`)
 	if err != nil {
 		return fmt.Errorf("storage: load series: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id int64
-		var key, agent string
-		if err := rows.Scan(&id, &key, &agent); err != nil {
+		meta, err := scanSeries(rows.Scan)
+		if err != nil {
 			return fmt.Errorf("storage: scan series: %w", err)
 		}
-		s.cache[key] = seriesRef{id: id, agentID: agent}
+		s.cache[meta.Key] = seriesRef{id: meta.ID, agentID: meta.AgentID, meta: &meta}
 	}
 	return rows.Err()
 }
@@ -499,6 +539,9 @@ func (s *Store) SetClock(now func() time.Time) {
 
 // Close closes the database.
 func (s *Store) Close() error {
+	s.writes.close()
+	s.queries.close()
+	s.alerts.close()
 	return s.db.Close()
 }
 

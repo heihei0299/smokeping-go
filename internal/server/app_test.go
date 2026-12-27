@@ -1867,3 +1867,36 @@ targets:
 		t.Fatalf("reset queue row was not preserved: %+v err=%v", pending, err)
 	}
 }
+
+func TestServerSkipsAlertQueueWithoutRules(t *testing.T) {
+	dataDir := t.TempDir()
+	rt := testConfig(t, dataDir, `
+targets:
+  - id: edge
+    title: Edge
+    group: Core/Routers
+    host: 192.0.2.1
+    probes: [icmp]
+`)
+	app, err := New("test.yaml", rt, "test", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	app.now = func() time.Time { return fixedNow }
+	a := rt.Assignments[0]
+	round := model.Round{
+		SeriesKey: a.SeriesKey, ScheduledAt: fixedNow, Sent: 2, Received: 0, DurationMS: 5,
+	}
+	if res, err := app.ingestRounds(context.Background(), []model.Round{round}, false); err != nil || len(res.Inserted) != 1 {
+		t.Fatalf("ingest without rules: %+v err=%v", res, err)
+	}
+	pending, err := app.store.PendingAlertRounds(context.Background(), fixedNow.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("rounds queued for alerts without any rules: %+v", pending)
+	}
+}

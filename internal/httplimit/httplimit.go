@@ -6,6 +6,7 @@ package httplimit
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"log/slog"
 	"math"
 	"net"
@@ -369,9 +370,14 @@ func itoa64(v int64) string {
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(true)
-	_ = enc.Encode(v)
+	// Streaming the v1-compatible encoding straight to the response avoids
+	// buffering the complete body (often megabytes for graph batches) before
+	// the first byte reaches the client. The trailing newline matches the
+	// previous json.Encoder output.
+	if err := jsonv2.MarshalWrite(w, v, json.DefaultOptionsV1()); err != nil {
+		return
+	}
+	_, _ = w.Write([]byte{'\n'})
 }
 
 // WriteAPIError writes the shared {"error": "..."} JSON error body.

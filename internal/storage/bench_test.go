@@ -54,6 +54,32 @@ func BenchmarkIngest1000Series(b *testing.B) {
 	}
 }
 
+// BenchmarkIngest1000SeriesSmoke measures the same scheduler interval with
+// per-sample ping data, so the rollup path also encodes and merges rank
+// vectors instead of only scalar aggregates.
+func BenchmarkIngest1000SeriesSmoke(b *testing.B) {
+	s, assignments, base := benchmarkStore(b, 1000)
+	ctx := context.Background()
+	rounds := make([]model.Round, len(assignments))
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		at := base.Add(time.Duration(n) * time.Minute)
+		s.SetClock(func() time.Time { return at.Add(10 * time.Second) })
+		for i, a := range assignments {
+			r := roundAt(a, at, 5, 5, 11000, 13000, 13500, 18000, 2000)
+			r.PingsUS = []uint32{11000, 12000, 13000, 14000, 16000}
+			rounds[i] = r
+		}
+		res, err := s.IngestRounds(ctx, rounds)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(res.Inserted) != len(rounds) {
+			b.Fatalf("inserted %d of %d", len(res.Inserted), len(rounds))
+		}
+	}
+}
+
 // BenchmarkQuery24Hours measures a 24h query at one-minute output resolution
 // over raw rounds for one series.
 func BenchmarkQuery24Hours(b *testing.B) {
@@ -133,9 +159,10 @@ func BenchmarkQuery24HoursLean(b *testing.B) {
 	}
 }
 
-// BenchmarkQuery30Days measures a 30 day query from 5 minute rollups at one
-// hour output resolution.
-func BenchmarkQuery30Days(b *testing.B) {
+// benchmarkRollupQuery builds the 30 day fixture shared by the hourly rollup
+// query benchmarks.
+func benchmarkRollupQuery(b *testing.B) (*Store, model.SeriesMeta, time.Time) {
+	b.Helper()
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	s, err := Open(b.TempDir()+"/bench-query-30d.db", Retention{
 		Raw: 31 * 24 * time.Hour, Rollup5m: 35 * 24 * time.Hour, Rollup1h: 400 * 24 * time.Hour,
@@ -167,9 +194,37 @@ func BenchmarkQuery30Days(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	return s, meta, base
+}
+
+// BenchmarkQuery30Days measures a 30 day full query at one hour resolution:
+// scalar aggregates come from the hourly rollups and the fine rank rows come
+// from the 5 minute rollups.
+func BenchmarkQuery30Days(b *testing.B) {
+	s, meta, base := benchmarkRollupQuery(b)
+	ctx := context.Background()
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
 		res, err := s.QueryPointsForSeries(ctx, meta, base, base.Add(30*24*time.Hour), time.Hour, PointQueryOptions{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(res.Points) != 30*24 {
+			b.Fatalf("points = %d", len(res.Points))
+		}
+	}
+}
+
+// BenchmarkQuery30DaysOverlay measures the long-range overview/compare shape:
+// the same 30 day query with smoke and uptime omitted, which reads only the
+// hourly rollups.
+func BenchmarkQuery30DaysOverlay(b *testing.B) {
+	s, meta, base := benchmarkRollupQuery(b)
+	ctx := context.Background()
+	opts := PointQueryOptions{OmitSmoke: true, OmitUptime: true, OverlayOnly: true}
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		res, err := s.QueryPointsForSeries(ctx, meta, base, base.Add(30*24*time.Hour), time.Hour, opts)
 		if err != nil {
 			b.Fatal(err)
 		}

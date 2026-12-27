@@ -45,6 +45,51 @@ type fakeQueueStore struct {
 	lastDeferMsg      string
 }
 
+type fakeBatchQueueStore struct {
+	fakeQueueStore
+	batchCalls    int
+	batchErr      error
+	batchOutcomes []storage.AlertRoundOutcome
+	batchRounds   []model.PendingAlertRef
+}
+
+type fakeBatchLookupStore struct {
+	fakeBatchQueueStore
+	metas           map[string]model.SeriesMeta
+	lookupManyCalls int
+	lookupManyErr   error
+}
+
+func (f *fakeBatchLookupStore) LookupSeriesMany(_ context.Context, keys []string) (map[string]model.SeriesMeta, error) {
+	f.lookupManyCalls++
+	if f.lookupManyErr != nil {
+		return nil, f.lookupManyErr
+	}
+	out := make(map[string]model.SeriesMeta, len(keys))
+	for _, key := range keys {
+		if meta, ok := f.metas[key]; ok {
+			out[key] = meta
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeBatchQueueStore) CompleteAlertRoundsOutcome(_ context.Context, rounds []model.PendingAlertRef) ([]storage.AlertRoundOutcome, error) {
+	f.batchCalls++
+	f.batchRounds = append([]model.PendingAlertRef(nil), rounds...)
+	if f.batchErr != nil {
+		return nil, f.batchErr
+	}
+	if f.batchOutcomes != nil {
+		return f.batchOutcomes, nil
+	}
+	out := make([]storage.AlertRoundOutcome, len(rounds))
+	for i := range out {
+		out[i] = storage.AlertRoundCompleted
+	}
+	return out, nil
+}
+
 func (f *fakeQueueStore) PendingAlertRounds(_ context.Context, _ time.Time, _ int) ([]model.PendingAlertRound, error) {
 	f.pendingCalls++
 	if f.pendingErr != nil {
@@ -273,6 +318,84 @@ func TestWorkerDrainCompletesRetiredSeriesWithoutEvaluating(t *testing.T) {
 	if pending, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 10); err != nil || len(pending) != 0 {
 		t.Fatalf("retired series round stayed queued: %+v err=%v", pending, err)
 	}
+}
+
+func TestWorkerDrainBatchesCompletions(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	first := pendingRound("k1", base, 0, 1)
+	second := pendingRound("k2", base, 0, 1)
+	t.Run("one completion call per pending batch", func(t *testing.T) {
+		fake := &fakeBatchQueueStore{fakeQueueStore: fakeQueueStore{
+			pending:     []model.PendingAlertRound{first, second},
+			pendingOnce: true,
+		}}
+		logger, logs := captureLogs()
+		evalCalls := 0
+		worker := NewWorker(fake, evaluatorFunc(func(context.Context, Config, model.SeriesMeta, model.Round) error {
+			evalCalls++
+			return nil
+		}), func() Config { return Config{} }, logger, func() time.Time { return base })
+		worker.Drain(context.Background())
+		if evalCalls != 2 {
+			t.Fatalf("evaluator calls = %d, want 2", evalCalls)
+		}
+		if fake.batchCalls != 1 || fake.completeCalls != 0 {
+			t.Fatalf("batch calls = %d single calls = %d, want 1/0", fake.batchCalls, fake.completeCalls)
+		}
+		if len(fake.batchRounds) != 2 || fake.batchRounds[0].SeriesKey != "k1" || fake.batchRounds[1].SeriesKey != "k2" {
+			t.Fatalf("batch rounds = %+v", fake.batchRounds)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("unexpected logs: %s", logs.String())
+		}
+	})
+
+	t.Run("batch completion failure stops the pass", func(t *testing.T) {
+		fake := &fakeBatchQueueStore{fakeQueueStore: fakeQueueStore{
+			pending:     []model.PendingAlertRound{first, second},
+			pendingOnce: true,
+		}, batchErr: errors.New("batch boom")}
+		logger, logs := captureLogs()
+		worker := NewWorker(fake, evaluatorFunc(func(context.Context, Config, model.SeriesMeta, model.Round) error {
+			return nil
+		}), func() Config { return Config{} }, logger, func() time.Time { return base })
+		worker.Drain(context.Background())
+		if fake.batchCalls != 1 || fake.completeCalls != 0 {
+			t.Fatalf("batch calls = %d single calls = %d, want 1/0", fake.batchCalls, fake.completeCalls)
+		}
+		if !strings.Contains(logs.String(), "complete alert evaluations") || !strings.Contains(logs.String(), "batch boom") {
+			t.Fatalf("missing batch completion error: %s", logs.String())
+		}
+	})
+
+	t.Run("one lookup call per pending batch", func(t *testing.T) {
+		fake := &fakeBatchLookupStore{
+			fakeBatchQueueStore: fakeBatchQueueStore{fakeQueueStore: fakeQueueStore{
+				pending:     []model.PendingAlertRound{first, second},
+				pendingOnce: true,
+			}},
+			metas: map[string]model.SeriesMeta{
+				"k1": {Key: "k1"},
+				"k2": {Key: "k2"},
+			},
+		}
+		logger, _ := captureLogs()
+		evalCalls := 0
+		worker := NewWorker(fake, evaluatorFunc(func(context.Context, Config, model.SeriesMeta, model.Round) error {
+			evalCalls++
+			return nil
+		}), func() Config { return Config{} }, logger, func() time.Time { return base })
+		worker.Drain(context.Background())
+		if evalCalls != 2 {
+			t.Fatalf("evaluator calls = %d, want 2", evalCalls)
+		}
+		if fake.lookupManyCalls != 1 || fake.lookupCalls != 0 {
+			t.Fatalf("batch lookups = %d single lookups = %d, want 1/0", fake.lookupManyCalls, fake.lookupCalls)
+		}
+		if fake.batchCalls != 1 || fake.completeCalls != 0 {
+			t.Fatalf("batch calls = %d single calls = %d, want 1/0", fake.batchCalls, fake.completeCalls)
+		}
+	})
 }
 
 func TestWorkerDeferSchedulesBackoff(t *testing.T) {

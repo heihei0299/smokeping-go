@@ -34,10 +34,7 @@ type OutboxRecord = model.OutboxRecord
 
 // GetAlertState returns nil, nil when no state has been recorded yet.
 func (s *Store) GetAlertState(ctx context.Context, rule, key string) (*AlertState, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT rule_name, series_key, state, fail_count, ok_count, since,
-			last_notified, updated_at, value_json
-		FROM alert_state WHERE rule_name=? AND series_key=?`, rule, key)
+	row := s.alerts.getState.QueryRowContext(ctx, rule, key)
 	var st AlertState
 	err := row.Scan(&st.RuleName, &st.SeriesKey, &st.State, &st.FailCount,
 		&st.OKCount, &st.Since, &st.LastNotified, &st.UpdatedAt, &st.ValueJSON)

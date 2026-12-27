@@ -787,6 +787,67 @@ func TestQueryPointsSourceSelectionUsesRequestedStart(t *testing.T) {
 	}
 }
 
+func TestQueryPointsForSeriesBufferedReusesScratch(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{
+		roundAt(a, base, 2, 2, 1000, 1100, 1200, 1300, 100),
+		roundAt(a, base.Add(time.Minute), 2, 1, 2000, 2100, 2200, 2300, 150),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := s.LookupSeries(ctx, a.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := &model.PointScratch{}
+	q, err := s.QueryPointsForSeriesBuffered(ctx, meta, base, base.Add(2*time.Minute),
+		time.Minute, model.PointQueryOptions{}, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Points) != 2 || !q.Points[0].HasData || !q.Points[1].HasData {
+		t.Fatalf("first buffered query: %+v", q.Points)
+	}
+	if q.Points[0].RTTAvg == nil || math.Abs(*q.Points[0].RTTAvg-1.2) > 1e-9 {
+		t.Fatalf("first buffered avg = %v", q.Points[0].RTTAvg)
+	}
+	firstCap := cap(scratch.Points)
+	valueCap := cap(scratch.Values)
+	if firstCap < len(q.Points) || valueCap < len(q.Points)*6 {
+		t.Fatalf("scratch capacities = %d/%d", firstCap, valueCap)
+	}
+
+	// Reuse the same scratch for an overlay query. The store must clear the
+	// reused points so fields absent from overlay results do not leak from
+	// the prior full-shape query.
+	scratch.Points = scratch.Points[:0]
+	scratch.Values = scratch.Values[:0]
+	q, err = s.QueryPointsForSeriesBuffered(ctx, meta, base, base.Add(2*time.Minute),
+		time.Minute, model.PointQueryOptions{OverlayOnly: true}, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Points) != 2 || cap(scratch.Points) != firstCap {
+		t.Fatalf("reused scratch: points=%d cap=%d want cap=%d", len(q.Points), cap(scratch.Points), firstCap)
+	}
+	for i := range q.Points {
+		p := q.Points[i]
+		if !p.HasData || p.LossPct == nil || p.RTTMedian == nil || p.RTTStddev == nil {
+			t.Fatalf("overlay point %d missing required fields: %+v", i, p)
+		}
+		if p.RTTAvg != nil || p.RTTMin != nil || p.RTTMax != nil || p.SmokeUS != nil || p.UptimeS != nil {
+			t.Fatalf("overlay point %d kept stale full-shape fields: %+v", i, p)
+		}
+	}
+}
+
 func TestRollupRecomputeIsScopedToSeries(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -1555,6 +1616,111 @@ func TestCompleteAlertRoundOutcomeClassification(t *testing.T) {
 	}
 	if applied, err := s.CompleteAlertRound(ctx, a.SeriesKey, base, pending[0].Generation); err != nil || applied {
 		t.Fatalf("missing boolean completion = %v err=%v, want false", applied, err)
+	}
+}
+
+func TestCompleteAlertRoundsOutcomeBatchedClassification(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "a", "127.0.0.1")
+	b := testAssignment("target", "b", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	ra := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	rb := roundAt(b, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	if _, err := s.IngestRounds(ctx, []model.Round{ra, rb}); err != nil {
+		t.Fatal(err)
+	}
+	// A duplicate ingest resets only b's queue row to generation 1.
+	if _, err := s.IngestRounds(ctx, []model.Round{rb}); err != nil {
+		t.Fatal(err)
+	}
+	ref := func(key string, generation int64) model.PendingAlertRef {
+		return model.PendingAlertRef{
+			SeriesKey: key, ScheduledAt: base, Generation: generation,
+		}
+	}
+	outcomes, err := s.CompleteAlertRoundsOutcome(ctx, []model.PendingAlertRef{
+		ref(a.SeriesKey, 0), ref(b.SeriesKey, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AlertRoundOutcome{AlertRoundCompleted, AlertRoundSuperseded}
+	if len(outcomes) != len(want) {
+		t.Fatalf("outcomes = %v, want %v", outcomes, want)
+	}
+	for i := range want {
+		if outcomes[i] != want[i] {
+			t.Fatalf("outcome[%d] = %v, want %v (all=%v)", i, outcomes[i], want[i], outcomes)
+		}
+	}
+	outcomes, err = s.CompleteAlertRoundsOutcome(ctx, []model.PendingAlertRef{
+		ref(a.SeriesKey, 1), ref(b.SeriesKey, 1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []AlertRoundOutcome{AlertRoundMissing, AlertRoundCompleted}
+	for i := range want {
+		if outcomes[i] != want[i] {
+			t.Fatalf("outcome[%d] = %v, want %v (all=%v)", i, outcomes[i], want[i], outcomes)
+		}
+	}
+	if remaining, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("queue not empty after batched completion: %+v err=%v", remaining, err)
+	}
+}
+
+func TestCompleteAlertRoundsOutcomeClassification(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	r1 := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	r2 := roundAt(a, base.Add(10*time.Second), 2, 2, 1000, 1000, 1000, 1000, 0)
+	if _, err := s.IngestRounds(ctx, []model.Round{r1, r2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestRounds(ctx, []model.Round{r1}); err != nil {
+		t.Fatal(err)
+	}
+	round := func(at time.Time, generation int64) model.PendingAlertRef {
+		return model.PendingAlertRef{
+			SeriesKey: a.SeriesKey, ScheduledAt: at, Generation: generation,
+		}
+	}
+	items := []model.PendingAlertRef{
+		round(r1.ScheduledAt, 0),  // reset by the duplicate upload
+		round(r1.ScheduledAt, 1),  // current row
+		round(r2.ScheduledAt, 0),  // later round of the same series
+		round(r2.ScheduledAt, 99), // no queue row left
+	}
+	outcomes, err := s.CompleteAlertRoundsOutcome(ctx, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AlertRoundOutcome{
+		AlertRoundSuperseded, AlertRoundCompleted,
+		AlertRoundCompleted, AlertRoundMissing,
+	}
+	if len(outcomes) != len(want) {
+		t.Fatalf("outcomes = %v, want %v", outcomes, want)
+	}
+	for i := range want {
+		if outcomes[i] != want[i] {
+			t.Fatalf("outcome[%d] = %v, want %v (all=%v)", i, outcomes[i], want[i], outcomes)
+		}
+	}
+	if pending, err := s.PendingAlertRounds(ctx, base.Add(time.Hour), 10); err != nil || len(pending) != 0 {
+		t.Fatalf("queue not empty after batch completion: %+v err=%v", pending, err)
 	}
 }
 

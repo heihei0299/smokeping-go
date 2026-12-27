@@ -136,13 +136,16 @@ func (e *Engine) Evaluate(ctx context.Context, cfg Config, meta model.SeriesMeta
 			return nil
 		}
 	}
-	values := metricValues(round)
 	loss := round.LossPct()
 	scheduledAt := round.ScheduledAt.Unix()
+	var values map[string]float64
 	for i := range cfg.Alerts {
 		rule := cfg.Alerts[i]
 		if !ruleMatches(rule, meta) {
 			continue
+		}
+		if values == nil {
+			values = metricValues(round)
 		}
 		watermark, err := e.store.GetAlertWatermark(ctx, rule.Name, meta.Key)
 		if err != nil {

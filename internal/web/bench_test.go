@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/httplimit"
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
@@ -72,6 +73,10 @@ func benchmarkGraphServer(b *testing.B, series int) (*Server, string) {
 		b.Fatal(err)
 	}
 	s := New(Deps{Store: store, Config: func() *contract.Snapshot { return rt }, Version: "bench", Logger: testLogger()})
+	// Benchmarks issue far more requests per second than the production read
+	// limiter allows; raise the limit so measured requests always reach the
+	// graph handler instead of turning into 429 responses mid-benchmark.
+	s.readLimiter = httplimit.NewKeyedLimiter(1e9, 1e9)
 	keys := make([]string, 0, len(rt.Assignments))
 	for _, a := range rt.Assignments {
 		keys = append(keys, a.SeriesKey)
@@ -103,6 +108,20 @@ func BenchmarkGraphAPI24Series(b *testing.B) {
 // 1000-target pages (halved request count with the same per-request fields).
 func BenchmarkGraphAPI48Series(b *testing.B) {
 	s, path := benchmarkGraphServer(b, 48)
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// BenchmarkGraphAPIOverlay48Series measures the overview/compare request
+// shape: 48 series, compact overlay points, smoke and uptime omitted.
+func BenchmarkGraphAPIOverlay48Series(b *testing.B) {
+	s, path := benchmarkGraphServer(b, 48)
+	path += "&compact=1&fields=overlay"
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
 		rec := doRequest(s, http.MethodGet, path, nil, "", "", false)

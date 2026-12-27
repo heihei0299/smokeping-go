@@ -219,6 +219,7 @@ func (b *Builder) buildTargetView(rt *contract.Snapshot, target model.TargetSpec
 	tv := TargetView{
 		ID: target.ID, Title: target.Title, Group: target.Group,
 		Host: target.Host, AgentID: target.Agent,
+		Series: make([]SeriesView, 0, len(target.Probes)),
 	}
 	for _, pn := range target.Probes {
 		probe, ok := rt.Probes[pn]

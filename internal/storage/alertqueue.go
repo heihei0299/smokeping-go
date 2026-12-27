@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/model"
@@ -17,9 +18,7 @@ type PendingAlertRound = model.PendingAlertRound
 // GetAlertWatermark returns the newest scheduled_at (unix seconds) already
 // evaluated for a rule/series pair. It returns 0 when no round was evaluated.
 func (s *Store) GetAlertWatermark(ctx context.Context, rule, seriesKey string) (int64, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT last_scheduled_at FROM alert_watermark
-		WHERE rule_name=? AND series_key=?`, rule, seriesKey)
+	row := s.alerts.getWatermark.QueryRowContext(ctx, rule, seriesKey)
 	var at int64
 	err := row.Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -84,29 +83,19 @@ func (s *Store) PendingAlertRounds(ctx context.Context, now time.Time, limit int
 	if limit < 1 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.series_key, r.scheduled_at, r.received_at, r.sent, r.recv,
-			r.rtt_min_us, r.rtt_median_us, r.rtt_avg_us, r.rtt_max_us,
-			r.rtt_stddev_us, r.error, r.duration_ms, r.resolved, p.attempts,
-			p.generation
-		FROM alert_pending p
-		JOIN series s ON s.id=p.series_id
-		JOIN rounds r ON r.series_id=p.series_id AND r.scheduled_at=p.scheduled_at
-		WHERE p.next_attempt_at<=?
-		  AND p.scheduled_at=(
-			SELECT MIN(p2.scheduled_at) FROM alert_pending p2
-			JOIN rounds r2 ON r2.series_id=p2.series_id AND r2.scheduled_at=p2.scheduled_at
-			WHERE p2.series_id=p.series_id
-		  )
-		ORDER BY p.scheduled_at, p.series_id
-		LIMIT ?`, now.UTC().Unix(), limit)
+	rows, err := s.alerts.pendingRounds.QueryContext(ctx, now.UTC().Unix(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: query pending alert rounds: %w", err)
 	}
 	defer rows.Close()
 	var out []PendingAlertRound
 	for rows.Next() {
-		var pr PendingAlertRound
+		// Append before scanning so the row fields point into the output
+		// slice. Scanning into a loop-local PendingAlertRound forces that
+		// large struct onto the heap on every row because rows.Scan takes
+		// field addresses.
+		out = append(out, PendingAlertRound{})
+		pr := &out[len(out)-1]
 		var scheduled, received int64
 		if err := rows.Scan(&pr.Round.SeriesKey, &scheduled, &received,
 			&pr.Round.Sent, &pr.Round.Received, &pr.Round.RTTMinUS,
@@ -117,7 +106,6 @@ func (s *Store) PendingAlertRounds(ctx context.Context, now time.Time, limit int
 		}
 		pr.Round.ScheduledAt = time.Unix(scheduled, 0).UTC()
 		pr.Round.ReceivedAt = time.Unix(received, 0).UTC()
-		out = append(out, pr)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("storage: iterate pending alert rounds: %w", err)
@@ -170,11 +158,12 @@ func (s *Store) CompleteAlertRound(ctx context.Context, seriesKey string, schedu
 // lookup distinguishes a row superseded by a newer enqueue from one already
 // removed by maintenance or cleanup.
 func (s *Store) CompleteAlertRoundOutcome(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64) (AlertRoundOutcome, error) {
+	ref, ok := s.lookupSeriesRef(seriesKey)
+	if !ok {
+		return AlertRoundMissing, nil
+	}
 	at := scheduledAt.UTC().Unix()
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM alert_pending
-		WHERE series_id=(SELECT id FROM series WHERE series_key=?)
-		  AND scheduled_at=? AND generation=?`, seriesKey, at, generation)
+	res, err := s.alerts.completeDelete.ExecContext(ctx, ref.id, at, generation)
 	if err != nil {
 		return AlertRoundMissing, fmt.Errorf("storage: complete alert round: %w", err)
 	}
@@ -186,10 +175,7 @@ func (s *Store) CompleteAlertRoundOutcome(ctx context.Context, seriesKey string,
 		return AlertRoundCompleted, nil
 	}
 	var exists int
-	err = s.db.QueryRowContext(ctx, `
-		SELECT 1 FROM alert_pending p
-		JOIN series s ON s.id=p.series_id
-		WHERE s.series_key=? AND p.scheduled_at=?`, seriesKey, at).Scan(&exists)
+	err = s.alerts.completeExists.QueryRowContext(ctx, ref.id, at).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AlertRoundMissing, nil
 	}
@@ -197,6 +183,173 @@ func (s *Store) CompleteAlertRoundOutcome(ctx context.Context, seriesKey string,
 		return AlertRoundMissing, fmt.Errorf("storage: classify incomplete alert round: %w", err)
 	}
 	return AlertRoundSuperseded, nil
+}
+
+// CompleteAlertRoundsOutcome removes a batch of queued rounds in one
+// transaction and classifies each miss exactly like
+// CompleteAlertRoundOutcome. Drain batches can therefore pay one commit per
+// pending batch instead of one autocommit delete per series, while any error
+// rolls the whole batch back and leaves the queue for the next drain pass.
+func (s *Store) CompleteAlertRoundsOutcome(ctx context.Context, rounds []model.PendingAlertRef) ([]AlertRoundOutcome, error) {
+	if len(rounds) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("storage: begin alert round completions: %w", err)
+	}
+	defer tx.Rollback()
+	outcomes := make([]AlertRoundOutcome, len(rounds))
+	type completionTarget struct {
+		index      int
+		seriesID   int64
+		at         int64
+		generation int64
+	}
+	targets := make([]completionTarget, 0, len(rounds))
+	for i, pr := range rounds {
+		ref, ok := s.lookupSeriesRef(pr.SeriesKey)
+		if !ok {
+			outcomes[i] = AlertRoundMissing
+			continue
+		}
+		targets = append(targets, completionTarget{
+			index: i, seriesID: ref.id,
+			at: pr.ScheduledAt.UTC().Unix(), generation: pr.Generation,
+		})
+	}
+	var del, exists *sql.Stmt
+	defer func() {
+		if del != nil {
+			del.Close()
+		}
+		if exists != nil {
+			exists.Close()
+		}
+	}()
+	classify := func(t completionTarget) (AlertRoundOutcome, error) {
+		if exists == nil {
+			var err error
+			exists, err = tx.PrepareContext(ctx, alertRoundCompleteExistsSQL)
+			if err != nil {
+				return AlertRoundMissing, fmt.Errorf("storage: prepare alert round completion lookup: %w", err)
+			}
+		}
+		var found int
+		err := exists.QueryRowContext(ctx, t.seriesID, t.at).Scan(&found)
+		if errors.Is(err, sql.ErrNoRows) {
+			return AlertRoundMissing, nil
+		}
+		if err != nil {
+			return AlertRoundMissing, fmt.Errorf("storage: classify incomplete alert round: %w", err)
+		}
+		return AlertRoundSuperseded, nil
+	}
+	completeOne := func(t completionTarget) error {
+		if del == nil {
+			var err error
+			del, err = tx.PrepareContext(ctx, alertRoundCompleteDeleteSQL)
+			if err != nil {
+				return fmt.Errorf("storage: prepare alert round completion delete: %w", err)
+			}
+		}
+		res, err := del.ExecContext(ctx, t.seriesID, t.at, t.generation)
+		if err != nil {
+			return fmt.Errorf("storage: complete alert round: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("storage: complete alert round result: %w", err)
+		}
+		if n > 0 {
+			outcomes[t.index] = AlertRoundCompleted
+			return nil
+		}
+		outcome, err := classify(t)
+		if err != nil {
+			return err
+		}
+		outcomes[t.index] = outcome
+		return nil
+	}
+	// Scheduler batches normally carry one timestamp and one generation for
+	// many series. In that case a single DELETE ... RETURNING removes the
+	// whole group and tells us exactly which queue rows matched; only misses
+	// need the per-row missing/superseded classification.
+	if len(targets) >= 2 {
+		sameKey := true
+		idToPos := make(map[int64]int, len(targets))
+		for pos, t := range targets {
+			if t.at != targets[0].at || t.generation != targets[0].generation {
+				sameKey = false
+				break
+			}
+			if _, dup := idToPos[t.seriesID]; dup {
+				sameKey = false
+				break
+			}
+			idToPos[t.seriesID] = pos
+		}
+		if sameKey {
+			query := `DELETE FROM alert_pending WHERE series_id IN (` +
+				strings.TrimSuffix(strings.Repeat("?,", len(targets)), ",") +
+				`) AND scheduled_at=? AND generation=? RETURNING series_id`
+			args := make([]any, 0, len(targets)+2)
+			for _, t := range targets {
+				args = append(args, t.seriesID)
+			}
+			args = append(args, targets[0].at, targets[0].generation)
+			rows, err := tx.QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, fmt.Errorf("storage: complete alert round batch: %w", err)
+			}
+			deleted := make([]bool, len(targets))
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("storage: scan completed alert round: %w", err)
+				}
+				if pos, ok := idToPos[id]; ok {
+					deleted[pos] = true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("storage: iterate completed alert rounds: %w", err)
+			}
+			if err := rows.Close(); err != nil {
+				return nil, fmt.Errorf("storage: close completed alert rounds: %w", err)
+			}
+			for pos, t := range targets {
+				if deleted[pos] {
+					outcomes[t.index] = AlertRoundCompleted
+					continue
+				}
+				outcome, err := classify(t)
+				if err != nil {
+					return nil, err
+				}
+				outcomes[t.index] = outcome
+			}
+		} else {
+			for _, t := range targets {
+				if err := completeOne(t); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else {
+		for _, t := range targets {
+			if err := completeOne(t); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("storage: commit alert round completions: %w", err)
+	}
+	return outcomes, nil
 }
 
 // DeferAlertRound reschedules a failed evaluation with retry metadata. The
@@ -211,11 +364,12 @@ func (s *Store) DeferAlertRound(ctx context.Context, seriesKey string, scheduled
 	if attempts < 1 {
 		attempts = 1
 	}
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE alert_pending SET attempts=?, next_attempt_at=?, last_error=?
-		WHERE series_id=(SELECT id FROM series WHERE series_key=?)
-		  AND scheduled_at=? AND generation=?`,
-		attempts, next.UTC().Unix(), errMsg, seriesKey, scheduledAt.UTC().Unix(), generation)
+	ref, ok := s.lookupSeriesRef(seriesKey)
+	if !ok {
+		return false, nil
+	}
+	res, err := s.alerts.deferRound.ExecContext(ctx,
+		attempts, next.UTC().Unix(), errMsg, ref.id, scheduledAt.UTC().Unix(), generation)
 	if err != nil {
 		return false, fmt.Errorf("storage: defer alert round: %w", err)
 	}

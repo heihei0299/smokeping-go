@@ -102,6 +102,9 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 			return fmt.Errorf("storage: cleanup series result: %w", err)
 		}
 		if st.SeriesDeleted > 0 {
+			// Dropped series take their address changes with them. Clear the
+			// cache so it cannot retain entries for deleted series IDs.
+			s.addrLatest = nil
 			if _, err := tx.ExecContext(ctx, `
 				DELETE FROM alert_state WHERE series_key NOT IN (SELECT series_key FROM series)`); err != nil {
 				return fmt.Errorf("storage: cleanup alert state: %w", err)
@@ -420,19 +423,21 @@ func (s *Store) deleteExpiredAddressChanges(ctx context.Context, cutoff int64) e
 }
 
 func (s *Store) reloadCache(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, series_key, agent_id FROM series`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, series_key, target_id, probe_name, agent_id, host, probe_type,
+			port, mode, family, target_title, group_name, created_at, retired_at
+		FROM series`)
 	if err != nil {
 		return fmt.Errorf("storage: reload series cache: %w", err)
 	}
 	defer rows.Close()
 	cache := make(map[string]seriesRef)
 	for rows.Next() {
-		var id int64
-		var key, agent string
-		if err := rows.Scan(&id, &key, &agent); err != nil {
+		meta, err := scanSeries(rows.Scan)
+		if err != nil {
 			return fmt.Errorf("storage: reload series cache: %w", err)
 		}
-		cache[key] = seriesRef{id: id, agentID: agent}
+		cache[meta.Key] = seriesRef{id: meta.ID, agentID: meta.AgentID, meta: &meta}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("storage: reload series cache: %w", err)

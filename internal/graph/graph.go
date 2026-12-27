@@ -214,7 +214,6 @@ func ParseRange(fromRaw, toRaw, rangeName string, now time.Time) (time.Time, tim
 func ComputeStats(points []model.Point) Stats {
 	var mdSum, lsSum, sdSum float64
 	var mdN, lsN, sdN, samples int
-	medians := make([]float64, 0, len(points))
 	for _, p := range points {
 		if !p.HasData {
 			continue
@@ -223,7 +222,6 @@ func ComputeStats(points []model.Point) Stats {
 		if p.RTTMedian != nil {
 			mdSum += *p.RTTMedian
 			mdN++
-			medians = append(medians, *p.RTTMedian)
 		}
 		if p.LossPct != nil {
 			lsSum += *p.LossPct
@@ -236,28 +234,45 @@ func ComputeStats(points []model.Point) Stats {
 	}
 	var st Stats
 	st.Samples = samples
+	// The optional statistics all point into this one backing array so the
+	// returned Stats needs a single allocation instead of one per value.
+	var values [5]float64
+	next := 0
 	if mdN > 0 {
 		v := mdSum / float64(mdN)
-		st.AvMdMS = &v
+		values[next] = v
+		st.AvMdMS = &values[next]
+		next++
+		// Re-walk the existing point slice for the second pass instead of
+		// allocating a temporary []float64 of medians.
 		var sq float64
-		for _, m := range medians {
-			d := m - v
-			sq += d * d
+		for i := range points {
+			if points[i].HasData && points[i].RTTMedian != nil {
+				d := *points[i].RTTMedian - v
+				sq += d * d
+			}
 		}
 		sd := math.Sqrt(sq / float64(mdN))
-		st.MedianSdMS = &sd
+		values[next] = sd
+		st.MedianSdMS = &values[next]
+		next++
 	}
 	if lsN > 0 {
 		v := lsSum / float64(lsN)
-		st.AvLsPct = &v
+		values[next] = v
+		st.AvLsPct = &values[next]
+		next++
 	}
 	if sdN > 0 {
 		v := sdSum / float64(sdN)
-		st.AvSdMS = &v
+		values[next] = v
+		st.AvSdMS = &values[next]
+		next++
 	}
 	if st.AvMdMS != nil && st.AvSdMS != nil && *st.AvSdMS > 0 {
 		v := *st.AvMdMS / *st.AvSdMS
-		st.AmAs = &v
+		values[next] = v
+		st.AmAs = &values[next]
 	}
 	return st
 }

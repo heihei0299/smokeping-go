@@ -5,7 +5,7 @@ package api
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -37,6 +37,10 @@ type Deps struct {
 type API struct {
 	deps  Deps
 	views *views.Builder
+	// graphScratch keeps point/value backing arrays for graph responses.
+	// One graph request can hold up to maxGraphSeries results until its JSON
+	// is written, so the pool capacity matches that bound.
+	graphScratch chan *model.PointScratch
 }
 
 // New builds the API handlers.
@@ -44,7 +48,11 @@ func New(deps Deps) *API {
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
-	return &API{deps: deps, views: views.New(deps.Store)}
+	return &API{
+		deps:         deps,
+		views:        views.New(deps.Store),
+		graphScratch: make(chan *model.PointScratch, maxGraphSeries),
+	}
 }
 
 func (a *API) runtime(w http.ResponseWriter) (*contract.Snapshot, bool) {
@@ -282,9 +290,16 @@ func findProbeInfo(rt *contract.Snapshot, key string) probeInfo {
 
 // probeInfos builds the first-assignment probe metadata per series key.
 func probeInfos(rt *contract.Snapshot, keys []string) map[string]probeInfo {
+	wanted := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		wanted[key] = struct{}{}
+	}
 	probes := make(map[string]probeInfo, len(keys))
 	for i := range rt.Assignments {
 		assign := &rt.Assignments[i]
+		if _, ok := wanted[assign.SeriesKey]; !ok {
+			continue
+		}
 		if _, ok := probes[assign.SeriesKey]; ok {
 			continue
 		}
@@ -472,56 +487,15 @@ type overlayGraphSeries struct {
 	Stats           graph.Stats      `json:"stats"`
 }
 
-func (s graphSeries) MarshalJSON() ([]byte, error) {
-	if s.overlay {
-		points := make([]overlayPoint, len(s.Points))
-		for i, p := range s.Points {
-			points[i] = overlayPoint{
-				Time:      p.Time,
-				HasData:   p.HasData,
-				RTTMedian: p.RTTMedian,
-				RTTStddev: p.RTTStddev,
-			}
-		}
-		return json.Marshal(overlayGraphSeries{
-			SeriesKey:       s.SeriesKey,
-			Meta:            s.Meta,
-			Points:          points,
-			ProbeDesc:       s.ProbeDesc,
-			Samples:         s.Samples,
-			IntervalSeconds: s.IntervalSeconds,
-			Stats:           s.Stats,
-		})
+// MarshalJSONTo keeps graphSeries json-encodable for callers outside the graph
+// handler. The handler itself uses writeGraphJSON to stream the same encoding
+// without retaining a full response body.
+func (s graphSeries) MarshalJSONTo(enc *jsontext.Encoder) error {
+	buf, err := appendGraphSeriesJSON(make([]byte, 0, 256), s)
+	if err != nil {
+		return err
 	}
-	if !s.compact {
-		type plain graphSeries
-		return json.Marshal(plain(s))
-	}
-	points := make([]compactPoint, len(s.Points))
-	for i, p := range s.Points {
-		points[i] = compactPoint{
-			Time:       p.Time,
-			HasData:    p.HasData,
-			RTTMedian:  p.RTTMedian,
-			RTTAvg:     p.RTTAvg,
-			RTTMin:     p.RTTMin,
-			RTTMax:     p.RTTMax,
-			RTTStddev:  p.RTTStddev,
-			LossPct:    p.LossPct,
-			RoundCount: p.RoundCount,
-			SmokeUS:    p.SmokeUS,
-			UptimeS:    p.UptimeS,
-		}
-	}
-	return json.Marshal(compactGraphSeries{
-		SeriesKey:       s.SeriesKey,
-		Meta:            s.Meta,
-		Points:          points,
-		ProbeDesc:       s.ProbeDesc,
-		Samples:         s.Samples,
-		IntervalSeconds: s.IntervalSeconds,
-		Stats:           s.Stats,
-	})
+	return enc.WriteValue(buf)
 }
 
 // maxGraphSeries bounds one /api/v1/graph request. Large overview requests
@@ -567,19 +541,18 @@ func (a *API) Graph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	overlay := fields == "overlay"
-	pointOpts := model.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
+	pointOpts := model.PointQueryOptions{
+		OmitSmoke:   omitSmoke,
+		OmitUptime:  omitUptime,
+		OverlayOnly: overlay,
+	}
 	results := a.queryGraphPoints(r.Context(), metas, keys, from, to, step, pointOpts)
-	out, ok := a.buildGraphSeries(w, keys, metas, probes, results, omitSmoke, compact, overlay)
+	defer a.releaseGraphResults(results)
+	out, ok := a.buildGraphSeries(w, keys, metas, probes, results, omitSmoke || overlay, compact, overlay)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"from":         from,
-		"to":           to,
-		"step_seconds": int64(step / time.Second),
-		"unit":         "ms",
-		"series":       out,
-	})
+	writeGraphJSON(w, from, to, step, out)
 }
 
 func parseGraphKeys(w http.ResponseWriter, q url.Values) ([]string, bool) {
@@ -629,15 +602,61 @@ type graphQueryResult struct {
 	points        []model.Point
 	totalSent     int64
 	totalReceived int64
+	scratch       *model.PointScratch
 	err           error
+}
+
+// bufferedPointQueryStore is implemented by stores that can reuse caller
+// buffers. Graph requests release those buffers after writing the response.
+type bufferedPointQueryStore interface {
+	QueryPointsForSeriesBuffered(ctx context.Context, meta model.SeriesMeta,
+		from, to time.Time, step time.Duration, opts model.PointQueryOptions,
+		scratch *model.PointScratch) (model.PointResult, error)
+}
+
+func (a *API) acquireGraphScratch() *model.PointScratch {
+	select {
+	case scratch := <-a.graphScratch:
+		return scratch
+	default:
+		return &model.PointScratch{}
+	}
+}
+
+func (a *API) releaseGraphScratch(scratch *model.PointScratch) {
+	if scratch == nil {
+		return
+	}
+	// Drop pointers from the previous response before pooling; otherwise a
+	// low-frequency pool can retain smoke slices and other per-result memory
+	// until the buffer is reused.
+	clear(scratch.Points)
+	scratch.Points = scratch.Points[:0]
+	scratch.Values = scratch.Values[:0]
+	select {
+	case a.graphScratch <- scratch:
+	default:
+	}
+}
+
+func (a *API) releaseGraphResults(results []graphQueryResult) {
+	for i := range results {
+		if results[i].scratch != nil {
+			a.releaseGraphScratch(results[i].scratch)
+			results[i].scratch = nil
+		}
+	}
 }
 
 func (a *API) queryGraphPoints(ctx context.Context, metas map[string]model.SeriesMeta, keys []string,
 	from, to time.Time, step time.Duration, pointOpts model.PointQueryOptions) []graphQueryResult {
 	results := make([]graphQueryResult, len(keys))
+	buffered, _ := a.deps.Store.(bufferedPointQueryStore)
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 4 {
-		workers = 4
+	// The store opens at most eight connections; more workers would only
+	// queue for a connection instead of making progress.
+	if workers > 8 {
+		workers = 8
 	}
 	if workers < 1 {
 		workers = 1
@@ -653,12 +672,22 @@ func (a *API) queryGraphPoints(ctx context.Context, metas map[string]model.Serie
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			res, err := a.deps.Store.QueryPointsForSeries(
-				ctx, metas[keys[i]], from, to, step, pointOpts)
+			var res model.PointResult
+			var err error
+			var scratch *model.PointScratch
+			if buffered != nil {
+				scratch = a.acquireGraphScratch()
+				res, err = buffered.QueryPointsForSeriesBuffered(
+					ctx, metas[keys[i]], from, to, step, pointOpts, scratch)
+			} else {
+				res, err = a.deps.Store.QueryPointsForSeries(
+					ctx, metas[keys[i]], from, to, step, pointOpts)
+			}
 			results[i] = graphQueryResult{
 				points:        res.Points,
 				totalSent:     res.TotalSent,
 				totalReceived: res.TotalReceived,
+				scratch:       scratch,
 				err:           err,
 			}
 		}(i)

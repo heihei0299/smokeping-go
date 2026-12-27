@@ -337,6 +337,65 @@ func TestConcurrentIngestWritesOneAddressTransition(t *testing.T) {
 	}
 }
 
+func TestAddressChangesCacheTracksCommittedTransitions(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	ingest := func(at time.Time, addr string) {
+		t.Helper()
+		r := roundAt(a, at, 2, 2, 1000, 1000, 1000, 1000, 0)
+		r.Resolved = addr
+		if _, err := s.IngestRounds(ctx, []model.Round{r}); err != nil {
+			t.Fatalf("ingest %s at %s: %v", addr, at, err)
+		}
+	}
+	// Each ingest is its own transaction so the in-memory latest-address
+	// cache is exercised: repeated addresses must not add rows, and a changed
+	// address must update the cache before the next comparison.
+	ingest(base, "192.0.2.1")
+	ingest(base.Add(time.Minute), "192.0.2.1")
+	ingest(base.Add(2*time.Minute), "192.0.2.2")
+	ingest(base.Add(3*time.Minute), "192.0.2.2")
+	ingest(base.Add(4*time.Minute), "192.0.2.1")
+	// A late round older than the latest change must not fabricate a
+	// transition, even through the cache.
+	ingest(base.Add(time.Minute+30*time.Second), "192.0.2.3")
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT changed_at, addr FROM address_changes
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?)
+		ORDER BY changed_at`, a.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	wantAt := []int64{base.Unix(), base.Add(2 * time.Minute).Unix(), base.Add(4 * time.Minute).Unix()}
+	wantAddr := []string{"192.0.2.1", "192.0.2.2", "192.0.2.1"}
+	i := 0
+	for rows.Next() {
+		var at int64
+		var addr string
+		if err := rows.Scan(&at, &addr); err != nil {
+			t.Fatal(err)
+		}
+		if i >= len(wantAt) || at != wantAt[i] || addr != wantAddr[i] {
+			t.Fatalf("address_changes[%d] = (%d,%q), want (%d,%q)", i, at, addr, wantAt[min(i, len(wantAt)-1)], wantAddr[min(i, len(wantAddr)-1)])
+		}
+		i++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if i != len(wantAt) {
+		t.Fatalf("address_changes rows = %d, want %d", i, len(wantAt))
+	}
+}
+
 func TestOpenMigratesV4ToV5(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -957,6 +1016,75 @@ func TestQueryOptionsOmitSmokeAndUptime(t *testing.T) {
 	check("rollup", base, base.Add(5*time.Minute), 5*time.Minute)
 }
 
+func TestOverlayOnlyQueryKeepsMedianStddevAndTotals(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	r1 := roundWithPings(a, base, 3, 2, []uint32{1000, 2000})
+	r1.Resolved = "192.0.2.1"
+	r2 := roundWithPings(a, base.Add(time.Minute), 3, 3, []uint32{2000, 3000, 4000})
+	r2.Resolved = "192.0.2.1"
+	r3 := roundWithPings(a, base.Add(5*time.Minute), 3, 1, []uint32{5000})
+	r3.Resolved = "192.0.2.2"
+	if _, err := s.IngestRounds(ctx, []model.Round{r1, r2, r3}); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := s.LookupSeries(ctx, a.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(label string, from, to time.Time, step time.Duration) {
+		t.Helper()
+		full, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{})
+		if err != nil {
+			t.Fatalf("%s full: %v", label, err)
+		}
+		overlay, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{OverlayOnly: true})
+		if err != nil {
+			t.Fatalf("%s overlay: %v", label, err)
+		}
+		if len(overlay.Points) != len(full.Points) {
+			t.Fatalf("%s overlay points = %d, want %d", label, len(overlay.Points), len(full.Points))
+		}
+		if overlay.TotalSent != full.TotalSent || overlay.TotalReceived != full.TotalReceived {
+			t.Fatalf("%s overlay totals = %d/%d, want %d/%d", label,
+				overlay.TotalSent, overlay.TotalReceived, full.TotalSent, full.TotalReceived)
+		}
+		for i := range full.Points {
+			fp, op := full.Points[i], overlay.Points[i]
+			if op.Time != fp.Time || op.HasData != fp.HasData {
+				t.Fatalf("%s point %d identity = %d/%v, want %d/%v", label, i,
+					op.Time, op.HasData, fp.Time, fp.HasData)
+			}
+			if !sameFloatPtr(op.LossPct, fp.LossPct) ||
+				!sameFloatPtr(op.RTTMedian, fp.RTTMedian) ||
+				!sameFloatPtr(op.RTTStddev, fp.RTTStddev) {
+				t.Fatalf("%s point %d trade-off metrics differ: overlay=%+v full=%+v", label, i, op, fp)
+			}
+			if op.RTTAvg != nil || op.RTTMin != nil || op.RTTMax != nil ||
+				op.SmokeUS != nil || op.UptimeS != nil {
+				t.Fatalf("%s point %d overlay kept detail fields: %+v", label, i, op)
+			}
+		}
+	}
+	check("raw", base, base.Add(5*time.Minute), time.Minute)
+
+	s.SetClock(func() time.Time { return base.Add(3 * time.Hour) })
+	check("rollup", base, base.Add(10*time.Minute), 5*time.Minute)
+}
+
+func sameFloatPtr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
 func TestIngestRepairsMissingRollupRowFromAllRetainedRounds(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -1008,4 +1136,90 @@ func TestIngestRepairsMissingRollupRowFromAllRetainedRounds(t *testing.T) {
 	if len(res.Points) != 1 || res.Points[0].SmokeUS == nil {
 		t.Fatalf("repaired rollup smoke missing: %+v", res.Points)
 	}
+}
+
+func TestOverlayQueryHourlySegmentsMatchFullAggregation(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "192.0.2.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	rounds := make([]model.Round, 0, 48)
+	for i := 0; i < 48; i++ {
+		at := base.Add(time.Duration(i) * 5 * time.Minute)
+		sent, recv := 3, 3
+		if i%5 == 0 {
+			recv = 2
+		}
+		if i%11 == 0 {
+			recv = 0
+		}
+		rounds = append(rounds, roundAt(a, at, sent, recv,
+			float64(1000+i*10), float64(1300+i*10), float64(1400+i*10),
+			float64(1800+i*10), float64(100+i*3)))
+	}
+	if _, err := s.IngestRounds(ctx, rounds); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := s.LookupSeries(ctx, a.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return base.Add(4 * time.Hour) })
+
+	check := func(label string, from, to time.Time, step time.Duration) {
+		t.Helper()
+		full, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{})
+		if err != nil {
+			t.Fatalf("%s full: %v", label, err)
+		}
+		overlay, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{OverlayOnly: true})
+		if err != nil {
+			t.Fatalf("%s overlay: %v", label, err)
+		}
+		lean, err := s.QueryPointsForSeries(ctx, meta, from, to, step, PointQueryOptions{OmitSmoke: true, OmitUptime: true})
+		if err != nil {
+			t.Fatalf("%s lean: %v", label, err)
+		}
+		if len(overlay.Points) != len(full.Points) || len(lean.Points) != len(full.Points) {
+			t.Fatalf("%s points overlay=%d lean=%d full=%d", label, len(overlay.Points), len(lean.Points), len(full.Points))
+		}
+		if overlay.TotalSent != full.TotalSent || overlay.TotalReceived != full.TotalReceived ||
+			lean.TotalSent != full.TotalSent || lean.TotalReceived != full.TotalReceived {
+			t.Fatalf("%s totals mismatch: full=%d/%d overlay=%d/%d lean=%d/%d", label,
+				full.TotalSent, full.TotalReceived, overlay.TotalSent, overlay.TotalReceived,
+				lean.TotalSent, lean.TotalReceived)
+		}
+		for i := range full.Points {
+			fp, op, lp := full.Points[i], overlay.Points[i], lean.Points[i]
+			if op.Time != fp.Time || op.HasData != fp.HasData || lp.Time != fp.Time || lp.HasData != fp.HasData {
+				t.Fatalf("%s point %d identity: full=%+v overlay=%+v lean=%+v", label, i, fp, op, lp)
+			}
+			if !sameFloatPtr(op.LossPct, fp.LossPct) || !sameFloatPtr(op.RTTMedian, fp.RTTMedian) ||
+				!sameFloatPtr(op.RTTStddev, fp.RTTStddev) {
+				t.Fatalf("%s point %d overlay metrics differ: overlay=%+v full=%+v", label, i, op, fp)
+			}
+			if !sameFloatPtr(lp.LossPct, fp.LossPct) || !sameFloatPtr(lp.RTTMedian, fp.RTTMedian) ||
+				!sameFloatPtr(lp.RTTStddev, fp.RTTStddev) || !sameFloatPtr(lp.RTTAvg, fp.RTTAvg) ||
+				!sameFloatPtr(lp.RTTMin, fp.RTTMin) || !sameFloatPtr(lp.RTTMax, fp.RTTMax) {
+				t.Fatalf("%s point %d lean metrics differ: lean=%+v full=%+v", label, i, lp, fp)
+			}
+			if op.RTTAvg != nil || op.RTTMin != nil || op.RTTMax != nil || op.SmokeUS != nil || op.UptimeS != nil {
+				t.Fatalf("%s point %d overlay kept detail fields: %+v", label, i, op)
+			}
+			if lp.SmokeUS != nil || lp.UptimeS != nil {
+				t.Fatalf("%s point %d lean kept omitted fields: %+v", label, i, lp)
+			}
+		}
+	}
+	// Interior hours come from the 1 hour rollup while the leading and
+	// trailing partial hours stay on the 5 minute source.
+	check("5m edges", base.Add(7*time.Minute+13*time.Second), base.Add(2*time.Hour+13*time.Minute), time.Hour)
+	// The same split when the partial leading hour comes from raw rounds.
+	check("raw leading", base.Add(2*time.Hour+7*time.Minute), base.Add(4*time.Hour), time.Hour)
+	// Fully aligned windows use only the hourly rollups.
+	check("aligned", base.Add(time.Hour), base.Add(3*time.Hour), time.Hour)
 }

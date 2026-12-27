@@ -19,6 +19,27 @@ type QueueStore interface {
 	DeferAlertRound(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64, attempts int, next time.Time, errMsg string) (bool, error)
 }
 
+// BatchQueueStore is an optional QueueStore extension. When a store implements
+// it, Drain removes all completed rows from one pending batch in a single
+// transaction instead of paying an autocommit write for every round.
+type BatchQueueStore interface {
+	CompleteAlertRoundsOutcome(ctx context.Context, refs []model.PendingAlertRef) ([]storage.AlertRoundOutcome, error)
+}
+
+// BatchSeriesLookupStore is an optional QueueStore extension for resolving
+// every series in a pending batch with one call instead of one lookup per
+// round.
+type BatchSeriesLookupStore interface {
+	LookupSeriesMany(ctx context.Context, keys []string) (map[string]model.SeriesMeta, error)
+}
+
+// OrderedBatchSeriesLookupStore is a cache-backed variant of
+// BatchSeriesLookupStore. It returns metadata aligned with the input keys so
+// the worker can avoid building and probing a map for every drain batch.
+type OrderedBatchSeriesLookupStore interface {
+	LookupSeriesOrdered(ctx context.Context, keys []string) []*model.SeriesMeta
+}
+
 // Evaluator evaluates an alert rule configuration against one round.
 type Evaluator interface {
 	Evaluate(ctx context.Context, cfg Config, meta model.SeriesMeta, round model.Round) error
@@ -73,6 +94,12 @@ func (w *Worker) Drain(ctx context.Context) {
 		if len(pending) == 0 {
 			return
 		}
+		if batchStore, ok := w.store.(BatchQueueStore); ok {
+			if !w.drainBatch(ctx, cfg, batchStore, pending) {
+				return
+			}
+			continue
+		}
 		for _, pr := range pending {
 			if ctx.Err() != nil {
 				return
@@ -89,6 +116,105 @@ func (w *Worker) Drain(ctx context.Context) {
 	}
 }
 
+// drainBatch evaluates one pending batch while collecting its completion rows.
+// The pending query returns at most one round per series, so delaying the
+// conditional deletes until the batch is evaluated does not let a later round
+// of the same series overtake its barrier. Non-cancellation early stops flush
+// already-evaluated completions; a canceled drain leaves them queued for the
+// next idempotent pass.
+func (w *Worker) drainBatch(ctx context.Context, cfg Config, store BatchQueueStore, pending []model.PendingAlertRound) bool {
+	var metas map[string]model.SeriesMeta
+	var orderedMetas []*model.SeriesMeta
+	if lookuper, ok := w.store.(OrderedBatchSeriesLookupStore); ok {
+		keys := make([]string, len(pending))
+		for i := range pending {
+			keys[i] = pending[i].Round.SeriesKey
+		}
+		orderedMetas = lookuper.LookupSeriesOrdered(ctx, keys)
+	} else if lookuper, ok := w.store.(BatchSeriesLookupStore); ok {
+		keys := make([]string, len(pending))
+		for i := range pending {
+			keys[i] = pending[i].Round.SeriesKey
+		}
+		var err error
+		metas, err = lookuper.LookupSeriesMany(ctx, keys)
+		if err != nil {
+			w.logger.Error("lookup pending alert series", "err", err)
+			return false
+		}
+	}
+	completed := make([]model.PendingAlertRef, 0, len(pending))
+	flush := func() bool {
+		if len(completed) == 0 {
+			return true
+		}
+		outcomes, err := store.CompleteAlertRoundsOutcome(ctx, completed)
+		if err != nil {
+			w.logger.Error("complete alert evaluations", "err", err)
+			return false
+		}
+		if len(outcomes) != len(completed) {
+			w.logger.Error("complete alert evaluations", "completed", len(completed), "outcomes", len(outcomes))
+			return false
+		}
+		for i, ref := range completed {
+			w.logRoundCompletion(ref, outcomes[i])
+		}
+		completed = completed[:0]
+		return true
+	}
+	for i, pr := range pending {
+		if ctx.Err() != nil {
+			return false
+		}
+		var meta model.SeriesMeta
+		if orderedMetas != nil {
+			if i >= len(orderedMetas) || orderedMetas[i] == nil {
+				completed = append(completed, pr.Ref())
+				continue
+			}
+			meta = *orderedMetas[i]
+		} else if metas != nil {
+			var found bool
+			meta, found = metas[pr.Round.SeriesKey]
+			if !found {
+				completed = append(completed, pr.Ref())
+				continue
+			}
+		} else {
+			var err error
+			meta, err = w.store.LookupSeries(ctx, pr.Round.SeriesKey)
+			if err != nil {
+				if errors.Is(err, storage.ErrSeriesNotFound) {
+					completed = append(completed, pr.Ref())
+					continue
+				}
+				w.logger.Error("lookup pending alert series", "series", pr.Round.SeriesKey, "err", err)
+				_ = flush()
+				return false
+			}
+		}
+		if !meta.RetiredAt.IsZero() {
+			completed = append(completed, pr.Ref())
+			continue
+		}
+		if err := w.evaluator.Evaluate(WithQueuedEvaluation(ctx), cfg, meta, pr.Round); err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			if !flush() {
+				return false
+			}
+			if !w.deferPending(ctx, pr, err) {
+				return false
+			}
+			continue
+		}
+		completed = append(completed, pr.Ref())
+	}
+	return flush()
+}
+
 // EvaluatePending evaluates and dequeues one round. It reports false only when
 // the queue could not be advanced, so the caller should stop.
 func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr model.PendingAlertRound) bool {
@@ -100,7 +226,7 @@ func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr model.Pendi
 				w.logger.Error("drop alert evaluation for removed series", "series", pr.Round.SeriesKey, "err", derr)
 				return false
 			}
-			w.logRoundCompletion(pr, outcome)
+			w.logRoundCompletion(pr.Ref(), outcome)
 			return true
 		}
 		w.logger.Error("lookup pending alert series", "series", pr.Round.SeriesKey, "err", err)
@@ -114,7 +240,7 @@ func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr model.Pendi
 			w.logger.Error("complete retired-series alert round", "series", pr.Round.SeriesKey, "err", derr)
 			return false
 		}
-		w.logRoundCompletion(pr, outcome)
+		w.logRoundCompletion(pr.Ref(), outcome)
 		return true
 	}
 	if err := w.evaluator.Evaluate(WithQueuedEvaluation(ctx), cfg, meta, pr.Round); err != nil {
@@ -134,23 +260,23 @@ func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr model.Pendi
 	// A non-completed outcome does not fail the pass: a superseded row stays
 	// queued for its newer generation, and a removed row was already handled
 	// by maintenance or cleanup.
-	w.logRoundCompletion(pr, outcome)
+	w.logRoundCompletion(pr.Ref(), outcome)
 	return true
 }
 
 // logRoundCompletion records why CompleteAlertRoundOutcome did not delete a
 // queue row, distinguishing a row already removed from one reset by a newer
 // duplicate enqueue.
-func (w *Worker) logRoundCompletion(pr model.PendingAlertRound, outcome storage.AlertRoundOutcome) {
+func (w *Worker) logRoundCompletion(ref model.PendingAlertRef, outcome storage.AlertRoundOutcome) {
 	switch outcome {
 	case storage.AlertRoundMissing:
 		w.logger.Info("alert evaluation completion skipped: pending row removed",
-			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
-			"generation", pr.Generation, "outcome", outcome.String())
+			"series", ref.SeriesKey, "scheduled_at", ref.ScheduledAt,
+			"generation", ref.Generation, "outcome", outcome.String())
 	case storage.AlertRoundSuperseded:
 		w.logger.Info("alert evaluation completion superseded by newer enqueue",
-			"series", pr.Round.SeriesKey, "scheduled_at", pr.Round.ScheduledAt,
-			"generation", pr.Generation, "outcome", outcome.String())
+			"series", ref.SeriesKey, "scheduled_at", ref.ScheduledAt,
+			"generation", ref.Generation, "outcome", outcome.String())
 	}
 }
 

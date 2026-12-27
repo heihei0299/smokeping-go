@@ -40,8 +40,13 @@ func (a *App) ingestRounds(ctx context.Context, rounds []model.Round, evaluateAl
 	a.runtime.ingestMu.Lock()
 	defer a.runtime.ingestMu.Unlock()
 	opts := storage.IngestOptions{}
+	queueAlerts := true
 	if rt := a.currentRuntime(); rt != nil {
 		opts.AlertFreshness = rt.Server.Freshness
+		// With no configured rules the durable evaluation queue cannot
+		// produce alerts, so skip admission and its retry bookkeeping.
+		opts.SkipAlertQueue = len(rt.Alerts) == 0
+		queueAlerts = !opts.SkipAlertQueue
 	}
 	res, err := a.store.IngestRoundsWithOptions(ctx, rounds, opts)
 	if err != nil {
@@ -50,7 +55,7 @@ func (a *App) ingestRounds(ctx context.Context, rounds []model.Round, evaluateAl
 	a.roundsInserted.Add(uint64(len(res.Inserted)))
 	a.roundsDuplicate.Add(uint64(res.Duplicates))
 	a.roundsRejected.Add(uint64(len(res.Rejected)))
-	if evaluateAlerts {
+	if evaluateAlerts && queueAlerts {
 		// Alert evaluation is driven by the durable pending queue written in
 		// the ingest transaction, not only by res.Inserted. Duplicates
 		// therefore still complete an evaluation that previously failed, and
@@ -58,7 +63,7 @@ func (a *App) ingestRounds(ctx context.Context, rounds []model.Round, evaluateAl
 		evalCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		a.processPendingAlerts(evalCtx)
 		cancel()
-	} else {
+	} else if queueAlerts {
 		a.wakeAlerts()
 	}
 	return res, nil

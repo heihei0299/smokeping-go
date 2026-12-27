@@ -64,3 +64,22 @@ type PendingAlertRound struct {
 	Attempts   int
 	Generation int64
 }
+
+// PendingAlertRef identifies a queued alert round for batch completion. Batch
+// completion only needs the series key, schedule time and generation; carrying
+// this small reference instead of a whole PendingAlertRound avoids copying the
+// full measurement payload for every evaluated round.
+type PendingAlertRef struct {
+	SeriesKey   string
+	ScheduledAt time.Time
+	Generation  int64
+}
+
+// Ref returns the completion reference for this queued round.
+func (p PendingAlertRound) Ref() PendingAlertRef {
+	return PendingAlertRef{
+		SeriesKey:   p.Round.SeriesKey,
+		ScheduledAt: p.Round.ScheduledAt,
+		Generation:  p.Generation,
+	}
+}

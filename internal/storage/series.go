@@ -46,6 +46,7 @@ func (s *Store) RegisterAssignments(ctx context.Context, assignments []model.Ass
 	}
 	defer tx.Rollback()
 	now := s.now().UTC().Unix()
+	retiredAt := time.Unix(now, 0).UTC()
 	if _, err := tx.ExecContext(ctx, `UPDATE series SET retired_at=? WHERE retired_at=0`, now); err != nil {
 		return fmt.Errorf("storage: retire series: %w", err)
 	}
@@ -64,6 +65,11 @@ func (s *Store) RegisterAssignments(ctx context.Context, assignments []model.Ass
 	defer stmt.Close()
 	newCache := make(map[string]seriesRef, len(s.cache)+len(ordered))
 	for k, v := range s.cache {
+		if v.meta != nil && v.meta.RetiredAt.IsZero() {
+			retired := *v.meta
+			retired.RetiredAt = retiredAt
+			v.meta = &retired
+		}
 		newCache[k] = v
 	}
 	for _, a := range ordered {
@@ -79,7 +85,26 @@ func (s *Store) RegisterAssignments(ctx context.Context, assignments []model.Ass
 		if err != nil {
 			return fmt.Errorf("storage: register series %q: %w", a.TargetID+"/"+a.ProbeName, err)
 		}
-		newCache[a.SeriesKey] = seriesRef{id: id, agentID: a.AgentID}
+		var meta *model.SeriesMeta
+		if old, ok := s.cache[a.SeriesKey]; ok {
+			// The upsert only refreshes title, group, and retirement state.
+			// Identity and probe fields keep the values stored on first
+			// registration, matching the row the database would return.
+			updated := *old.meta
+			updated.ID = id
+			updated.TargetTitle = a.TargetTitle
+			updated.Group = a.Group
+			updated.RetiredAt = time.Time{}
+			meta = &updated
+		} else {
+			meta = &model.SeriesMeta{
+				ID: id, Key: a.SeriesKey, TargetID: a.TargetID, ProbeName: a.ProbeName,
+				AgentID: a.AgentID, Host: a.Host, ProbeType: a.Probe.Type, Port: a.Probe.Port,
+				Mode: mode, Family: a.Probe.Family, TargetTitle: a.TargetTitle, Group: a.Group,
+				CreatedAt: retiredAt,
+			}
+		}
+		newCache[a.SeriesKey] = seriesRef{id: id, agentID: a.AgentID, meta: meta}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("storage: commit series registration: %w", err)
@@ -91,57 +116,63 @@ func (s *Store) RegisterAssignments(ctx context.Context, assignments []model.Ass
 // LookupSeries returns the metadata of any registered series, including
 // retired series retained for recent historical uploads.
 func (s *Store) LookupSeries(ctx context.Context, key string) (model.SeriesMeta, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, series_key, target_id, probe_name, agent_id, host, probe_type,
-			port, mode, family, target_title, group_name, created_at, retired_at
-		FROM series WHERE series_key=?`, key)
-	return scanSeries(row.Scan)
+	ref, ok := s.lookupSeriesRef(key)
+	if !ok {
+		return model.SeriesMeta{}, ErrSeriesNotFound
+	}
+	if ref.meta == nil {
+		return model.SeriesMeta{}, ErrSeriesNotFound
+	}
+	return *ref.meta, nil
 }
 
-// LookupSeriesMany resolves several series keys with one query. Missing keys
-// are absent from the returned map; callers that need per-key errors can
-// check membership. The order of keys is otherwise preserved by the caller.
+// lookupSeriesRef reads one entry from the complete in-memory series cache.
+// All series writes and cache refreshes happen under s.mu.
+func (s *Store) lookupSeriesRef(key string) (seriesRef, bool) {
+	s.mu.RLock()
+	ref, ok := s.cache[key]
+	s.mu.RUnlock()
+	return ref, ok
+}
+
+// LookupSeriesMany resolves several series keys from the resident series
+// cache. Missing keys are absent from the returned map; callers that need
+// per-key errors can check membership. The order of keys is otherwise
+// preserved by the caller.
 func (s *Store) LookupSeriesMany(ctx context.Context, keys []string) (map[string]model.SeriesMeta, error) {
 	out := make(map[string]model.SeriesMeta, len(keys))
 	if len(keys) == 0 {
 		return out, nil
 	}
-	seen := make(map[string]struct{}, len(keys))
-	unique := make([]string, 0, len(keys))
-	args := make([]any, 0, len(keys))
+	s.mu.RLock()
 	for _, key := range keys {
-		if _, ok := seen[key]; ok {
-			continue
+		if ref, ok := s.cache[key]; ok {
+			if ref.meta != nil {
+				out[key] = *ref.meta
+			}
 		}
-		seen[key] = struct{}{}
-		unique = append(unique, key)
 	}
-	if len(unique) == 0 {
-		return out, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
-	for _, key := range unique {
-		args = append(args, key)
-	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, series_key, target_id, probe_name, agent_id, host, probe_type,
-			port, mode, family, target_title, group_name, created_at, retired_at
-		FROM series WHERE series_key IN (`+placeholders+`)`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("storage: lookup series batch: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		meta, err := scanSeries(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out[meta.Key] = meta
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("storage: iterate series batch: %w", err)
-	}
+	s.mu.RUnlock()
 	return out, nil
+}
+
+// LookupSeriesOrdered resolves keys from the resident series cache in input
+// order. Missing entries are nil. The returned metadata pointers are read-only
+// cache snapshots; ingest and maintenance replace them instead of mutating
+// them in place.
+func (s *Store) LookupSeriesOrdered(ctx context.Context, keys []string) []*model.SeriesMeta {
+	out := make([]*model.SeriesMeta, len(keys))
+	if len(keys) == 0 {
+		return out
+	}
+	s.mu.RLock()
+	for i, key := range keys {
+		if ref, ok := s.cache[key]; ok {
+			out[i] = ref.meta
+		}
+	}
+	s.mu.RUnlock()
+	return out
 }
 
 type scanner func(dest ...any) error
@@ -189,20 +220,10 @@ func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, tar
 			s.created_at, s.retired_at,
 			r.scheduled_at, r.received_at, r.sent, r.recv, r.rtt_min_us,
 			r.rtt_median_us, r.rtt_avg_us, r.rtt_max_us, r.rtt_stddev_us,
-			r.error, r.duration_ms, r.resolved,
-			r5.bucket, r5.sent_sum, r5.recv_sum, r5.min_us, r5.max_us,
-			r5.weighted_avg_sum_us, r5.median_sum_us, r5.valid_rounds,
-			r1.bucket, r1.sent_sum, r1.recv_sum, r1.min_us, r1.max_us,
-			r1.weighted_avg_sum_us, r1.median_sum_us, r1.valid_rounds
+			r.error, r.duration_ms, r.resolved
 		FROM series s
 		LEFT JOIN rounds r ON r.series_id=s.id AND r.scheduled_at=(
 			SELECT MAX(scheduled_at) FROM rounds WHERE series_id=s.id
-		)
-		LEFT JOIN rollup_5m r5 ON r5.series_id=s.id AND r5.bucket=(
-			SELECT MAX(bucket) FROM rollup_5m WHERE series_id=s.id
-		)
-		LEFT JOIN rollup_1h r1 ON r1.series_id=s.id AND r1.bucket=(
-			SELECT MAX(bucket) FROM rollup_1h WHERE series_id=s.id
 		)`
 	var conds []string
 	var args []any
@@ -222,16 +243,28 @@ func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, tar
 		return nil, fmt.Errorf("storage: list series: %w", err)
 	}
 	defer rows.Close()
-	out := make([]SeriesStatus, 0)
+	// The unfiltered status read returns one row per cached series in the
+	// common case. Sizing the result slice up front avoids repeated growth and
+	// copies of the relatively wide SeriesStatus value.
+	capacityHint := 0
+	if targetID == "" {
+		s.mu.RLock()
+		// The cache also holds retired series, so cap the hint to avoid
+		// over-allocating for a small active set.
+		capacityHint = min(len(s.cache), 4096)
+		s.mu.RUnlock()
+	}
+	out := make([]SeriesStatus, 0, capacityHint)
+	var rollupNeeded []int
 	for rows.Next() {
-		var st SeriesStatus
+		out = append(out, SeriesStatus{})
+		st := &out[len(out)-1]
 		var created, retired int64
 		var scheduled, received sql.NullInt64
 		var sent, recv sql.NullInt64
 		var minUS, medianUS, avgUS, maxUS, stddevUS sql.NullFloat64
 		var roundErr, resolved sql.NullString
 		var duration sql.NullInt64
-		var r5, r1 rollupRow
 		err := rows.Scan(
 			&st.Meta.ID, &st.Meta.Key, &st.Meta.TargetID, &st.Meta.ProbeName,
 			&st.Meta.AgentID, &st.Meta.Host, &st.Meta.ProbeType, &st.Meta.Port,
@@ -239,10 +272,6 @@ func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, tar
 			&created, &retired, &scheduled, &received, &sent, &recv,
 			&minUS, &medianUS, &avgUS, &maxUS, &stddevUS, &roundErr,
 			&duration, &resolved,
-			&r5.bucket, &r5.sent, &r5.recv, &r5.minUS, &r5.maxUS,
-			&r5.wAvg, &r5.medSum, &r5.valid,
-			&r1.bucket, &r1.sent, &r1.recv, &r1.minUS, &r1.maxUS,
-			&r1.wAvg, &r1.medSum, &r1.valid,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("storage: scan series status: %w", err)
@@ -251,7 +280,7 @@ func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, tar
 		if retired > 0 {
 			st.Meta.RetiredAt = time.Unix(retired, 0).UTC()
 		}
-		latestTS := int64(-1 << 62)
+		index := len(out) - 1
 		if scheduled.Valid {
 			st.Latest = &model.Round{
 				SeriesKey:   st.Meta.Key,
@@ -269,24 +298,101 @@ func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, tar
 				Resolved:    resolved.String,
 			}
 			st.LatestAggregate = false
-			latestTS = scheduled.Int64
 		}
-		// Prefer exact raw rounds on equal timestamps, then the finer rollup.
-		if r5.bucket.Valid && r5.bucket.Int64 > latestTS {
-			st.Latest = rollupLatestObservation(st.Meta.Key, r5)
-			st.LatestAggregate = true
-			latestTS = r5.bucket.Int64
+		if !scheduled.Valid {
+			// Rollups are only needed when raw retention has expired. While a
+			// raw round exists, its timestamp is at or after every rollup
+			// bucket built from it, so querying the rollup tables would only
+			// add two index lookups per series to every status read.
+			rollupNeeded = append(rollupNeeded, index)
 		}
-		if r1.bucket.Valid && r1.bucket.Int64 > latestTS {
-			st.Latest = rollupLatestObservation(st.Meta.Key, r1)
-			st.LatestAggregate = true
-		}
-		out = append(out, st)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("storage: list series: %w", err)
 	}
+	if len(rollupNeeded) > 0 {
+		if err := s.fillLatestRollups(ctx, out, rollupNeeded); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+// fillLatestRollups fills the latest aggregate observation for statuses whose
+// raw rounds have expired. It runs only for those series instead of joining
+// both rollup tables into the main all-series query.
+func (s *Store) fillLatestRollups(ctx context.Context, out []SeriesStatus, indexes []int) error {
+	const chunk = 500
+	byID := make(map[int64]int, len(indexes))
+	for _, idx := range indexes {
+		byID[out[idx].Meta.ID] = idx
+	}
+	for start := 0; start < len(indexes); start += chunk {
+		end := start + chunk
+		if end > len(indexes) {
+			end = len(indexes)
+		}
+		args := make([]any, 0, end-start)
+		for _, idx := range indexes[start:end] {
+			args = append(args, out[idx].Meta.ID)
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, `
+				SELECT s.id,
+					r5.bucket, r5.sent_sum, r5.recv_sum, r5.min_us, r5.max_us,
+					r5.weighted_avg_sum_us, r5.median_sum_us, r5.valid_rounds,
+					r1.bucket, r1.sent_sum, r1.recv_sum, r1.min_us, r1.max_us,
+					r1.weighted_avg_sum_us, r1.median_sum_us, r1.valid_rounds
+				FROM series s
+				LEFT JOIN rollup_5m r5 ON r5.series_id=s.id AND r5.bucket=(
+					SELECT MAX(bucket) FROM rollup_5m WHERE series_id=s.id
+				)
+				LEFT JOIN rollup_1h r1 ON r1.series_id=s.id AND r1.bucket=(
+					SELECT MAX(bucket) FROM rollup_1h WHERE series_id=s.id
+				)
+				WHERE s.id IN (`+placeholders+`)`, args...)
+			if err != nil {
+				return fmt.Errorf("storage: list series rollups: %w", err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id int64
+				var r5, r1 rollupRow
+				if err := rows.Scan(&id,
+					&r5.bucket, &r5.sent, &r5.recv, &r5.minUS, &r5.maxUS,
+					&r5.wAvg, &r5.medSum, &r5.valid,
+					&r1.bucket, &r1.sent, &r1.recv, &r1.minUS, &r1.maxUS,
+					&r1.wAvg, &r1.medSum, &r1.valid,
+				); err != nil {
+					return fmt.Errorf("storage: scan series rollup: %w", err)
+				}
+				idx, ok := byID[id]
+				if !ok {
+					continue
+				}
+				st := &out[idx]
+				var latestTS int64 = -1 << 62
+				// Prefer the finer rollup on equal timestamps.
+				if r5.bucket.Valid && r5.bucket.Int64 > latestTS {
+					st.Latest = rollupLatestObservation(st.Meta.Key, r5)
+					st.LatestAggregate = true
+					latestTS = r5.bucket.Int64
+				}
+				if r1.bucket.Valid && r1.bucket.Int64 > latestTS {
+					st.Latest = rollupLatestObservation(st.Meta.Key, r1)
+					st.LatestAggregate = true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("storage: iterate series rollups: %w", err)
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type rollupRow struct {
