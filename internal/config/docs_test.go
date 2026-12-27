@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // yamlConfigField describes one effective key of the YAML configuration DTO.
@@ -204,5 +205,152 @@ func TestConfigurationDocsCheckerDetectsUndocumentedField(t *testing.T) {
 	missing := missingYAMLFields(fields, doc)
 	if len(missing) != 1 || missing[0].Path != "undocumented_field" || missing[0].Owner != "rootFixture" {
 		t.Fatalf("missing = %+v, want exactly undocumented_field owned by rootFixture", missing)
+	}
+}
+
+// docDefaultTokenRE matches the first backticked literal in a Markdown table's
+// default cell, e.g. "`720h`（30 天）" -> "720h".
+var docDefaultTokenRE = regexp.MustCompile("`([^`]+)`")
+
+// docTableDefaults extracts documented defaults from docs/configuration.md.
+// The result is keyed by the nearest Markdown heading and by table rows whose
+// first cell names exactly one field in backticks. Rows listing several
+// fields, required fields without a literal default, and tables inside fenced
+// code blocks are ignored.
+func docTableDefaults(doc string) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	heading := ""
+	inFence := false
+	for _, line := range strings.Split(doc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			heading = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			continue
+		}
+		if heading == "" || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		cells := strings.Split(trimmed, "|")
+		if len(cells) < 4 {
+			continue
+		}
+		keyCell := strings.TrimSpace(cells[1])
+		if len(keyCell) < 3 || keyCell[0] != '`' || keyCell[len(keyCell)-1] != '`' {
+			continue
+		}
+		key := keyCell[1 : len(keyCell)-1]
+		if key == "" || strings.ContainsAny(key, "` \t") {
+			continue
+		}
+		match := docDefaultTokenRE.FindStringSubmatch(strings.TrimSpace(cells[2]))
+		if match == nil {
+			continue
+		}
+		if out[heading] == nil {
+			out[heading] = map[string]string{}
+		}
+		out[heading][key] = match[1]
+	}
+	return out
+}
+
+// TestConfigurationDocsDefaultsMatchCompiler pins the documented default
+// values to the values the compiler actually produces for a minimal config.
+// Updating a default requires changing the documentation, the compiler and
+// this table together.
+func TestConfigurationDocsDefaultsMatchCompiler(t *testing.T) {
+	docPath := filepath.Join("..", "..", "docs", "configuration.md")
+	data, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", docPath, err)
+	}
+	documented := docTableDefaults(string(data))
+	if len(documented) == 0 {
+		t.Fatal("parsed no default rows from docs/configuration.md")
+	}
+
+	const serverConfig = `
+probes:
+  icmp:
+    type: ping
+targets:
+  - id: loopback
+    host: 127.0.0.1
+    probes: [icmp]
+`
+	server, err := Parse([]byte(serverConfig), "docs-defaults.yaml", ModeServer)
+	if err != nil {
+		t.Fatalf("parse minimal server config: %v", err)
+	}
+	const agentConfig = `
+agent:
+  id: edge-1
+  server_url: "https://monitor.example.com"
+  state_dir: /var/lib/smokeping-agent
+`
+	agent, err := Parse([]byte(agentConfig), "docs-defaults-agent.yaml", ModeAgent)
+	if err != nil {
+		t.Fatalf("parse minimal agent config: %v", err)
+	}
+
+	probe := server.Probes["icmp"]
+	cases := []struct {
+		heading    string
+		key        string
+		docDefault string
+		want       any
+		got        func(*Runtime, *Runtime) any
+	}{
+		{"server", "listen", "127.0.0.1:8080", "127.0.0.1:8080", func(s, _ *Runtime) any { return s.Server.Listen }},
+		{"server", "data_dir", "./data", "./data", func(s, _ *Runtime) any { return s.Server.DataDir }},
+		{"server", "workers", "64", 64, func(s, _ *Runtime) any { return s.Server.Workers }},
+		{"server", "freshness", "10m", 10 * time.Minute, func(s, _ *Runtime) any { return s.Server.Freshness }},
+		{"storage", "raw", "48h", 48 * time.Hour, func(s, _ *Runtime) any { return s.Storage.Raw }},
+		{"storage", "rollup_5m", "720h", 720 * time.Hour, func(s, _ *Runtime) any { return s.Storage.Rollup5m }},
+		{"storage", "rollup_1h", "17520h", 17520 * time.Hour, func(s, _ *Runtime) any { return s.Storage.Rollup1h }},
+		{"probes", "family", "auto", "auto", func(s, _ *Runtime) any { return s.Probes["icmp"].Family }},
+		{"probes", "samples", "5", 5, func(s, _ *Runtime) any { return s.Probes["icmp"].Samples }},
+		{"probes", "spacing", "1s", time.Second, func(s, _ *Runtime) any { return s.Probes["icmp"].Spacing }},
+		{"probes", "timeout", "2s", 2 * time.Second, func(s, _ *Runtime) any { return s.Probes["icmp"].Timeout }},
+		{"probes", "interval", "60s", time.Minute, func(s, _ *Runtime) any { return s.Probes["icmp"].Interval }},
+		{"probes", "payload_size", "56", 56, func(s, _ *Runtime) any { return s.Probes["icmp"].PayloadSize }},
+		{"中心节点注册", "clock_skew", "5m", 5 * time.Minute, func(s, _ *Runtime) any { return s.AgentAuth.ClockSkew }},
+		{"中心节点注册", "max_nonce_per_agent", "1024", 1024, func(s, _ *Runtime) any { return s.AgentAuth.MaxNoncePerAgent }},
+		{"中心节点注册", "session_ttl", "1h", time.Hour, func(s, _ *Runtime) any { return s.AgentAuth.SessionTTL }},
+		{"中心节点注册", "enrollment_ttl", "10m", 10 * time.Minute, func(s, _ *Runtime) any { return s.AgentAuth.EnrollmentTTL }},
+		{"agent 客户端", "poll_interval", "30s", 30 * time.Second, func(_, a *Runtime) any { return a.AgentClient.PollInterval }},
+		{"agent 客户端", "max_offline", "24h", 24 * time.Hour, func(_, a *Runtime) any { return a.AgentClient.MaxOffline }},
+		{"overview", "width", "600", 600, func(s, _ *Runtime) any { return s.Presentation.Overview.Width }},
+		{"overview", "height", "50", 50, func(s, _ *Runtime) any { return s.Presentation.Overview.Height }},
+		{"overview", "range", "10h", 10 * time.Hour, func(s, _ *Runtime) any { return s.Presentation.Overview.Range }},
+		{"detail", "width", "600", 600, func(s, _ *Runtime) any { return s.Presentation.Detail.Width }},
+		{"detail", "height", "200", 200, func(s, _ *Runtime) any { return s.Presentation.Detail.Height }},
+		{"detail", "unison_tolerance", "2", 2.0, func(s, _ *Runtime) any { return s.Presentation.Detail.UnisonTolerance }},
+	}
+	if probe.Name != "icmp" {
+		t.Fatalf("minimal probe was not compiled: %+v", probe)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.heading+"/"+tc.key, func(t *testing.T) {
+			gotDoc, ok := documented[tc.heading][tc.key]
+			if !ok {
+				t.Fatalf("docs/configuration.md table %q has no row for %q", tc.heading, tc.key)
+			}
+			if gotDoc != tc.docDefault {
+				t.Errorf("docs/configuration.md default for %s.%s = %q, want %q", tc.heading, tc.key, gotDoc, tc.docDefault)
+			}
+			got := tc.got(server, agent)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("compiled default for %s.%s = %v (%T), want %v (%T)", tc.heading, tc.key, got, got, tc.want, tc.want)
+			}
+		})
 	}
 }

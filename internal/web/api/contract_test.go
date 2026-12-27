@@ -11,6 +11,7 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/graph"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/web/contract"
 	"github.com/heihei0299/smokeping-go/internal/web/views"
 )
 
@@ -331,5 +332,86 @@ func TestGoldenSnapshotsMatchResponseDTOs(t *testing.T) {
 					m.goName, m.golden, missingInGolden, missingInDTO)
 			}
 		})
+	}
+}
+
+// countersUnpublished lists every contract.Counters field that /api/v1/status
+// intentionally does not publish. Every other field must be mapped one-to-one
+// into api.StatusCounters, either under the same name or through
+// countersRenamed. The map value states why the field is omitted so removing
+// the omission requires a deliberate edit here.
+var countersUnpublished = map[string]string{
+	"AgentAuthSuccess":  "only exposed by /metrics as agent_auth_success_total",
+	"AgentAuthFailures": "only exposed by /metrics as agent_auth_failures_total",
+	"AgentEnrollments":  "only exposed by /metrics as agent_enrollments_total",
+	"AgentRenewals":     "only exposed by /metrics as agent_renewals_total",
+}
+
+// countersRenamed maps a contract.Counters field to the differently named
+// api.StatusCounters field that publishes it. It is empty today; a rename
+// must be recorded here instead of silently dropping the field.
+var countersRenamed = map[string]string{}
+
+func TestStatusCountersCoversContractCounters(t *testing.T) {
+	counters := reflect.TypeOf(contract.Counters{})
+	status := reflect.TypeOf(StatusCounters{})
+	statusFields := make(map[string]reflect.StructField, status.NumField())
+	for i := 0; i < status.NumField(); i++ {
+		f := status.Field(i)
+		if !f.IsExported() {
+			t.Errorf("StatusCounters.%s is unexported", f.Name)
+			continue
+		}
+		statusFields[f.Name] = f
+	}
+
+	publishedBy := map[string]string{}
+	for i := 0; i < counters.NumField(); i++ {
+		cf := counters.Field(i)
+		if !cf.IsExported() {
+			continue
+		}
+		target := cf.Name
+		if renamed, ok := countersRenamed[cf.Name]; ok {
+			target = renamed
+		}
+		sf, published := statusFields[target]
+		if !published {
+			reason, exempt := countersUnpublished[cf.Name]
+			if !exempt {
+				t.Errorf("contract.Counters.%s is neither published by api.StatusCounters nor listed in countersUnpublished", cf.Name)
+			} else if strings.TrimSpace(reason) == "" {
+				t.Errorf("countersUnpublished[%q] has no reason", cf.Name)
+			}
+			continue
+		}
+		if _, exempt := countersUnpublished[cf.Name]; exempt {
+			t.Errorf("contract.Counters.%s is both mapped to StatusCounters.%s and listed in countersUnpublished", cf.Name, target)
+		}
+		if cf.Type != sf.Type {
+			t.Errorf("contract.Counters.%s type %s != api.StatusCounters.%s type %s", cf.Name, cf.Type, target, sf.Type)
+		}
+		if previous, dup := publishedBy[target]; dup {
+			t.Errorf("api.StatusCounters.%s is mapped from both contract.Counters.%s and %s", target, previous, cf.Name)
+		}
+		publishedBy[target] = cf.Name
+	}
+	for name := range statusFields {
+		if _, ok := publishedBy[name]; !ok {
+			t.Errorf("api.StatusCounters.%s has no contract.Counters source; remove it or map it via countersRenamed", name)
+		}
+	}
+	for name := range countersUnpublished {
+		if _, ok := counters.FieldByName(name); !ok {
+			t.Errorf("countersUnpublished lists %q, which is not a contract.Counters field", name)
+		}
+	}
+	for name, target := range countersRenamed {
+		if _, ok := counters.FieldByName(name); !ok {
+			t.Errorf("countersRenamed lists %q, which is not a contract.Counters field", name)
+		}
+		if _, ok := statusFields[target]; !ok {
+			t.Errorf("countersRenamed maps %s to %q, which is not an api.StatusCounters field", name, target)
+		}
 	}
 }
