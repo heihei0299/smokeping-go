@@ -230,7 +230,7 @@ func (c *Client) syncOnce(ctx context.Context) error {
 			ids = append(ids, item.ID)
 		}
 		req := agentproto.SyncRequest{
-			Protocol: agentproto.ProtocolVersion,
+			Protocol: agentproto.WireProtocolVersion,
 			AgentID:  c.cfg.ID,
 			Version:  c.version,
 			Results:  results,
@@ -342,7 +342,7 @@ func (c *Client) doSyncOnce(ctx context.Context, body []byte) (agentproto.SyncRe
 	if err := dec.Decode(&extra); err != io.EOF {
 		return resp, started, finished, res.StatusCode, errors.New("agent: sync response contains extra JSON documents")
 	}
-	if resp.Protocol != agentproto.ProtocolVersion {
+	if resp.Protocol != agentproto.WireProtocolVersion {
 		return resp, started, finished, res.StatusCode, fmt.Errorf("agent: unsupported server protocol %d", resp.Protocol)
 	}
 	if len(c.serverPub) == ed25519.PublicKeySize {

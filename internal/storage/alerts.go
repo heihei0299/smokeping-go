@@ -9,6 +9,13 @@ import (
 	"time"
 )
 
+// Outbox delivery statuses reported by OutboxRecord.Status.
+const (
+	OutboxStatusPending   = "pending"
+	OutboxStatusDelivered = "delivered"
+	OutboxStatusFailed    = "failed"
+)
+
 // AlertState is the persisted hysteresis state of one alert rule for one
 // measurement series.
 type AlertState struct {
@@ -191,12 +198,12 @@ func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxRecord, erro
 		rec.NextAttemptAt = time.Unix(next, 0).UTC()
 		switch {
 		case delivered > 0:
-			rec.Status = "delivered"
+			rec.Status = OutboxStatusDelivered
 			rec.DeliveredAt = time.Unix(delivered, 0).UTC()
 		case delivered < 0:
-			rec.Status = "failed"
+			rec.Status = OutboxStatusFailed
 		default:
-			rec.Status = "pending"
+			rec.Status = OutboxStatusPending
 		}
 		out = append(out, rec)
 	}

@@ -74,7 +74,7 @@ targets:
 	defer ts.Close()
 
 	body, err := json.Marshal(agentproto.SyncRequest{
-		Protocol: agentproto.ProtocolVersion,
+		Protocol: agentproto.WireProtocolVersion,
 		AgentID:  "edge1",
 	})
 	if err != nil {
@@ -144,7 +144,7 @@ targets:
 	post := func(wire agentproto.Round) agentproto.SyncResponse {
 		t.Helper()
 		body, err := json.Marshal(agentproto.SyncRequest{
-			Protocol: agentproto.ProtocolVersion,
+			Protocol: agentproto.WireProtocolVersion,
 			AgentID:  "edge1",
 			Results:  []agentproto.Round{wire},
 		})

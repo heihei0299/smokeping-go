@@ -48,7 +48,7 @@ func agentProtocolVersion(r *http.Request) (string, bool) {
 	switch v {
 	case "", "1":
 		return "1", true
-	case agentauth.ProtocolVersion:
+	case agentauth.AuthProtocolVersion:
 		return v, true
 	default:
 		return v, false

@@ -41,7 +41,7 @@ func TestAgentSyncValidationFixedErrorsAndServerTime(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Protocol != agentproto.ProtocolVersion || resp.ConfigVersion != "cfg-v1" {
+	if resp.Protocol != agentproto.WireProtocolVersion || resp.ConfigVersion != "cfg-v1" {
 		t.Fatalf("unexpected sync response: %+v", resp)
 	}
 	if resp.ServerReceivedAt.IsZero() || resp.ServerReceivedAt.After(callStart) || resp.ServerReceivedAt.Before(before.Add(-time.Millisecond)) {
@@ -270,7 +270,7 @@ func TestAgentSyncLargeConfigStampsAfterEncoding(t *testing.T) {
 	// Stamping accepts an explicit send time after encoding, proving serialization
 	// time can be excluded from the server_sent_at sample.
 	body, err := encodeAgentSyncResponse(agentproto.SyncResponse{
-		Protocol: agentproto.ProtocolVersion, ServerReceivedAt: started,
+		Protocol: agentproto.WireProtocolVersion, ServerReceivedAt: started,
 		ConfigVersion: "cfg-v1", Config: assignments,
 	})
 	if err != nil {
@@ -393,7 +393,7 @@ func TestStampAgentSyncTimesRejectsMissingOrDuplicatePlaceholders(t *testing.T) 
 	}
 
 	body, err := encodeAgentSyncResponse(agentproto.SyncResponse{
-		Protocol: agentproto.ProtocolVersion, ConfigVersion: "cfg-v1",
+		Protocol: agentproto.WireProtocolVersion, ConfigVersion: "cfg-v1",
 	})
 	if err != nil {
 		t.Fatal(err)

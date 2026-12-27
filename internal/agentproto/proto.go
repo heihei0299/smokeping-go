@@ -9,7 +9,15 @@ import (
 )
 
 const (
-	ProtocolVersion  = 1
+	// WireProtocolVersion is the version of the JSON wire protocol carried in
+	// SyncRequest.Protocol, SyncResponse.Protocol, EnrollRequest.Protocol and
+	// CredentialResponse.Protocol. It is independent of agentauth's
+	// request-signature protocol version (agentauth.AuthProtocolVersion).
+	WireProtocolVersion = 1
+	// ProtocolVersion is the historical name of WireProtocolVersion, kept as
+	// an alias so existing callers keep compiling. New code should use
+	// WireProtocolVersion.
+	ProtocolVersion  = WireProtocolVersion
 	MaxRoundsPerSync = 500
 	MaxBodyBytes     = 2 << 20
 )

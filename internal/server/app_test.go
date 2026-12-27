@@ -340,15 +340,15 @@ targets:
 	}
 
 	// Missing/bad credentials.
-	resp, _ := post("", agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1"})
+	resp, _ := post("", agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1"})
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("no token status = %d", resp.StatusCode)
 	}
-	resp, _ = post("wrong-token", agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1"})
+	resp, _ = post("wrong-token", agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1"})
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("bad token status = %d", resp.StatusCode)
 	}
-	resp, _ = post(token1, agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge2"})
+	resp, _ = post(token1, agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge2"})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("token/agent mismatch status = %d", resp.StatusCode)
 	}
@@ -358,7 +358,7 @@ targets:
 	}
 
 	// Authorized empty sync fetches only this agent's assignment.
-	resp, raw := post(token1, agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1", Version: "test"})
+	resp, raw := post(token1, agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1", Version: "test"})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("sync status = %d body=%s", resp.StatusCode, raw)
 	}
@@ -366,7 +366,7 @@ targets:
 	if err := json.Unmarshal(raw, &syncResp); err != nil {
 		t.Fatal(err)
 	}
-	if syncResp.Protocol != agentproto.ProtocolVersion || syncResp.ServerTime.IsZero() || len(syncResp.Config) != 1 {
+	if syncResp.Protocol != agentproto.WireProtocolVersion || syncResp.ServerTime.IsZero() || len(syncResp.Config) != 1 {
 		t.Fatalf("unexpected sync response: %+v", syncResp)
 	}
 	assignment := syncResp.Config[0]
@@ -381,7 +381,7 @@ targets:
 		RTTMinUS: 9000, RTTMedianUS: 9000, RTTAvgUS: 9000, RTTMaxUS: 9000,
 		DurationMS: 20, Resolved: "192.0.2.10",
 	}
-	resp, raw = post(token1, agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1", Results: []agentproto.Round{wire}})
+	resp, raw = post(token1, agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1", Results: []agentproto.Round{wire}})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("upload status = %d body=%s", resp.StatusCode, raw)
 	}
@@ -391,7 +391,7 @@ targets:
 	if syncResp.Accepted != 1 || syncResp.Duplicates != 0 || len(syncResp.Rejected) != 0 {
 		t.Fatalf("first upload accounting: %+v", syncResp)
 	}
-	resp, raw = post(token1, agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1", Results: []agentproto.Round{wire}})
+	resp, raw = post(token1, agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1", Results: []agentproto.Round{wire}})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("duplicate upload status = %d", resp.StatusCode)
 	}
@@ -422,7 +422,7 @@ targets:
 	}
 	foreign := wire
 	foreign.SeriesKey = otherKey
-	resp, raw = post(token1, agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1", Results: []agentproto.Round{foreign}})
+	resp, raw = post(token1, agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1", Results: []agentproto.Round{foreign}})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("foreign upload status = %d", resp.StatusCode)
 	}

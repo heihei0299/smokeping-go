@@ -62,7 +62,7 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(agentproto.CredentialResponse{
-				Protocol: agentproto.ProtocolVersion, AgentID: "edge1", Session: "sess-1",
+				Protocol: agentproto.WireProtocolVersion, AgentID: "edge1", Session: "sess-1",
 				ExpiresAt: time.Now().Add(time.Hour), SessionTTLSeconds: 3600,
 				ServerPublicKey: agentauth.EncodePublicKey(signer.Public()),
 			})
@@ -96,7 +96,7 @@ func TestAgentEnrollsAndUsesSession(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(agentproto.SyncResponse{
-				Protocol: agentproto.ProtocolVersion, ConfigVersion: "cfg-1",
+				Protocol: agentproto.WireProtocolVersion, ConfigVersion: "cfg-1",
 				AssignmentsSignature: sig,
 			})
 		default:
@@ -196,7 +196,7 @@ func TestAgentRejectsUnsignedAssignments(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		// Missing/incorrect signature on the assignment list.
 		_ = json.NewEncoder(w).Encode(agentproto.SyncResponse{
-			Protocol: agentproto.ProtocolVersion, ConfigVersion: "cfg-1",
+			Protocol: agentproto.WireProtocolVersion, ConfigVersion: "cfg-1",
 			AssignmentsSignature: "invalid",
 		})
 	}))

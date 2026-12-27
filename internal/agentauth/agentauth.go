@@ -19,9 +19,14 @@ import (
 )
 
 const (
-	// ProtocolVersion selects request-signature authentication. It travels in
-	// ProtocolHeader and is independent of the JSON body protocol version.
-	ProtocolVersion   = "2"
+	// AuthProtocolVersion selects request-signature authentication. It travels
+	// in ProtocolHeader and is independent of the JSON body wire protocol
+	// version (agentproto.WireProtocolVersion).
+	AuthProtocolVersion = "2"
+	// ProtocolVersion is the historical name of AuthProtocolVersion, kept as
+	// an alias so existing callers keep compiling. New code should use
+	// AuthProtocolVersion.
+	ProtocolVersion   = AuthProtocolVersion
 	ProtocolHeader    = "X-Agent-Protocol"
 	IDHeader          = "X-Agent-Id"
 	TimestampHeader   = "X-Agent-Timestamp"

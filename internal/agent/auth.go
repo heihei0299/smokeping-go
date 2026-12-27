@@ -175,7 +175,7 @@ func (c *Client) setRequestHeaders(req *http.Request, path string, body []byte) 
 		return err
 	}
 	canonical := agentauth.Canonical(req.Method, path, c.cfg.ID, ts, nonce, body)
-	req.Header.Set(agentauth.ProtocolHeader, agentauth.ProtocolVersion)
+	req.Header.Set(agentauth.ProtocolHeader, agentauth.AuthProtocolVersion)
 	req.Header.Set(agentauth.IDHeader, c.cfg.ID)
 	req.Header.Set(agentauth.TimestampHeader, strconv.FormatInt(ts, 10))
 	req.Header.Set(agentauth.NonceHeader, nonce)
@@ -197,7 +197,7 @@ func (c *Client) enroll(ctx context.Context) error {
 		return errors.New("agent: no enrollment token configured")
 	}
 	payload, err := json.Marshal(agentproto.EnrollRequest{
-		Protocol:  agentproto.ProtocolVersion,
+		Protocol:  agentproto.WireProtocolVersion,
 		AgentID:   c.cfg.ID,
 		PublicKey: agentauth.EncodePublicKey(c.key.Public()),
 	})

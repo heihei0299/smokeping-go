@@ -131,7 +131,7 @@ func TestSyncOnceRetainsPendingRealignAcrossBatchFailure(t *testing.T) {
 		t3 := t2.Add(time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(agentproto.SyncResponse{
-			Protocol:         agentproto.ProtocolVersion,
+			Protocol:         agentproto.WireProtocolVersion,
 			ServerTime:       t2,
 			ServerReceivedAt: t2,
 			ServerSentAt:     t3,
@@ -195,7 +195,7 @@ func TestPendingRealignSurvivesApplyFailure(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(agentproto.SyncResponse{Protocol: agentproto.ProtocolVersion})
+		_ = json.NewEncoder(w).Encode(agentproto.SyncResponse{Protocol: agentproto.WireProtocolVersion})
 	}))
 	defer srv.Close()
 

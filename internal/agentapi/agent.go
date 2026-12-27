@@ -52,7 +52,7 @@ func (s *Server) handleAgentSync(w http.ResponseWriter, r *http.Request) {
 		httplimit.WriteAPIError(w, http.StatusBadRequest, "unsupported agent protocol")
 		return
 	}
-	signed := proto == agentauth.ProtocolVersion
+	signed := proto == agentauth.AuthProtocolVersion
 	authIdent, body, ok := s.authenticateSyncRequest(w, r, rt, gate, requestID, signed)
 	if !ok {
 		return
@@ -169,7 +169,7 @@ func decodeSyncRequestFor(w http.ResponseWriter, r *http.Request, body []byte, s
 		writeSyncDecodeError(w, err)
 		return agentproto.SyncRequest{}, false
 	}
-	if req.Protocol != agentproto.ProtocolVersion {
+	if req.Protocol != agentproto.WireProtocolVersion {
 		httplimit.WriteAPIError(w, http.StatusBadRequest, "unsupported agent protocol version")
 		return agentproto.SyncRequest{}, false
 	}
@@ -204,7 +204,7 @@ func (s *Server) acquireSyncSlot(w http.ResponseWriter) (chan struct{}, bool) {
 // writeAgentSyncResponse stamps the response metadata, signs assignments,
 // encodes the body, and writes the final success response.
 func (s *Server) writeAgentSyncResponse(w http.ResponseWriter, agentID string, rt *Config, receivedAt time.Time, resp agentproto.SyncResponse) {
-	resp.Protocol = agentproto.ProtocolVersion
+	resp.Protocol = agentproto.WireProtocolVersion
 	resp.ServerReceivedAt = receivedAt
 	// Sync implementations that snapshot their own runtime supply the version
 	// paired with resp.Config; only older implementations fall back to the

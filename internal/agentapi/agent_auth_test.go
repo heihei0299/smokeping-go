@@ -100,7 +100,7 @@ func signedRuntime(t *testing.T, key *agentauth.Key, host string) *Config {
 func signedSyncRequest(key *agentauth.Key, agentID string, body []byte, ts int64, nonce string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, agentauth.SyncPath, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(agentauth.ProtocolHeader, agentauth.ProtocolVersion)
+	req.Header.Set(agentauth.ProtocolHeader, agentauth.AuthProtocolVersion)
 	req.Header.Set(agentauth.IDHeader, agentID)
 	req.Header.Set(agentauth.TimestampHeader, strconv.FormatInt(ts, 10))
 	req.Header.Set(agentauth.NonceHeader, nonce)

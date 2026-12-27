@@ -170,10 +170,9 @@ func (b *Builder) buildViews(ctx context.Context, rt *contract.Snapshot) ([]Targ
 	}
 	latest, firing := indexSeriesState(statuses, alerts)
 	now := time.Now().UTC()
+	// config.compile always keeps Freshness within 30s-24h, so it needs no
+	// default here.
 	freshness := rt.Server.Freshness
-	if freshness <= 0 {
-		freshness = 10 * time.Minute
-	}
 	targets := make([]TargetView, 0, len(rt.Targets))
 	groups := make(map[string][]TargetView)
 	for _, target := range rt.Targets {
@@ -196,7 +195,7 @@ func (b *Builder) buildViews(ctx context.Context, rt *contract.Snapshot) ([]Targ
 func indexSeriesState(statuses []storage.SeriesStatus, alerts []storage.AlertState) (map[string]*model.Round, map[string]bool) {
 	firing := make(map[string]bool, len(alerts))
 	for _, st := range alerts {
-		if st.State == "firing" {
+		if st.State == model.AlertStateFiring {
 			firing[st.SeriesKey] = true
 		}
 	}
@@ -414,15 +413,14 @@ func (b *Builder) TargetPageView(ctx context.Context, rt *contract.Snapshot, tar
 	}
 	firing := make(map[string]bool, len(states))
 	for _, st := range states {
-		if st.State == "firing" {
+		if st.State == model.AlertStateFiring {
 			firing[st.SeriesKey] = true
 		}
 	}
 	now := time.Now().UTC()
+	// config.compile always keeps Freshness within 30s-24h, so it needs no
+	// default here.
 	freshness := rt.Server.Freshness
-	if freshness <= 0 {
-		freshness = 10 * time.Minute
-	}
 	tv := b.buildTargetView(rt, target, latest, firing, now, freshness)
 	return tv, alertRecordsFromStates(states, meta), nil
 }
@@ -441,11 +439,11 @@ func (b *Builder) Notifications(ctx context.Context) ([]NotificationRecord, erro
 			CreatedAt: row.CreatedAt, NextAttemptAt: row.NextAttemptAt,
 		}
 		switch row.Status {
-		case "delivered":
+		case storage.OutboxStatusDelivered:
 			rec.StatusClass, rec.StatusLabel = "ok", "已发送"
 			t := row.DeliveredAt
 			rec.DeliveredAt = &t
-		case "failed":
+		case storage.OutboxStatusFailed:
 			rec.StatusClass, rec.StatusLabel = "down", "永久失败"
 		default:
 			rec.StatusClass, rec.StatusLabel = "degraded", "待发送/重试"

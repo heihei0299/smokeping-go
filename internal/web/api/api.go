@@ -401,7 +401,7 @@ func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 func alertFiringCount(states []storage.AlertState) int {
 	n := 0
 	for _, st := range states {
-		if st.State == "firing" {
+		if st.State == model.AlertStateFiring {
 			n++
 		}
 	}

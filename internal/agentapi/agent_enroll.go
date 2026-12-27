@@ -324,7 +324,7 @@ func issueAgentSession(signer *agentauth.Key, agentID, host string, pub ed25519.
 // writeCredentialResponse writes the successful enrollment/renewal response.
 func (s *Server) writeCredentialResponse(w http.ResponseWriter, rt *Config, signer *agentauth.Key, agentID, session string, expires time.Time) {
 	httplimit.WriteJSON(w, http.StatusOK, agentproto.CredentialResponse{
-		Protocol: agentproto.ProtocolVersion, AgentID: agentID, Session: session,
+		Protocol: agentproto.WireProtocolVersion, AgentID: agentID, Session: session,
 		ExpiresAt: expires.UTC(), SessionTTLSeconds: int64(rt.AgentAuth.SessionTTL / time.Second),
 		ServerPublicKey: agentauth.EncodePublicKey(signer.Public()),
 	})

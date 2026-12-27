@@ -21,8 +21,8 @@ import (
 )
 
 const (
-	StateOK      = "ok"
-	StateFiring  = "firing"
+	StateOK      = model.AlertStateOK
+	StateFiring  = model.AlertStateFiring
 	EventFiring  = "firing"
 	EventResolve = "resolved"
 )

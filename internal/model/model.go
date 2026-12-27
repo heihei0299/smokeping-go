@@ -25,6 +25,21 @@ const (
 	ErrorICMP    = "unreachable"
 )
 
+// AlertStateFiring and AlertStateOK are the persisted alert_state values for
+// a series. alert.StateFiring and alert.StateOK are aliases of these
+// constants, so web views and API handlers match against them instead of
+// string literals.
+const (
+	AlertStateFiring = "firing"
+	AlertStateOK     = "ok"
+)
+
+// Probe terminology: "probe" names three distinct things in this codebase.
+//   - ProbeSpec is the validated probe definition attached to an Assignment.
+//   - ProbeName and the probe type constants above (ProbePing, ProbeTCP,
+//     ProbeUDP) are identifier strings used in configuration and series keys.
+//   - Prober is the executable implementation that runs one measurement round.
+//
 // ProbeSpec is the fully validated and defaulted description of one probe.
 type ProbeSpec struct {
 	Name        string        `json:"name"`
@@ -49,7 +64,8 @@ type TargetSpec struct {
 	Agent  string   `json:"agent,omitempty"`
 }
 
-// Assignment is one concrete measurement series: target x probe x executor.
+// Assignment is one concrete measurement series: target x probe x agent,
+// where agent is the polling agent that executes the probe.
 type Assignment struct {
 	SeriesKey   string    `json:"series_key"`
 	TargetID    string    `json:"target_id"`
@@ -102,8 +118,8 @@ func AssignmentFor(t TargetSpec, p ProbeSpec) Assignment {
 }
 
 // Outcome is returned by a probe for one round. Infra=true means the failure
-// was local to the collector (permissions, cancellation, internal error) and
-// must not be presented as packet loss of the target.
+// was local to the agent running the probe (permissions, cancellation,
+// internal error) and must not be presented as packet loss of the target.
 type Outcome struct {
 	Sent         int
 	Received     int

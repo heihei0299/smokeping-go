@@ -30,7 +30,7 @@ func ntpTimes(t1 time.Time, serverOffset, oneWay, process time.Duration) (agentp
 	t3 := t2.Add(process)
 	t4 := t1.Add(oneWay + process + oneWay)
 	return agentproto.SyncResponse{
-		Protocol:         agentproto.ProtocolVersion,
+		Protocol:         agentproto.WireProtocolVersion,
 		ServerTime:       t2,
 		ServerReceivedAt: t2,
 		ServerSentAt:     t3,
@@ -92,7 +92,7 @@ func TestLegacyServerTimeFallbackIsMarked(t *testing.T) {
 	finished := started.Add(100 * time.Millisecond)
 	mid := started.Add(finished.Sub(started) / 2)
 	resp := agentproto.SyncResponse{
-		Protocol:   agentproto.ProtocolVersion,
+		Protocol:   agentproto.WireProtocolVersion,
 		ServerTime: mid.Add(100 * time.Millisecond),
 	}
 	if realign := c.observeServerTime(resp, started, finished); realign {
@@ -201,7 +201,7 @@ func TestSyncClockSampleIgnoresEmptyPollProcessingAndSlowUpload(t *testing.T) {
 				t3 := time.Now().UTC()
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(agentproto.SyncResponse{
-					Protocol:         agentproto.ProtocolVersion,
+					Protocol:         agentproto.WireProtocolVersion,
 					ServerTime:       t2,
 					ServerReceivedAt: t2,
 					ServerSentAt:     t3,
@@ -214,7 +214,7 @@ func TestSyncClockSampleIgnoresEmptyPollProcessingAndSlowUpload(t *testing.T) {
 			c.cfg.Token = "test-token"
 			c.version = "test"
 			c.http = srv.Client()
-			req := agentproto.SyncRequest{Protocol: agentproto.ProtocolVersion, AgentID: "edge1"}
+			req := agentproto.SyncRequest{Protocol: agentproto.WireProtocolVersion, AgentID: "edge1"}
 			if tc.slowUpload {
 				req.Results = make([]agentproto.Round, 256)
 				for i := range req.Results {
