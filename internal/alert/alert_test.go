@@ -272,10 +272,16 @@ func TestAlertIgnoresOutOfOrderLateRounds(t *testing.T) {
 	if st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey); st == nil || st.State != StateFiring {
 		t.Fatalf("expected firing: %+v", st)
 	}
+	if got := engine.SkippedOutOfOrder(); got != 0 {
+		t.Fatalf("in-order evaluation skipped = %d, want 0", got)
+	}
 	// An older healthy round that arrives late must not resolve the alert.
 	lateAt := base.Add(time.Minute)
 	if err := engine.Evaluate(ctx, rt, meta, alertRound(a, lateAt, true, 10)); err != nil {
 		t.Fatal(err)
+	}
+	if got := engine.SkippedOutOfOrder(); got != 1 {
+		t.Fatalf("out-of-order skip count = %d, want 1", got)
 	}
 	if st, _ := s.GetAlertState(ctx, "loss-high", a.SeriesKey); st == nil || st.State != StateFiring {
 		t.Fatalf("out-of-order round rewound state: %+v", st)
@@ -293,6 +299,9 @@ func TestAlertIgnoresOutOfOrderLateRounds(t *testing.T) {
 	}
 	if wm, err := s.GetAlertWatermark(ctx, "loss-high", a.SeriesKey); err != nil || wm != nextAt.Unix() {
 		t.Fatalf("watermark = %d err=%v, want %d", wm, err, nextAt.Unix())
+	}
+	if got := engine.SkippedOutOfOrder(); got != 1 {
+		t.Fatalf("newer round changed skip count to %d, want 1", got)
 	}
 }
 

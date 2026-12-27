@@ -27,6 +27,7 @@ var wantMetricNames = []string{
 	"agent_renewals_total",
 	"notifications_delivered_total",
 	"notifications_failed_total",
+	"alert_rounds_skipped_out_of_order_total",
 	"scheduler_dispatched",
 	"scheduler_completed",
 	"scheduler_infrastructure_failures",
@@ -115,6 +116,7 @@ func TestMetricsNamesContract(t *testing.T) {
 		SchedulerInfrastructure: 103,
 		SchedulerSkippedOverlap: 104,
 		SchedulerHandlerErrors:  105,
+		AlertOutOfOrderSkipped:  13,
 		StartedAt:               startedAt,
 		Counters: contract.Counters{
 			RoundsInserted:         1,
@@ -149,30 +151,31 @@ func TestMetricsNamesContract(t *testing.T) {
 	}
 
 	wantValues := map[string]string{
-		"rounds_inserted_total":               "1",
-		"rounds_duplicate_total":              "2",
-		"rounds_rejected_total":               "3",
-		"probe_infrastructure_failures_total": "4",
-		"agent_sync_requests_total":           "5",
-		"agent_results_rejected_total":        "6",
-		"agent_auth_success_total":            "7",
-		"agent_auth_failures_total":           "8",
-		"agent_enrollments_total":             "9",
-		"agent_renewals_total":                "10",
-		"notifications_delivered_total":       "11",
-		"notifications_failed_total":          "12",
-		"scheduler_dispatched":                "101",
-		"scheduler_completed":                 "102",
-		"scheduler_infrastructure_failures":   "103",
-		"scheduler_skipped_overlap":           "104",
-		"scheduler_handler_errors":            "105",
-		"started_at_seconds":                  "1577934245",
+		"rounds_inserted_total":                   "1",
+		"rounds_duplicate_total":                  "2",
+		"rounds_rejected_total":                   "3",
+		"probe_infrastructure_failures_total":     "4",
+		"agent_sync_requests_total":               "5",
+		"agent_results_rejected_total":            "6",
+		"agent_auth_success_total":                "7",
+		"agent_auth_failures_total":               "8",
+		"agent_enrollments_total":                 "9",
+		"agent_renewals_total":                    "10",
+		"notifications_delivered_total":           "11",
+		"notifications_failed_total":              "12",
+		"alert_rounds_skipped_out_of_order_total": "13",
+		"scheduler_dispatched":                    "101",
+		"scheduler_completed":                     "102",
+		"scheduler_infrastructure_failures":       "103",
+		"scheduler_skipped_overlap":               "104",
+		"scheduler_handler_errors":                "105",
+		"started_at_seconds":                      "1577934245",
 	}
 	wantTypes := map[string]string{}
 	for _, name := range wantMetricNames {
 		wantTypes[name] = "gauge"
 	}
-	for _, name := range wantMetricNames[:12] {
+	for _, name := range wantMetricNames[:13] {
 		wantTypes[name] = "counter"
 	}
 	for _, name := range wantMetricNames {

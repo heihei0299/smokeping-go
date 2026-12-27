@@ -67,7 +67,7 @@ targets:
 - `notifiers.<name>.password`（SMTP）；
 - `agents.<id>.token`（中心节点注册 token）；
 - `agent.token`（agent 客户端 token）。
-- `agent.enrollment_token`（一次性登记 token）。
+- `agent.enrollment_token`（一次性登记 token，即 join token）。
 
 `@file:` 读取的必须是普通文件，大小不超过 64 KiB，内容去除首尾空白后不能为空。相对路径按进程当前工作目录解析。配置错误和日志不会输出解析后的密钥值。token 字段统一要求 24–4096 字节，不能包含空白或控制字符。
 
@@ -80,7 +80,7 @@ targets:
 | `listen` | `127.0.0.1:8080` | HTTP/HTTPS 监听地址。界面只读且没有内置登录，默认仅监听回环地址。 |
 | `data_dir` | `./data` | SQLite 数据库目录，文件名为 `smokeping.db`。相对路径按进程工作目录解析。 |
 | `workers` | `64` | 本地探测轮次的最大并发数，1–4096。修改需要重启。 |
-| `freshness` | `10m` | 30s–24h。超过该窗口未见到新轮次的系列会标为过期，新到达的过期轮次也不会进入告警队列。 |
+| `freshness` | `10m` | 30s–24h。同一窗口同时用于两个用途：**展示 stale**（超过窗口未见到新轮次的系列在界面标为过期）与**告警准入**（只有 `scheduled_at` 在该窗口内的新轮次才进入告警队列）。调大或调小该值会同时放宽或收紧这两项判断。 |
 | `tls_cert`、`tls_key` | 未设置 | 必须同时设置。设置后服务直接使用 TLS（最低 TLS 1.2）。修改需要重启。 |
 | `tls_client_ca` | 未设置 | 客户端证书 CA（PEM 文件）。设置后 `POST /api/v1/agent/*` 还要求已验证的客户端证书：CN 或 DNS SAN 必须等于 agent ID，URI SAN 必须等于 agent ID 或为 `spiffe://<trust-domain>/agent/<agentID>`（路径完全匹配）；Web 界面不强制客户端证书。该选项要求服务端直接终止 TLS，TLS 由反向代理终止时不要设置。需要同时设置 `tls_cert`/`tls_key`。修改需要重启。 |
 | `base_url` | 未设置 | 告警通知中详情链接的前缀，末尾 `/` 会被去掉。链接格式为 `<base_url>/target/<target-id>?probe=<probe-name>`。 |
@@ -96,7 +96,9 @@ targets:
 
 修改保留策略需要重启。后台维护任务每 5 分钟分批删除过期数据。用于 uptime 的地址变更记录随 `rollup_1h` 保留点清理，并为每个系列保留切点之前的最新一条记录作为锚点。
 
-系列键由目标 ID、探测名、执行 agent ID、主机、探测类型、地址族、端口和 UDP 模式共同决定。修改标题、分组、样本数、样本间隔、超时、轮次间隔或载荷大小不会改变系列键；修改主机、探测类型、端口、模式、地址族、探测名或执行节点会创建新系列，旧系列历史保留到过期。
+`storage.raw` 的保留期是告警评估积压的硬上限：超过 raw 保留期仍未评估的队列行（`alert_pending`）会在后台维护时作为孤儿清理，对应轮次不再评估，也不会触发告警。本次清理的数量记入 `MaintenanceStats.AlertPendingOrphans`，维护日志 `retention maintenance completed` 的 `alert_pending_orphans` 字段给出计数；计数大于 0 时还会输出 `alert queue rows dropped by retention` 警告。
+
+系列键由目标 ID、探测名、执行 agent ID、主机、探测类型、地址族、端口和 UDP 模式共同决定。修改标题、分组、样本数、样本间隔、超时、轮次间隔或载荷大小不会改变系列键；修改主机、探测类型、端口、模式、地址族、探测名或执行 agent 会创建新系列，旧系列历史保留到过期。系列离开当前 active 集合（例如目标或探测被移除、改名）后，其告警状态与水位线会在下次启动或配置重载时被清理；之后重新激活时告警从零开始，失败/恢复计数重置。
 
 ## presentation
 
@@ -236,7 +238,7 @@ presentation:
 
 各类型的实际语义：
 
-- **`ping`**：ICMPv4/ICMPv6 Echo。先尝试无特权 ICMP 数据报 socket，再尝试需要额外权限的 raw ICMP socket。无法创建 socket 属于采集器基础设施故障，不记为目标丢包。
+- **`ping`**：ICMPv4/ICMPv6 Echo。先尝试无特权 ICMP 数据报 socket，再尝试需要额外权限的 raw ICMP socket。无法创建 socket 属于探测基础设施故障，不记为目标丢包。
 - **`tcping`**：对目标端口完成 TCP 三次握手并计时，随后关闭连接。对端拒绝连接（`ECONNREFUSED`）计为丢包，错误码 `refused`。
 - **`udping`，`mode: echo`**：发送带随机 nonce 的 UDP 载荷，只接受来源正确且载荷前缀匹配 nonce 的回复。目标必须运行会回显数据的 UDP 服务；不回应数据的 UDP 服务不能用该模式测量延迟。
 - **`udping`，`mode: closed`**：发送 UDP 数据报，等待 ICMP Port Unreachable，并将它作为可达结果；端口开放或 ICMP 被过滤时会超时。它测量的是路径/主机响应，不是开放服务延迟，目前只在 Linux 上通过校验。
@@ -254,7 +256,7 @@ presentation:
 | `group` | `Root` | 展示分组路径，例如 `Internet/Web`。会去掉首尾 `/` 和空段；总长不超过 256 字节，每段不超过 64 字节，段内允许 Unicode 字母、数字、`_`、`-`、`.` 和空格。 |
 | `title` | 等于 `id` | 展示名称，最多 256 字节，有效 UTF-8，不能包含控制字符。修改标题不改变系列键。 |
 | `probes` | 必填 | 非空、不重复的探测名列表；每个名称必须在 `probes` 中定义。 |
-| `agent` | 未设置 | 指定执行该目标的已注册 agent ID；未设置时由中心进程执行。修改执行节点会创建新系列。 |
+| `agent` | 未设置 | 指定执行该目标的已注册 agent ID；未设置时由中心进程执行。修改执行 agent 会创建新系列。 |
 
 目标 ID 和探测引用必须唯一。服务端配置至少需要一个目标；未知探测、重复探测、未知 agent、重复目标 ID 都会使配置无效。
 
@@ -305,12 +307,18 @@ alerts:
 判定规则：
 
 - 一轮中缺少规则引用的指标时（例如 100% 丢包没有 RTT），规则保持原状态，不把缺失值当作恢复，也不推进该规则的失败/恢复计数；
-- 每个规则/系列按 `scheduled_at` 维护水位线，迟到或乱序的旧轮次不会把状态回退；
+- 每个规则/系列按 `scheduled_at` 维护水位线。到达时 `scheduled_at` 不晚于该水位线的迟到或乱序旧轮次会被完全跳过：不评估、不推进水位线，也不会触发或恢复告警（不只是“不回退状态”）。跳过次数计入 `smokeping_alert_rounds_skipped_out_of_order_total`；
 - 失败轮次使失败计数递增并清零恢复计数；进入 `firing` 后，达到 `clear_for` 个连续正常轮次会生成 `resolved` 事件并恢复；
 - `repeat` 只在规则仍为 `firing` 且距上次通知达到间隔时生成新的 `firing` 事件；
 - 状态转换、最近指标、发送时间和待发通知在同一数据库事务中保存。
 
-告警队列的准入使用 `server.freshness`：服务端只在原始轮次入队时仍处于新鲜窗口内时把它加入告警评估队列。迟到数据仍保存并可用于查询和绘图，但不会改变告警状态。入队后的失败重试和启动补偿不受之后变旧影响。告警状态与最近通知可在 `/api/v1/alerts`、`/api/v1/notifications` 和页面中查看。
+告警准入新鲜度使用 `server.freshness`（与 UI 展示 stale 的展示新鲜度共用同一窗口）：服务端只在原始轮次入队时仍处于新鲜窗口内时把它加入告警评估队列。迟到数据仍保存并可用于查询和绘图，但不会改变告警状态。入队后的失败重试和启动补偿不受之后变旧影响。告警状态与最近通知可在 `/api/v1/alerts`、`/api/v1/notifications` 和页面中查看。
+
+规则变更与积压：
+
+- 新增或改名规则会评估队列中尚未评估（pending）的轮次，不会回放已经评估过的轮次；
+- 规则的状态与水位线以 `(rule, series)` 为键；删除规则或改名后，旧规则名下的状态与水位线会在配置重载时清理，新规则名从零开始；
+- `alert_pending` 是系列级队列。超过 `storage.raw` 保留期仍未被评估的队列行会由后台维护作为孤儿清理（不再评估、不告警），见 [storage](#storage)。
 
 ## notifiers
 
@@ -326,7 +334,7 @@ alerts:
 | `headers` | 可选映射，最多 32 项；名称不超过 128 字节，不能为空或包含冒号、换行、控制字符；值不能包含换行。值支持 `${NAME}` 展开。 |
 | `allow_insecure` | 默认 `false`；允许非回环明文 HTTP，并关闭该 Webhook 的 TLS 证书校验。只在明确受控的环境启用。 |
 
-Webhook 只接受 2xx 响应，不跟随重定向。请求使用 `POST`，body 是告警事件 JSON，包含 `event`、`rule`、`series_key`、目标/探测信息、当前指标、`scheduled_at`、`observed_at`、`sent`/`received`/`loss_pct`、可选详情链接和 `text`。系统在自定义头之后设置 `Content-Type: application/json`、`User-Agent: smokeping-go`、`Idempotency-Key` 和 `X-SmokePing-Signature`，因此自定义头不能覆盖这些系统头。
+Webhook 只接受 2xx 响应，不跟随重定向。请求使用 `POST`，body 是告警事件 JSON，包含 `event`、`rule`、`series_key`、目标/探测信息、当前指标、`scheduled_at`、`observed_at`、`sent`/`received`/`loss_pct`、可选详情链接和 `text`。其中 `probe` 字段是探测名（probe name），JSON 字段名固定为 `probe`。系统在自定义头之后设置 `Content-Type: application/json`、`User-Agent: smokeping-go`、`Idempotency-Key` 和 `X-SmokePing-Signature`，因此自定义头不能覆盖这些系统头。
 
 ### smtp
 
@@ -376,7 +384,7 @@ agents:
 | `token` | 旧版静态 bearer token，24–4096 字节，支持 `${NAME}` 和 `@file:`；服务端运行时只保存 SHA-256 摘要。仅用于未配置 `public_key` 且未启用 `enrollment` 的 agent。 |
 | `public_key` | base64 编码的 Ed25519 公钥（32 字节）。配置后该 agent 只能用 v2 请求签名认证，bearer 请求一律 401 拒绝。用 `smokeping agent keygen` 生成密钥对并打印公钥。 |
 | `host` | 主机分组标识，规则同 agent ID；用于按主机批量吊销（`agent_auth.revoked_hosts`）和日志归属。 |
-| `enrollment` | `false`。为 `true` 时允许该 agent 用一次性 join token 登记并绑定自己的公钥，无需预先填写 `public_key`。登记后的公钥保存在 SQLite 的 `agent_credentials` 表中。 |
+| `enrollment` | `false`。为 `true` 时允许该 agent 用一次性 join token（也称 enrollment token）登记并绑定自己的公钥，无需预先填写 `public_key`。登记后的公钥保存在 SQLite 的 `agent_credentials` 表中。 |
 
 一次性登记流程：
 
@@ -496,7 +504,7 @@ smokeping agent tpm-attestation --config /etc/smokeping/agent.yaml \
 - `resolved_set`：该轮所有可用解析地址的排序去重集合；缺失时服务端回退到单个 `resolved_addr` 的变化判断 uptime；
 - `pings_us`：该轮成功样本的 RTT（微秒、升序）；非空时必须恰好等于 `received` 个，长度不超过 `sent` 和 100，且单调不减。
 
-响应包含协议版本、`config_version`、分配给该 agent 的 `assignments`、`accepted`/`duplicates`/`rejected` 计数与拒绝列表，以及服务端时间戳。服务端按 `(series_key, scheduled_at)` 去重：内容一致的重传计入 `duplicates`，不会重复存储；同键但内容不一致计入 `rejected`，原因为 `conflict`，并保留先写入的旧值；并拒绝未知系列、过旧、未来超过 5 分钟或字段无效的轮次；拒绝项仍会随响应返回，agent 不会无限重传。同步请求受并发槽位、IP 限流和 agent ID 限流约束；繁忙时可能返回 `503` 和 `Retry-After`。
+响应包含协议版本、`config_version`、分配给该 agent 的 `assignments`、`accepted`/`duplicates`/`rejected` 计数与拒绝列表，以及服务端时间戳。服务端按 `(series_key, scheduled_at)` 去重，比较字段为规范化后的 `sent`、`received`、`rtt_*`、`error`、`duration_ms`、`resolved_addr` 与 `pings_us`；`resolved_set` 与服务器写入的 `received_at` 不参与比较。同键且内容一致的重传计入 `duplicates`；同键但内容不一致计入 `rejected`，原因为 `conflict`，并保留先写入的旧值。服务端还拒绝未知系列、过旧、未来超过 5 分钟或字段无效的轮次：`scheduled_at` 早于 `storage.raw` 保留起点的轮次以 `too_old` 拒绝，不会写入、不会回填或重算 rollup，也不会补建告警队列项。拒绝项仍会随响应返回，agent 不会无限重传，且收到有效同步响应后仍会删除该批 spool（重传同一 payload 无济于事）。同步请求受并发槽位、IP 限流和 agent ID 限流约束；繁忙时可能返回 `503` 和 `Retry-After`。
 
 **升级顺序：先升级中心服务端，再升级 agent。** `pings_us` 和 `resolved_set` 是协议版本 1 内新增的可选字段；旧服务端使用严格解码，会拒绝包含这些字段的请求。旧 agent 仍可连接新服务端，但缺少 `resolved_set` 时多地址轮转可能被误判为地址变化。agent 认为同步响应有效后，会使用其中的 `server_received_at` 和 `server_sent_at` 做 NTP 风格时钟校准；响应缺少新时间戳时回退到旧版 `server_time` 算法。
 

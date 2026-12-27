@@ -268,12 +268,17 @@ func (a *App) Handler() http.Handler {
 func (a *App) Stats() contract.Stats {
 	sc := a.scheduler.Stats()
 	delivered, failed := a.dispatcher.Stats()
+	var skippedOutOfOrder uint64
+	if e, ok := a.alerts.(interface{ SkippedOutOfOrder() uint64 }); ok {
+		skippedOutOfOrder = e.SkippedOutOfOrder()
+	}
 	return contract.Stats{
 		SchedulerDispatched:     sc.Dispatched,
 		SchedulerCompleted:      sc.Completed,
 		SchedulerInfrastructure: sc.Infrastructure,
 		SchedulerSkippedOverlap: sc.SkippedOverlap,
 		SchedulerHandlerErrors:  sc.HandlerErrors,
+		AlertOutOfOrderSkipped:  skippedOutOfOrder,
 		StartedAt:               a.startedAt,
 		Counters: contract.Counters{
 			RoundsInserted:         a.roundsInserted.Load(),

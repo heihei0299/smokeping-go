@@ -42,7 +42,7 @@ kill -HUP "$(pidof smokeping)"
 
 其中第二个 `timeout` 是每轮主机名解析的预算，`min(interval/10, 2s)` 是调度抖动的最大延迟。主机名在进入 RTT 计时前解析，解析结果缓存 60 秒；当前探测的地址族有多个可用地址时按轮次轮换，并记录该轮所有可用地址的排序去重集合（`resolved_set`）。
 
-采集器本地问题——例如无法创建 ICMP/TCP/UDP socket、权限不足、取消或未尝试任何样本——会作为基础设施故障记录和计数，不会写成目标丢包。DNS 解析失败则是该轮 100% 丢包，错误码为 `dns`。
+探测基础设施问题——例如无法创建 ICMP/TCP/UDP socket、权限不足、取消或未尝试任何样本——会作为基础设施故障记录和计数，不会写成目标丢包。DNS 解析失败则是该轮 100% 丢包，错误码为 `dns`。
 
 ## 页面与图表
 
@@ -101,7 +101,7 @@ kill -HUP "$(pidof smokeping)"
 
 告警规则由选择器、1 到 16 条条件、滞回计数和通知器列表组成。条件可比较 `loss_pct`、`rtt_median_ms`、`rtt_avg_ms`、`rtt_max_ms`、`rtt_stddev_ms`，操作符包括 `gt`、`gte`、`lt`、`lte`、`eq`、`ne`。规则在所有条件都满足时判定为失败；连续失败达到 `for` 后进入 `firing`，连续正常达到 `clear_for` 后发送 `resolved`，`repeat` 控制告警持续期间的重发间隔。若当前轮次缺少某条规则引用的指标，例如 100% 丢包时没有 RTT，规则保持原状态，不把缺失数据当作恢复。
 
-只有入队时仍处于 `server.freshness` 窗口内的原始轮次才会进入告警队列；迟到数据仍可查询和绘图，但不会改变告警状态。入队后的重试和启动补偿不受后续变旧影响。状态转换和待发通知在同一个数据库事务中保存。
+只有入队时仍处于 `server.freshness` 窗口内的原始轮次才会进入告警队列；迟到数据仍可查询和绘图，但不会改变告警状态。入队后的重试和启动补偿不受后续变旧影响。状态转换和待发通知在同一个数据库事务中保存。乱序旧轮次的跳过规则、规则变更对积压队列的影响以及超过 `storage.raw` 的队列清理见[配置参考](configuration.md#alerts)。
 
 通知由持久 outbox 投递：失败后最多尝试 5 次，重试间隔从 5 秒指数增长；成功和失败状态都会记录。投递语义为 at-least-once，接收端应使用 `Idempotency-Key` 或邮件 `Message-ID` 去重。Webhook 支持 HMAC-SHA256 签名（`X-SmokePing-Signature: sha256=<hex>`）；SMTP 支持 `starttls`、`tls` 和 `none`。字段和投递细节见 [配置参考](configuration.md#notifiers)。
 
@@ -136,7 +136,7 @@ Web 界面只读，没有内置登录。默认监听 `127.0.0.1:8080`；需要�
 | `POST /api/v1/agent/renew` | 用 v2 请求签名续签 session 凭据 |
 | `GET /healthz` | 进程存活；返回 `ok` |
 | `GET /readyz` | 配置已加载且 SQLite 可访问；不可用时返回 503 |
-| `GET /metrics` | Prometheus 文本格式指标；含 agent 认证成功/失败、登记与续签计数 |
+| `GET /metrics` | Prometheus 文本格式指标；含 agent 认证成功/失败、登记与续签计数，以及告警乱序跳过计数（`smokeping_alert_rounds_skipped_out_of_order_total`） |
 
 `/api/v1/graph` 的 `range` 可取 `1h`、`3h`、`6h`、`24h`、`7d`、`1w`、`30d`、`1y`（默认 `24h`）。每个系列返回 `meta`、`points`、`probe_desc`、`samples`、`interval_seconds` 和 `stats`。`compact=1` 省略点中的空值可选字段；`fields=overlay` 只允许这一个取值，点只保留 `t`、`has_data`、`rtt_median_ms` 和 `rtt_stddev_ms`（值为空时省略），统计对象仍保持完整。
 

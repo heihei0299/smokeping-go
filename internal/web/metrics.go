@@ -21,6 +21,7 @@ const (
 	metricAgentRenewalsTotal              = "agent_renewals_total"
 	metricNotificationsDeliveredTotal     = "notifications_delivered_total"
 	metricNotificationsFailedTotal        = "notifications_failed_total"
+	metricAlertRoundsSkippedOutOfOrder    = "alert_rounds_skipped_out_of_order_total"
 	metricSchedulerDispatched             = "scheduler_dispatched"
 	metricSchedulerCompleted              = "scheduler_completed"
 	metricSchedulerInfrastructureFailures = "scheduler_infrastructure_failures"
@@ -45,6 +46,7 @@ var metricNames = []string{
 	metricAgentRenewalsTotal,
 	metricNotificationsDeliveredTotal,
 	metricNotificationsFailedTotal,
+	metricAlertRoundsSkippedOutOfOrder,
 	metricSchedulerDispatched,
 	metricSchedulerCompleted,
 	metricSchedulerInfrastructureFailures,
@@ -69,7 +71,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	writeCounter(metricRoundsInsertedTotal, "Measurement rounds persisted.", st.RoundsInserted)
 	writeCounter(metricRoundsDuplicateTotal, "Duplicate round submissions ignored.", st.RoundsDuplicate)
 	writeCounter(metricRoundsRejectedTotal, "Round submissions rejected during validation.", st.RoundsRejected)
-	writeCounter(metricProbeInfrastructureFailures, "Collector-local probe failures not counted as packet loss.", st.ProbeInfrastructure)
+	writeCounter(metricProbeInfrastructureFailures, "Agent-local probe failures not counted as packet loss.", st.ProbeInfrastructure)
 	writeCounter(metricAgentSyncRequestsTotal, "Authorized agent sync requests.", st.AgentSyncRequests)
 	writeCounter(metricAgentResultsRejectedTotal, "Agent results rejected or unauthorized.", st.AgentResultsRejected)
 	writeCounter(metricAgentAuthSuccessTotal, "Successful agent authentication decisions.", st.AgentAuthSuccess)
@@ -78,9 +80,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	writeCounter(metricAgentRenewalsTotal, "Agent session credentials renewed.", st.AgentRenewals)
 	writeCounter(metricNotificationsDeliveredTotal, "Notifications delivered successfully.", st.NotificationsDelivered)
 	writeCounter(metricNotificationsFailedTotal, "Notifications permanently failed.", st.NotificationsFailed)
+	writeCounter(metricAlertRoundsSkippedOutOfOrder, "Alert evaluations skipped because the round was at or before the watermark.", st.AlertOutOfOrderSkipped)
 	writeGauge(metricSchedulerDispatched, "Measurement rounds dispatched by the scheduler.", st.SchedulerDispatched)
 	writeGauge(metricSchedulerCompleted, "Measurement rounds completed.", st.SchedulerCompleted)
-	writeGauge(metricSchedulerInfrastructureFailures, "Probe rounds that failed at the collector.", st.SchedulerInfrastructure)
+	writeGauge(metricSchedulerInfrastructureFailures, "Probe rounds that failed at the agent.", st.SchedulerInfrastructure)
 	writeGauge(metricSchedulerSkippedOverlap, "Ticks skipped because the prior round was still running.", st.SchedulerSkippedOverlap)
 	writeGauge(metricSchedulerHandlerErrors, "Result handler panics or errors.", st.SchedulerHandlerErrors)
 	if !st.StartedAt.IsZero() {

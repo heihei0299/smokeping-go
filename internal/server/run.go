@@ -169,10 +169,15 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 			}
 			continue
 		}
-		if st.RawDeleted+st.Rollup5mDel+st.Rollup1hDel+st.SeriesDeleted > 0 {
+		if st.RawDeleted+st.Rollup5mDel+st.Rollup1hDel+st.SeriesDeleted+st.AlertPendingOrphans > 0 {
 			a.logger.Info("retention maintenance completed",
 				"raw_deleted", st.RawDeleted, "rollup_5m_deleted", st.Rollup5mDel,
-				"rollup_1h_deleted", st.Rollup1hDel, "series_deleted", st.SeriesDeleted)
+				"rollup_1h_deleted", st.Rollup1hDel, "series_deleted", st.SeriesDeleted,
+				"alert_pending_orphans", st.AlertPendingOrphans)
+		}
+		if st.AlertPendingOrphans > 0 {
+			a.logger.Warn("alert queue rows dropped by retention",
+				"count", st.AlertPendingOrphans)
 		}
 	}
 }

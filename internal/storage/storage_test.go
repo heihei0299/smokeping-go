@@ -1331,12 +1331,53 @@ func TestMaintainDeletesOrphanPendingWithExpiredRawBatch(t *testing.T) {
 	if st.RawDeleted != 1 {
 		t.Fatalf("expected one expired raw round, got %d", st.RawDeleted)
 	}
+	if st.AlertPendingOrphans != 1 {
+		t.Fatalf("expected one orphan pending row, got %d", st.AlertPendingOrphans)
+	}
 	pending, err := s.PendingAlertRounds(ctx, now, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(pending) != 1 || !pending[0].Round.ScheduledAt.Equal(retained.ScheduledAt) {
 		t.Fatalf("expected only the retained round pending, got %+v", pending)
+	}
+}
+
+func TestMaintainCountsOrphanAlertPendingFromFallback(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	round := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	if _, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted retention pass: the raw round is gone but its
+	// alert_pending row survived, and the round is not yet past raw retention.
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM rounds
+		WHERE series_id=(SELECT id FROM series WHERE series_key=?) AND scheduled_at=?`,
+		a.SeriesKey, round.ScheduledAt.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return base.Add(time.Hour) })
+	st, err := s.Maintain(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RawDeleted != 0 || st.AlertPendingOrphans != 1 {
+		t.Fatalf("maintenance stats = %+v, want RawDeleted=0 AlertPendingOrphans=1", st)
+	}
+	var rows int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_pending`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("alert_pending rows = %d, want 0", rows)
 	}
 }
 
@@ -1600,12 +1641,15 @@ func TestDeleteExpiredRoundsCleansOnlyBatchRange(t *testing.T) {
 	}
 
 	cutoff := lastExpiredAt.Add(time.Second).Unix()
-	deleted, err := s.deleteExpiredRounds(ctx, cutoff)
+	deleted, orphansDeleted, err := s.deleteExpiredRounds(ctx, cutoff)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if deleted != expired {
 		t.Fatalf("deleted raw rounds = %d, want %d", deleted, expired)
+	}
+	if orphansDeleted != 2 {
+		t.Fatalf("deleted batch-local orphan pending rows = %d, want 2", orphansDeleted)
 	}
 	// Both batch-local queue rows were removed with their raw rounds, but the
 	// orphan outside the touched scheduled_at intervals was not scanned yet.

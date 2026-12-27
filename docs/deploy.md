@@ -102,7 +102,7 @@ services:
       - NET_RAW
 ```
 
-程序无法打开 ICMP/TCP/UDP socket 时会记录采集器基础设施故障，不会伪造目标丢包。`udping` 的 `mode: closed` 目前只支持 Linux，容器镜像本身基于 Linux。
+程序无法打开 ICMP/TCP/UDP socket 时会记录执行 agent 的基础设施故障，不会伪造目标丢包。`udping` 的 `mode: closed` 目前只支持 Linux，容器镜像本身基于 Linux。
 
 ### 对外访问
 

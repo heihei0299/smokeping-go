@@ -25,6 +25,10 @@ type MaintenanceStats struct {
 	Rollup5mDel   int64
 	Rollup1hDel   int64
 	SeriesDeleted int64
+	// AlertPendingOrphans counts alert_pending rows removed in this pass
+	// because their raw round no longer exists. Those rounds can never be
+	// evaluated, so no alert is emitted for them.
+	AlertPendingOrphans int64
 }
 
 // Maintain deletes expired raw and rollup data in bounded batches. It never
@@ -47,14 +51,16 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 	// running retention work. Their rounds are gone, so they can never be
 	// evaluated and must not linger in the queue. This fallback runs in
 	// bounded transactions and is idempotent with the per-batch cleanup.
-	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+	orphans, err := s.cleanupOrphanAlertPendingBatches(ctx, orphanAlertPendingBatch)
+	if err != nil {
 		return st, err
 	}
+	st.AlertPendingOrphans += orphans
 
-	var err error
-	if st.RawDeleted, err = s.deleteExpiredRounds(ctx, rawCut); err != nil {
+	if st.RawDeleted, orphans, err = s.deleteExpiredRounds(ctx, rawCut); err != nil {
 		return st, err
 	}
+	st.AlertPendingOrphans += orphans
 	if st.Rollup5mDel, err = s.deleteBatched(ctx,
 		`DELETE FROM rollup_5m WHERE rowid IN (SELECT rowid FROM rollup_5m WHERE bucket < ? LIMIT 10000)`,
 		r5Cut,
@@ -119,9 +125,10 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 	}
 	// End-of-pass fallback for any orphan queue rows outside the raw batches
 	// (for example rows left by an earlier crash or external deletion).
-	if err := s.cleanupOrphanAlertPending(ctx); err != nil {
+	if orphans, err = s.cleanupOrphanAlertPendingBatches(ctx, orphanAlertPendingBatch); err != nil {
 		return st, err
 	}
+	st.AlertPendingOrphans += orphans
 	// Passive checkpoint keeps the WAL bounded without blocking readers.
 	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 	return st, nil
@@ -150,7 +157,8 @@ func (s *Store) deleteBatched(ctx context.Context, query string, cutoff int64) (
 
 // cleanupOrphanAlertPending removes queue rows whose rounds no longer exist.
 func (s *Store) cleanupOrphanAlertPending(ctx context.Context) error {
-	return s.cleanupOrphanAlertPendingBatches(ctx, orphanAlertPendingBatch)
+	_, err := s.cleanupOrphanAlertPendingBatches(ctx, orphanAlertPendingBatch)
+	return err
 }
 
 const (
@@ -192,7 +200,7 @@ const (
 // rows. Oldest entries are scanned first because orphaned rows are typically
 // older than the raw retention cutoff, so progress is made even when a pass is
 // canceled before the entire queue is scanned.
-func (s *Store) cleanupOrphanAlertPendingBatches(ctx context.Context, batch int) error {
+func (s *Store) cleanupOrphanAlertPendingBatches(ctx context.Context, batch int) (int64, error) {
 	if batch < 1 {
 		batch = orphanAlertPendingBatch
 	}
@@ -200,14 +208,15 @@ func (s *Store) cleanupOrphanAlertPendingBatches(ctx context.Context, batch int)
 		havePrev      bool
 		prevScheduled int64
 		prevSeries    int64
+		total         int64
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("storage: cleanup alert pending: %w", err)
+			return total, fmt.Errorf("storage: cleanup alert pending: %w", err)
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return fmt.Errorf("storage: begin alert pending cleanup: %w", err)
+			return total, fmt.Errorf("storage: begin alert pending cleanup: %w", err)
 		}
 		var rows *sql.Rows
 		if havePrev {
@@ -218,7 +227,7 @@ func (s *Store) cleanupOrphanAlertPendingBatches(ctx context.Context, batch int)
 		}
 		if err != nil {
 			tx.Rollback()
-			return fmt.Errorf("storage: scan alert pending cleanup: %w", err)
+			return total, fmt.Errorf("storage: scan alert pending cleanup: %w", err)
 		}
 		var count int
 		var lastScheduled, lastSeries int64
@@ -226,44 +235,51 @@ func (s *Store) cleanupOrphanAlertPendingBatches(ctx context.Context, batch int)
 			if err := rows.Scan(&lastScheduled, &lastSeries); err != nil {
 				rows.Close()
 				tx.Rollback()
-				return fmt.Errorf("storage: scan alert pending cleanup: %w", err)
+				return total, fmt.Errorf("storage: scan alert pending cleanup: %w", err)
 			}
 			count++
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
 			tx.Rollback()
-			return fmt.Errorf("storage: scan alert pending cleanup: %w", err)
+			return total, fmt.Errorf("storage: scan alert pending cleanup: %w", err)
 		}
 		if err := rows.Close(); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("storage: scan alert pending cleanup: %w", err)
+			return total, fmt.Errorf("storage: scan alert pending cleanup: %w", err)
 		}
 		if count == 0 {
 			if err := tx.Commit(); err != nil {
-				return fmt.Errorf("storage: commit alert pending cleanup: %w", err)
+				return total, fmt.Errorf("storage: commit alert pending cleanup: %w", err)
 			}
-			return nil
+			return total, nil
 		}
+		var res sql.Result
 		if havePrev {
-			_, err = tx.ExecContext(ctx, deleteOrphanAlertPendingBetweenSQL,
+			res, err = tx.ExecContext(ctx, deleteOrphanAlertPendingBetweenSQL,
 				prevScheduled, prevSeries, lastScheduled, lastSeries)
 		} else {
-			_, err = tx.ExecContext(ctx, deleteOrphanAlertPendingUpToSQL,
+			res, err = tx.ExecContext(ctx, deleteOrphanAlertPendingUpToSQL,
 				lastScheduled, lastSeries)
 		}
 		if err != nil {
 			tx.Rollback()
-			return fmt.Errorf("storage: cleanup alert pending: %w", err)
+			return total, fmt.Errorf("storage: cleanup alert pending: %w", err)
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			tx.Rollback()
+			return total, fmt.Errorf("storage: cleanup alert pending result: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("storage: commit alert pending cleanup: %w", err)
+			return total, fmt.Errorf("storage: commit alert pending cleanup: %w", err)
 		}
+		total += deleted
 		prevScheduled, prevSeries, havePrev = lastScheduled, lastSeries, true
 		if count < batch {
 			// Every row after the previous cursor was inspected in this
 			// transaction, so there is nothing left to scan.
-			return nil
+			return total, nil
 		}
 	}
 }
@@ -297,11 +313,16 @@ const (
 // scheduled_at interval touched by a raw deletion batch. The interval is a
 // contiguous index range, so the (scheduled_at, series_id) index bounds the
 // scan while the NOT EXISTS probe keeps any still-valid queue row.
-func deleteOrphanAlertPendingRange(ctx context.Context, tx *sql.Tx, lo, hi int64) error {
-	if _, err := tx.ExecContext(ctx, deleteOrphanAlertPendingRangeSQL, lo, hi); err != nil {
-		return fmt.Errorf("storage: cleanup alert pending: %w", err)
+func deleteOrphanAlertPendingRange(ctx context.Context, tx *sql.Tx, lo, hi int64) (int64, error) {
+	res, err := tx.ExecContext(ctx, deleteOrphanAlertPendingRangeSQL, lo, hi)
+	if err != nil {
+		return 0, fmt.Errorf("storage: cleanup alert pending: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("storage: cleanup alert pending result: %w", err)
+	}
+	return n, nil
 }
 
 // deleteExpiredRounds deletes expired raw rounds in bounded batches. Each
@@ -309,50 +330,53 @@ func deleteOrphanAlertPendingRange(ctx context.Context, tx *sql.Tx, lo, hi int64
 // alert_pending rows only within that range in the same transaction. This
 // keeps crash safety without a global queue scan per batch (which would scan
 // a large pending backlog under the write lock).
-func (s *Store) deleteExpiredRounds(ctx context.Context, cutoff int64) (int64, error) {
-	var total int64
+func (s *Store) deleteExpiredRounds(ctx context.Context, cutoff int64) (int64, int64, error) {
+	var total, orphans int64
 	for {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return total, fmt.Errorf("storage: begin retention delete: %w", err)
+			return total, orphans, fmt.Errorf("storage: begin retention delete: %w", err)
 		}
 		var minAt, maxAt sql.NullInt64
 		if err := tx.QueryRowContext(ctx, expiredRoundsBoundsSQL, cutoff, retentionBatchSize).
 			Scan(&minAt, &maxAt); err != nil {
 			tx.Rollback()
-			return total, fmt.Errorf("storage: retention delete bounds: %w", err)
+			return total, orphans, fmt.Errorf("storage: retention delete bounds: %w", err)
 		}
 		if !minAt.Valid || !maxAt.Valid {
 			if err := tx.Commit(); err != nil {
-				return total, fmt.Errorf("storage: commit retention delete: %w", err)
+				return total, orphans, fmt.Errorf("storage: commit retention delete: %w", err)
 			}
-			return total, nil
+			return total, orphans, nil
 		}
 		res, err := tx.ExecContext(ctx, deleteExpiredRoundsBatchSQL, cutoff, retentionBatchSize)
 		if err != nil {
 			tx.Rollback()
-			return total, fmt.Errorf("storage: retention delete: %w", err)
+			return total, orphans, fmt.Errorf("storage: retention delete: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
 			tx.Rollback()
-			return total, fmt.Errorf("storage: retention delete result: %w", err)
+			return total, orphans, fmt.Errorf("storage: retention delete result: %w", err)
 		}
+		var deleted int64
 		if n > 0 {
-			if err := deleteOrphanAlertPendingRange(ctx, tx, minAt.Int64, maxAt.Int64); err != nil {
+			deleted, err = deleteOrphanAlertPendingRange(ctx, tx, minAt.Int64, maxAt.Int64)
+			if err != nil {
 				tx.Rollback()
-				return total, err
+				return total, orphans, err
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return total, fmt.Errorf("storage: commit retention delete: %w", err)
+			return total, orphans, fmt.Errorf("storage: commit retention delete: %w", err)
 		}
 		total += n
+		orphans += deleted
 		if n < retentionBatchSize {
-			return total, nil
+			return total, orphans, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return total, err
+			return total, orphans, err
 		}
 	}
 }

@@ -35,6 +35,7 @@ type Stats struct {
 	SchedulerInfrastructure int64
 	SchedulerSkippedOverlap int64
 	SchedulerHandlerErrors  int64
+	AlertOutOfOrderSkipped  uint64
 	StartedAt               time.Time
 	Counters
 }

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/model"
@@ -65,10 +66,11 @@ type Config struct {
 
 // Engine serializes state evaluation per rule/series.
 type Engine struct {
-	store  Store
-	logger *slog.Logger
-	mu     sync.Mutex
-	now    func() time.Time
+	store             Store
+	logger            *slog.Logger
+	mu                sync.Mutex
+	now               func() time.Time
+	skippedOutOfOrder atomic.Uint64
 }
 
 // New creates an alert engine over an already opened store.
@@ -88,6 +90,13 @@ func (e *Engine) SetClock(now func() time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.now = now
+}
+
+// SkippedOutOfOrder reports how many rule evaluations were skipped because
+// the round was at or before the rule/series watermark. Such rounds are
+// neither evaluated nor able to emit a notification.
+func (e *Engine) SkippedOutOfOrder() uint64 {
+	return e.skippedOutOfOrder.Load()
 }
 
 type queuedEvaluationKey struct{}
@@ -141,6 +150,8 @@ func (e *Engine) Evaluate(ctx context.Context, cfg Config, meta model.SeriesMeta
 		}
 		if watermark > 0 && scheduledAt <= watermark {
 			// Never let a late or out-of-order round move state backwards.
+			// The round is skipped entirely: not evaluated, no notification.
+			e.skippedOutOfOrder.Add(1)
 			continue
 		}
 		failing, complete := evalConditions(rule.Conditions, values)
