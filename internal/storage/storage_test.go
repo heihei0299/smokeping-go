@@ -952,6 +952,9 @@ func TestListSeriesStatusesLatestFromRollupAfterRawExpiry(t *testing.T) {
 	if len(statuses) != 1 || statuses[0].Latest == nil {
 		t.Fatalf("expected latest status from rollup: %+v", statuses)
 	}
+	if !statuses[0].LatestAggregate {
+		t.Fatalf("latest from rollup must be marked aggregate: %+v", statuses[0])
+	}
 	latest := statuses[0].Latest
 	if !latest.ScheduledAt.Equal(base) || latest.Sent != 2 || latest.Received != 2 {
 		t.Fatalf("unexpected rollup latest: %+v", latest)
@@ -970,6 +973,43 @@ func TestListSeriesStatusesLatestFromRollupAfterRawExpiry(t *testing.T) {
 	}
 	if len(statuses) != 1 || statuses[0].Latest == nil || !statuses[0].Latest.ScheduledAt.Equal(base) {
 		t.Fatalf("expected latest status from hour rollup: %+v", statuses)
+	}
+	if !statuses[0].LatestAggregate {
+		t.Fatalf("latest from hour rollup must be marked aggregate: %+v", statuses[0])
+	}
+}
+
+func TestListSeriesStatusesRawWinsTieWithRollupAndIsNotAggregate(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ret := Retention{Raw: 2 * time.Hour, Rollup5m: 24 * time.Hour, Rollup1h: 7 * 24 * time.Hour}
+	s := testStore(t, ret, base)
+	a := testAssignment("target", "https", "127.0.0.1")
+	if err := s.RegisterAssignments(ctx, []model.Assignment{a}); err != nil {
+		t.Fatal(err)
+	}
+	// The single raw round and the 5m/1h rollup buckets all share base as
+	// their timestamp. The Error value only survives the raw round, so it
+	// proves the raw row won the tie and was not replaced by an aggregate.
+	round := roundAt(a, base, 2, 2, 1000, 1000, 1000, 1000, 0)
+	round.Error = model.ErrorTimeout
+	if _, err := s.IngestRounds(ctx, []model.Round{round}); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := s.ListSeriesStatuses(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].Latest == nil {
+		t.Fatalf("expected raw latest status: %+v", statuses)
+	}
+	if statuses[0].LatestAggregate {
+		t.Fatalf("raw latest must not be marked aggregate: %+v", statuses[0])
+	}
+	latest := statuses[0].Latest
+	if !latest.ScheduledAt.Equal(base) || latest.Error != model.ErrorTimeout ||
+		latest.Sent != 2 || latest.Received != 2 {
+		t.Fatalf("raw latest should win the timestamp tie: %+v", latest)
 	}
 }
 

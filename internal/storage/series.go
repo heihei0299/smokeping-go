@@ -170,8 +170,8 @@ type SeriesStatus = model.SeriesStatus
 
 // ListSeriesStatuses returns active (or all) series with their latest
 // observation. When raw rounds have expired but rollups remain, the newest
-// rollup bucket is converted into an aggregate round so the UI keeps showing
-// the last known status instead of no data.
+// rollup bucket is surfaced as an aggregate observation (LatestAggregate=true)
+// so the UI keeps showing the last known status instead of no data.
 func (s *Store) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]SeriesStatus, error) {
 	return s.listSeriesStatuses(ctx, includeRetired, "")
 }
@@ -268,15 +268,18 @@ func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, tar
 				DurationMS:  duration.Int64,
 				Resolved:    resolved.String,
 			}
+			st.LatestAggregate = false
 			latestTS = scheduled.Int64
 		}
 		// Prefer exact raw rounds on equal timestamps, then the finer rollup.
 		if r5.bucket.Valid && r5.bucket.Int64 > latestTS {
-			st.Latest = rollupLatestRound(st.Meta.Key, r5)
+			st.Latest = rollupLatestObservation(st.Meta.Key, r5)
+			st.LatestAggregate = true
 			latestTS = r5.bucket.Int64
 		}
 		if r1.bucket.Valid && r1.bucket.Int64 > latestTS {
-			st.Latest = rollupLatestRound(st.Meta.Key, r1)
+			st.Latest = rollupLatestObservation(st.Meta.Key, r1)
+			st.LatestAggregate = true
 		}
 		out = append(out, st)
 	}
@@ -297,9 +300,13 @@ type rollupRow struct {
 	valid  sql.NullInt64
 }
 
-// rollupLatestRound synthesizes the aggregate observation of one rollup bucket.
-// The bucket start is the best available timestamp for that aggregate.
-func rollupLatestRound(seriesKey string, r rollupRow) *model.Round {
+// rollupLatestObservation returns the aggregate observation of one rollup
+// bucket as a *model.Round carrying bucket-level values only. It is not a
+// measurement round: the bucket start is the only available timestamp, the
+// sent/received values are sums over the bucket, and there is no per-round
+// error or standard deviation. Callers must mark it with
+// SeriesStatus.LatestAggregate.
+func rollupLatestObservation(seriesKey string, r rollupRow) *model.Round {
 	bucket := time.Unix(r.bucket.Int64, 0).UTC()
 	round := &model.Round{
 		SeriesKey:   seriesKey,

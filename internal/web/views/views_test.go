@@ -161,6 +161,61 @@ func TestBuilderSharedViewsBuildsTargetsAndGroups(t *testing.T) {
 	}
 }
 
+func TestBuilderSharedViewsAggregateObservationIsNotARound(t *testing.T) {
+	rt := testSnapshot()
+	icmp := rt.Probes["icmp"]
+	alpha := model.AssignmentFor(rt.Targets[0], icmp)
+	beta := model.AssignmentFor(rt.Targets[1], icmp)
+	now := time.Now().UTC()
+	bucket := now.Add(-6 * time.Hour).Truncate(5 * time.Minute)
+	store := &fakeStore{
+		statuses: []model.SeriesStatus{
+			{Meta: model.SeriesMeta{Key: alpha.SeriesKey}, Latest: &model.Round{
+				SeriesKey: alpha.SeriesKey, ScheduledAt: now.Add(-10 * time.Second),
+				Sent: 5, Received: 5, RTTMedianUS: 2000, RTTAvgUS: 2500,
+			}},
+			{Meta: model.SeriesMeta{Key: beta.SeriesKey}, Latest: &model.Round{
+				SeriesKey: beta.SeriesKey, ScheduledAt: bucket, ReceivedAt: bucket,
+				Sent: 40, Received: 38, RTTMinUS: 1000, RTTMaxUS: 9000,
+				RTTMedianUS: 4000, RTTAvgUS: 4500,
+			}, LatestAggregate: true},
+		},
+	}
+
+	targets, _, err := New(store).SharedViews(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("SharedViews: %v", err)
+	}
+	raw := targets[0].Series[0]
+	if !raw.HasData || raw.Stale || raw.RTTMedianMS == nil || *raw.RTTMedianMS != 2 ||
+		raw.LossPct == nil || *raw.LossPct != 0 || raw.Sent != 5 || raw.Received != 5 ||
+		raw.StatusClass != "ok" || raw.StatusLabel != "正常" {
+		t.Fatalf("raw series view = %+v", raw)
+	}
+	agg := targets[1].Series[0]
+	if !agg.HasData || !agg.Stale {
+		t.Fatalf("aggregate must count as data and stale: %+v", agg)
+	}
+	if agg.LastScheduledAt == nil || !agg.LastScheduledAt.Equal(bucket) {
+		t.Fatalf("aggregate bucket timestamp = %v, want %v", agg.LastScheduledAt, bucket)
+	}
+	if agg.RTTMedianMS != nil || agg.RTTAvgMS != nil || agg.LossPct != nil {
+		t.Fatalf("aggregate must not expose round RTT/loss: %+v", agg)
+	}
+	if agg.Sent != 0 || agg.Received != 0 || agg.Error != "" || agg.ErrorText != "" {
+		t.Fatalf("aggregate must not expose bucket sums as one round: %+v", agg)
+	}
+	if agg.RTTDisplay != "—" || agg.LossDisplay != "—" || agg.LastSeenAgo != "仅汇总数据" {
+		t.Fatalf("aggregate display = %+v", agg)
+	}
+	if agg.StatusClass != "stale" || agg.StatusLabel != "汇总数据" {
+		t.Fatalf("aggregate status = %q/%q", agg.StatusClass, agg.StatusLabel)
+	}
+	if targets[1].Stale != true || targets[1].StatusClass != "stale" || targets[1].StatusLabel != "数据过期" {
+		t.Fatalf("aggregate target status = %+v", targets[1])
+	}
+}
+
 func TestBuilderTargetPageViewAlertRecordsAndNotifications(t *testing.T) {
 	rt := testSnapshot()
 	icmp := rt.Probes["icmp"]

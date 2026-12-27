@@ -191,21 +191,31 @@ func (b *Builder) buildViews(ctx context.Context, rt *contract.Snapshot) ([]Targ
 	return targets, groupViews, nil
 }
 
-func indexSeriesState(statuses []model.SeriesStatus, alerts []model.AlertState) (map[string]*model.Round, map[string]bool) {
+// latestObservation is the latest stored observation of a series together with
+// whether it is a rollup bucket aggregate rather than a raw round.
+type latestObservation struct {
+	round     *model.Round
+	aggregate bool
+}
+
+func indexSeriesState(statuses []model.SeriesStatus, alerts []model.AlertState) (map[string]latestObservation, map[string]bool) {
 	firing := make(map[string]bool, len(alerts))
 	for _, st := range alerts {
 		if st.State == model.AlertStateFiring {
 			firing[st.SeriesKey] = true
 		}
 	}
-	latest := make(map[string]*model.Round, len(statuses))
+	latest := make(map[string]latestObservation, len(statuses))
 	for i := range statuses {
-		latest[statuses[i].Meta.Key] = statuses[i].Latest
+		latest[statuses[i].Meta.Key] = latestObservation{
+			round:     statuses[i].Latest,
+			aggregate: statuses[i].LatestAggregate,
+		}
 	}
 	return latest, firing
 }
 
-func (b *Builder) buildTargetView(rt *contract.Snapshot, target model.TargetSpec, latest map[string]*model.Round, firing map[string]bool, now time.Time, freshness time.Duration) TargetView {
+func (b *Builder) buildTargetView(rt *contract.Snapshot, target model.TargetSpec, latest map[string]latestObservation, firing map[string]bool, now time.Time, freshness time.Duration) TargetView {
 	tv := TargetView{
 		ID: target.ID, Title: target.Title, Group: target.Group,
 		Host: target.Host, AgentID: target.Agent,
@@ -221,28 +231,42 @@ func (b *Builder) buildTargetView(rt *contract.Snapshot, target model.TargetSpec
 			AgentID: target.Agent, Host: target.Host, Port: probe.Port,
 			Mode: probe.Mode, Firing: firing[a.SeriesKey],
 		}
-		r := latest[a.SeriesKey]
+		obs := latest[a.SeriesKey]
+		r := obs.round
 		if r != nil {
 			sv.HasData = true
 			t := r.ScheduledAt.UTC()
 			sv.LastScheduledAt = &t
-			sv.Stale = now.Sub(t) > freshness
-			sv.Sent = r.Sent
-			sv.Received = r.Received
-			sv.Error = r.Error
-			sv.ErrorText = errorText(r.Error)
-			loss := r.LossPct()
-			sv.LossPct = &loss
-			sv.LossDisplay = fmt.Sprintf("%.1f%%", loss)
-			sv.LastSeenAgo = formatAge(now.Sub(t))
-			if r.Received > 0 {
-				med := r.RTTMedianUS / 1000
-				avg := r.RTTAvgUS / 1000
-				sv.RTTMedianMS = &med
-				sv.RTTAvgMS = &avg
-				sv.RTTDisplay = fmt.Sprintf("%.2f ms", med)
-			} else {
+			if obs.aggregate {
+				// Latest is a rollup bucket aggregate: it has no single-round
+				// sent/received, loss, RTT or error semantics. The bucket
+				// boundary stays in LastScheduledAt because the API field set
+				// is frozen and an absent timestamp renders as "never
+				// collected"; the stale status and summary label mark it as
+				// an aggregate.
+				sv.Stale = true
 				sv.RTTDisplay = "—"
+				sv.LossDisplay = "—"
+				sv.LastSeenAgo = "仅汇总数据"
+			} else {
+				sv.Stale = now.Sub(t) > freshness
+				sv.Sent = r.Sent
+				sv.Received = r.Received
+				sv.Error = r.Error
+				sv.ErrorText = errorText(r.Error)
+				loss := r.LossPct()
+				sv.LossPct = &loss
+				sv.LossDisplay = fmt.Sprintf("%.1f%%", loss)
+				sv.LastSeenAgo = formatAge(now.Sub(t))
+				if r.Received > 0 {
+					med := r.RTTMedianUS / 1000
+					avg := r.RTTAvgUS / 1000
+					sv.RTTMedianMS = &med
+					sv.RTTAvgMS = &avg
+					sv.RTTDisplay = fmt.Sprintf("%.2f ms", med)
+				} else {
+					sv.RTTDisplay = "—"
+				}
 			}
 		} else {
 			sv.Stale = true
@@ -250,7 +274,7 @@ func (b *Builder) buildTargetView(rt *contract.Snapshot, target model.TargetSpec
 			sv.LossDisplay = "—"
 			sv.LastSeenAgo = "从未采集"
 		}
-		sv.StatusClass, sv.StatusLabel = seriesStatus(sv)
+		sv.StatusClass, sv.StatusLabel = seriesStatus(sv, obs.aggregate)
 		tv.Series = append(tv.Series, sv)
 		if tv.SeriesKeys != "" {
 			tv.SeriesKeys += ","
@@ -261,12 +285,14 @@ func (b *Builder) buildTargetView(rt *contract.Snapshot, target model.TargetSpec
 	return tv
 }
 
-func seriesStatus(sv SeriesView) (string, string) {
+func seriesStatus(sv SeriesView, aggregate bool) (string, string) {
 	switch {
 	case sv.Firing:
 		return "firing", "告警"
 	case !sv.HasData:
 		return "nodata", "无数据"
+	case aggregate:
+		return "stale", "汇总数据"
 	case sv.Stale:
 		return "stale", "数据过期"
 	case sv.LossPct != nil && *sv.LossPct >= 100:
@@ -406,9 +432,12 @@ func (b *Builder) TargetPageView(ctx context.Context, rt *contract.Snapshot, tar
 	if err != nil {
 		return TargetView{}, nil, err
 	}
-	latest := make(map[string]*model.Round, len(statuses))
+	latest := make(map[string]latestObservation, len(statuses))
 	for i := range statuses {
-		latest[statuses[i].Meta.Key] = statuses[i].Latest
+		latest[statuses[i].Meta.Key] = latestObservation{
+			round:     statuses[i].Latest,
+			aggregate: statuses[i].LatestAggregate,
+		}
 	}
 	firing := make(map[string]bool, len(states))
 	for _, st := range states {
