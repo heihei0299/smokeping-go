@@ -206,7 +206,12 @@ func (s *Server) acquireSyncSlot(w http.ResponseWriter) (chan struct{}, bool) {
 func (s *Server) writeAgentSyncResponse(w http.ResponseWriter, agentID string, rt *Config, receivedAt time.Time, resp agentproto.SyncResponse) {
 	resp.Protocol = agentproto.ProtocolVersion
 	resp.ServerReceivedAt = receivedAt
-	resp.ConfigVersion = rt.Version
+	// Sync implementations that snapshot their own runtime supply the version
+	// paired with resp.Config; only older implementations fall back to the
+	// request-entry runtime.
+	if resp.ConfigVersion == "" {
+		resp.ConfigVersion = rt.Version
+	}
 	if signer := s.agentSigner(); signer != nil {
 		sig, err := agentauth.SignAssignments(signer, agentID, resp.ConfigVersion, resp.Config)
 		if err != nil {

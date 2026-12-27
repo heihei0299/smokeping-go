@@ -68,7 +68,10 @@ func (a *App) SyncAgent(ctx context.Context, agentID string, req agentproto.Sync
 	}
 	resp.Rejected = rejections
 	a.agentResultsRejected.Add(uint64(len(rejections)))
+	// Assignments and their config version come from one runtime snapshot so
+	// a reload during the sync cannot pair new assignments with an old version.
 	rt := a.currentRuntime()
 	resp.Config = rt.ActiveAssignments(agentID)
+	resp.ConfigVersion = rt.Version
 	return resp, nil
 }
