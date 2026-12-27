@@ -6,6 +6,7 @@ import (
 	"github.com/heihei0299/smokeping-go/internal/agentapi"
 	"github.com/heihei0299/smokeping-go/internal/agentproto"
 	"github.com/heihei0299/smokeping-go/internal/model"
+	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
 // RecordAgentAuth logs one agent authentication decision with identity,
@@ -47,7 +48,7 @@ func (a *App) SyncAgent(ctx context.Context, agentID string, req agentproto.Sync
 		r := wr.ToModel()
 		if !a.store.AgentOwnsSeries(r.SeriesKey, agentID) {
 			rejections = append(rejections, agentproto.Rejection{
-				SeriesKey: r.SeriesKey, ScheduledAt: r.ScheduledAt, Reason: "unknown_series",
+				SeriesKey: r.SeriesKey, ScheduledAt: r.ScheduledAt, Reason: storage.RejectUnknownSeries,
 			})
 			continue
 		}

@@ -496,7 +496,7 @@ smokeping agent tpm-attestation --config /etc/smokeping/agent.yaml \
 - `resolved_set`：该轮所有可用解析地址的排序去重集合；缺失时服务端回退到单个 `resolved_addr` 的变化判断 uptime；
 - `pings_us`：该轮成功样本的 RTT（微秒、升序）；非空时必须恰好等于 `received` 个，长度不超过 `sent` 和 100，且单调不减。
 
-响应包含协议版本、`config_version`、分配给该 agent 的 `assignments`、`accepted`/`duplicates`/`rejected` 计数与拒绝列表，以及服务端时间戳。服务端按 `(series_key, scheduled_at)` 去重，并拒绝未知系列、过旧、未来超过 5 分钟或字段无效的轮次；拒绝项仍会随响应返回，agent 不会无限重传。同步请求受并发槽位、IP 限流和 agent ID 限流约束；繁忙时可能返回 `503` 和 `Retry-After`。
+响应包含协议版本、`config_version`、分配给该 agent 的 `assignments`、`accepted`/`duplicates`/`rejected` 计数与拒绝列表，以及服务端时间戳。服务端按 `(series_key, scheduled_at)` 去重：内容一致的重传计入 `duplicates`，不会重复存储；同键但内容不一致计入 `rejected`，原因为 `conflict`，并保留先写入的旧值；并拒绝未知系列、过旧、未来超过 5 分钟或字段无效的轮次；拒绝项仍会随响应返回，agent 不会无限重传。同步请求受并发槽位、IP 限流和 agent ID 限流约束；繁忙时可能返回 `503` 和 `Retry-After`。
 
 **升级顺序：先升级中心服务端，再升级 agent。** `pings_us` 和 `resolved_set` 是协议版本 1 内新增的可选字段；旧服务端使用严格解码，会拒绝包含这些字段的请求。旧 agent 仍可连接新服务端，但缺少 `resolved_set` 时多地址轮转可能被误判为地址变化。agent 认为同步响应有效后，会使用其中的 `server_received_at` 和 `server_sent_at` 做 NTP 风格时钟校准；响应缺少新时间戳时回退到旧版 `server_time` 算法。
 

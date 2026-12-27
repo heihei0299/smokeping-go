@@ -109,7 +109,7 @@ kill -HUP "$(pidof smokeping)"
 
 中心节点在 `agents` 中注册 agent ID 及其认证方式（`public_key` 请求签名、`enrollment: true` 一次性登记，或旧版 bearer `token`），再用目标的 `agent` 字段把目标分配给该节点。agent 使用独立配置运行 `smokeping agent --config PATH`，主动轮询 `POST /api/v1/agent/sync`，不需要开放入站端口。
 
-agent 只接收分配给自己的 assignment，按本地调度执行探测；完成的轮次先写入本地 SQLite spool（默认最多保留最新 10000 条），服务端返回有效同步响应后才删除。服务端按 `(series_key, scheduled_at)` 去重，重复上传不会重复存储。agent 使用同步响应中的服务端接收时间和发送时间进行 NTP 风格时钟校准；小幅偏差平滑处理，大幅偏差会重新对齐调度。
+agent 只接收分配给自己的 assignment，按本地调度执行探测；完成的轮次先写入本地 SQLite spool（默认最多保留最新 10000 条），服务端返回有效同步响应后才删除。服务端按 `(series_key, scheduled_at)` 去重：内容一致的重传计入 `duplicates`，不会重复存储；同键但内容不一致的上传计入 `rejected`，原因为 `conflict`，保留先写入的旧值。agent 收到有效同步响应后仍会删除该批 spool，因此冲突项重传同一 payload 无济于事。agent 使用同步响应中的服务端接收时间和发送时间进行 NTP 风格时钟校准；小幅偏差平滑处理，大幅偏差会重新对齐调度。
 
 同步协议版本为 1；请求认证协议 v2 使用每个 agent 独立的 Ed25519 密钥对请求签名，并带时间戳与一次性 nonce 防重放。启用 `enrollment: true` 的 agent 用 `smokeping agent join-token` 签发的一次性 token 调用 `/api/v1/agent/enroll` 登记公钥，之后携带短时 `X-Agent-Session` 并在到期前调用 `/api/v1/agent/renew`；同步响应可用中心签名公钥校验 `assignments_signature`。详见 [配置参考](configuration.md#agents-与-agent)。`pings_us`（逐样本 RTT）和 `resolved_set`（该轮所有可用解析地址的规范集合）是可选字段，但服务端严格解码未知 JSON 字段。升级时必须先升级中心服务端，再升级 agent：旧服务端会拒绝带新字段的 agent 请求。旧 agent 仍可工作，但缺少 `resolved_set` 时 uptime 只能按单个 `resolved_addr` 的变化判断，多地址轮转时可能误判地址变化。
 

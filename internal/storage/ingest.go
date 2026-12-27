@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -15,6 +16,7 @@ const (
 	RejectTooOld        = "too_old"
 	RejectFuture        = "future_timestamp"
 	RejectInvalid       = "invalid_round"
+	RejectConflict      = "conflict"
 )
 
 // Rejection describes one round excluded during validation.
@@ -24,8 +26,9 @@ type Rejection struct {
 	Reason      string    `json:"reason"`
 }
 
-// IngestResult reports which rounds were newly persisted. Duplicates are
-// successful retries and are not errors.
+// IngestResult reports which rounds were newly persisted. Duplicates counts
+// retries whose payload matches the persisted round; a same-key upload with
+// different content is rejected with RejectConflict instead.
 type IngestResult struct {
 	Inserted   []model.Round
 	Duplicates int
@@ -167,9 +170,11 @@ type ingestStatements struct {
 	insert         *sql.Stmt
 	pending        *sql.Stmt
 	refreshPending *sql.Stmt
+	storedRound    *sql.Stmt
 }
 
 func (st *ingestStatements) close() {
+	st.storedRound.Close()
 	st.refreshPending.Close()
 	st.pending.Close()
 	st.insert.Close()
@@ -215,6 +220,18 @@ func prepareIngestStatements(ctx context.Context, tx *sql.Tx) (ingestStatements,
 		st.pending.Close()
 		return ingestStatements{}, fmt.Errorf("storage: prepare alert queue refresh: %w", err)
 	}
+
+	st.storedRound, err = tx.PrepareContext(ctx, `
+		SELECT sent, recv, rtt_min_us, rtt_median_us, rtt_avg_us, rtt_max_us,
+			rtt_stddev_us, error, duration_ms, resolved, pings_us
+		FROM rounds
+		WHERE series_id=? AND scheduled_at=?`)
+	if err != nil {
+		st.insert.Close()
+		st.pending.Close()
+		st.refreshPending.Close()
+		return ingestStatements{}, fmt.Errorf("storage: prepare conflicting round read: %w", err)
+	}
 	return st, nil
 }
 
@@ -240,12 +257,28 @@ func applyIngestCandidates(ctx context.Context, st *ingestStatements, candidates
 		if err != nil {
 			return dirty5, dirty1, addrEvents, fmt.Errorf("storage: round insert result: %w", err)
 		}
+		if n == 0 {
+			// The primary key already exists. Only identical content counts as a
+			// successful duplicate retry; different content is rejected so the
+			// stored value is not overwritten or reported as accepted.
+			same, err := storedRoundMatches(ctx, st.storedRound, c.ref.id, r.ScheduledAt.Unix(), r)
+			if err != nil {
+				return dirty5, dirty1, addrEvents, err
+			}
+			if !same {
+				result.Rejected = append(result.Rejected, Rejection{
+					SeriesKey: r.SeriesKey, ScheduledAt: r.ScheduledAt, Reason: RejectConflict,
+				})
+				continue
+			}
+		}
 		// Queue the round for alert evaluation in the same transaction as the
-		// round itself, including duplicates: a retry after a failed or
-		// cancelled evaluation must still be able to complete the evaluation.
-		// Freshness only gates admission of a new queue entry. An already
-		// queued round is reset to immediately due on a duplicate upload, and
-		// stale rounds that were never queued are left out of the queue.
+		// round itself, including matching duplicates: a retry after a failed
+		// or cancelled evaluation must still be able to complete the
+		// evaluation. Freshness only gates admission of a new queue entry. An
+		// already queued round is reset to immediately due on a duplicate
+		// upload, and stale rounds that were never queued are left out of the
+		// queue. Conflicting uploads above are rejected before touching it.
 		fresh := opts.AlertFreshness <= 0 || !r.ScheduledAt.Before(win.freshSince)
 		if fresh {
 			if _, err := st.pending.ExecContext(ctx, c.ref.id, r.ScheduledAt.Unix()); err != nil {
@@ -273,6 +306,34 @@ func applyIngestCandidates(ctx context.Context, st *ingestStatements, candidates
 		dirty1.addSeriesBucket(c.ref.id, b1, r)
 	}
 	return dirty5, dirty1, addrEvents, nil
+}
+
+// storedRoundMatches compares the persisted round with the candidate's
+// normalized payload fields. received_at is assigned by the server and
+// resolved_set is not persisted, so neither is compared. Error and Resolved
+// have already been clipped by collectIngestCandidates.
+func storedRoundMatches(ctx context.Context, stmt *sql.Stmt, seriesID, scheduledAt int64, r model.Round) (bool, error) {
+	var sent, recv, durationMS int64
+	var minUS, medianUS, avgUS, maxUS, stddevUS float64
+	var errText, resolved string
+	var pingsUS []byte
+	if err := stmt.QueryRowContext(ctx, seriesID, scheduledAt).Scan(
+		&sent, &recv, &minUS, &medianUS, &avgUS, &maxUS, &stddevUS,
+		&errText, &durationMS, &resolved, &pingsUS,
+	); err != nil {
+		return false, fmt.Errorf("storage: read conflicting round: %w", err)
+	}
+	return sent == int64(r.Sent) &&
+		recv == int64(r.Received) &&
+		minUS == r.RTTMinUS &&
+		medianUS == r.RTTMedianUS &&
+		avgUS == r.RTTAvgUS &&
+		maxUS == r.RTTMaxUS &&
+		stddevUS == r.RTTStddevUS &&
+		errText == r.Error &&
+		durationMS == r.DurationMS &&
+		resolved == r.Resolved &&
+		bytes.Equal(pingsUS, encodePingsUS(r.PingsUS)), nil
 }
 
 func validRTTFields(r model.Round) bool {
