@@ -165,11 +165,8 @@ func scanSeries(scan scanner) (model.SeriesMeta, error) {
 	return m, nil
 }
 
-// SeriesStatus is a series and its most recent stored round.
-type SeriesStatus struct {
-	Meta   model.SeriesMeta
-	Latest *model.Round
-}
+// SeriesStatus is a series and its most recent stored observation.
+type SeriesStatus = model.SeriesStatus
 
 // ListSeriesStatuses returns active (or all) series with their latest
 // observation. When raw rounds have expired but rollups remain, the newest

@@ -119,16 +119,16 @@ type goldenStore struct {
 	fixture *goldenFixture
 }
 
-func (s *goldenStore) ListAlertStates(context.Context) ([]storage.AlertState, error) {
+func (s *goldenStore) ListAlertStates(context.Context) ([]model.AlertState, error) {
 	return goldenAlerts(s.fixture), nil
 }
 
-func (s *goldenStore) ListAlertStatesForSeries(_ context.Context, keys []string) ([]storage.AlertState, error) {
+func (s *goldenStore) ListAlertStatesForSeries(_ context.Context, keys []string) ([]model.AlertState, error) {
 	wanted := make(map[string]bool, len(keys))
 	for _, key := range keys {
 		wanted[key] = true
 	}
-	var out []storage.AlertState
+	var out []model.AlertState
 	for _, alert := range goldenAlerts(s.fixture) {
 		if wanted[alert.SeriesKey] {
 			out = append(out, alert)
@@ -137,13 +137,13 @@ func (s *goldenStore) ListAlertStatesForSeries(_ context.Context, keys []string)
 	return out, nil
 }
 
-func (s *goldenStore) ListSeriesStatuses(context.Context, bool) ([]storage.SeriesStatus, error) {
+func (s *goldenStore) ListSeriesStatuses(context.Context, bool) ([]model.SeriesStatus, error) {
 	return goldenStatuses(s.fixture), nil
 }
 
-func (s *goldenStore) ListSeriesStatusesForTarget(_ context.Context, targetID string, _ bool) ([]storage.SeriesStatus, error) {
+func (s *goldenStore) ListSeriesStatusesForTarget(_ context.Context, targetID string, _ bool) ([]model.SeriesStatus, error) {
 	all := goldenStatuses(s.fixture)
-	var out []storage.SeriesStatus
+	var out []model.SeriesStatus
 	for _, st := range all {
 		if st.Meta.TargetID == targetID {
 			out = append(out, st)
@@ -152,8 +152,8 @@ func (s *goldenStore) ListSeriesStatusesForTarget(_ context.Context, targetID st
 	return out, nil
 }
 
-func (s *goldenStore) QueryPointsForSeries(_ context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, _ storage.PointQueryOptions) (storage.PointResult, error) {
-	return storage.PointResult{
+func (s *goldenStore) QueryPointsForSeries(_ context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, _ model.PointQueryOptions) (model.PointResult, error) {
+	return model.PointResult{
 		SeriesKey: meta.Key, From: from, To: to, Step: step,
 		Points: goldenPoints(), TotalSent: 10, TotalReceived: 7,
 	}, nil
@@ -178,9 +178,9 @@ func (s *goldenStore) LookupSeriesMany(_ context.Context, keys []string) (map[st
 	return out, nil
 }
 
-func (s *goldenStore) ListOutbox(context.Context, int) ([]storage.OutboxRecord, error) {
+func (s *goldenStore) ListOutbox(context.Context, int) ([]model.OutboxRecord, error) {
 	base := goldenBase
-	return []storage.OutboxRecord{
+	return []model.OutboxRecord{
 		{ID: 11, Notifier: "webhook", Event: "alert.firing", Status: "delivered", Attempts: 1,
 			CreatedAt: base, NextAttemptAt: base.Add(30 * time.Second), DeliveredAt: base.Add(time.Minute)},
 		{ID: 12, Notifier: "webhook", Event: "alert.firing", Status: "failed", Attempts: 3,
@@ -200,9 +200,9 @@ func (s *goldenStore) metas() map[string]model.SeriesMeta {
 	}
 }
 
-func goldenAlerts(f *goldenFixture) []storage.AlertState {
+func goldenAlerts(f *goldenFixture) []model.AlertState {
 	base := goldenBase
-	return []storage.AlertState{
+	return []model.AlertState{
 		{
 			RuleName: "loss", SeriesKey: f.keyICMP, State: "firing", FailCount: 3, OKCount: 2,
 			Since:        base.Add(-2 * time.Hour).Unix(),
@@ -217,9 +217,9 @@ func goldenAlerts(f *goldenFixture) []storage.AlertState {
 	}
 }
 
-func goldenStatuses(f *goldenFixture) []storage.SeriesStatus {
+func goldenStatuses(f *goldenFixture) []model.SeriesStatus {
 	base := goldenBase
-	return []storage.SeriesStatus{
+	return []model.SeriesStatus{
 		{Meta: f.metaICMP, Latest: &model.Round{
 			SeriesKey: f.keyICMP, ScheduledAt: base.Add(-90 * time.Second),
 			Sent: 5, Received: 4, RTTMedianUS: 20500, RTTAvgUS: 21000,

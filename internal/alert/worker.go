@@ -13,7 +13,7 @@ import (
 // QueueStore is the narrow persistence surface the alert worker needs to
 // drain the durable evaluation queue.
 type QueueStore interface {
-	PendingAlertRounds(ctx context.Context, now time.Time, limit int) ([]storage.PendingAlertRound, error)
+	PendingAlertRounds(ctx context.Context, now time.Time, limit int) ([]model.PendingAlertRound, error)
 	LookupSeries(ctx context.Context, key string) (model.SeriesMeta, error)
 	CompleteAlertRoundOutcome(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64) (storage.AlertRoundOutcome, error)
 	DeferAlertRound(ctx context.Context, seriesKey string, scheduledAt time.Time, generation int64, attempts int, next time.Time, errMsg string) (bool, error)
@@ -91,7 +91,7 @@ func (w *Worker) Drain(ctx context.Context) {
 
 // EvaluatePending evaluates and dequeues one round. It reports false only when
 // the queue could not be advanced, so the caller should stop.
-func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr storage.PendingAlertRound) bool {
+func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr model.PendingAlertRound) bool {
 	meta, err := w.store.LookupSeries(ctx, pr.Round.SeriesKey)
 	if err != nil {
 		if errors.Is(err, storage.ErrSeriesNotFound) {
@@ -141,7 +141,7 @@ func (w *Worker) EvaluatePending(ctx context.Context, cfg Config, pr storage.Pen
 // logRoundCompletion records why CompleteAlertRoundOutcome did not delete a
 // queue row, distinguishing a row already removed from one reset by a newer
 // duplicate enqueue.
-func (w *Worker) logRoundCompletion(pr storage.PendingAlertRound, outcome storage.AlertRoundOutcome) {
+func (w *Worker) logRoundCompletion(pr model.PendingAlertRound, outcome storage.AlertRoundOutcome) {
 	switch outcome {
 	case storage.AlertRoundMissing:
 		w.logger.Info("alert evaluation completion skipped: pending row removed",
@@ -154,7 +154,7 @@ func (w *Worker) logRoundCompletion(pr storage.PendingAlertRound, outcome storag
 	}
 }
 
-func (w *Worker) deferPending(ctx context.Context, pr storage.PendingAlertRound, evalErr error) bool {
+func (w *Worker) deferPending(ctx context.Context, pr model.PendingAlertRound, evalErr error) bool {
 	attempts := pr.Attempts + 1
 	next := w.now().Add(alertRetryDelay(attempts))
 	applied, err := w.store.DeferAlertRound(ctx, pr.Round.SeriesKey, pr.Round.ScheduledAt, pr.Generation, attempts, next, evalErr.Error())

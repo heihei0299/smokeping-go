@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
 	"github.com/heihei0299/smokeping-go/internal/storage"
 )
@@ -38,10 +39,10 @@ func notifyStore(t *testing.T) *storage.Store {
 
 func enqueue(t *testing.T, s *storage.Store, created time.Time, notifier, payload string) {
 	t.Helper()
-	err := s.SaveAlertStateAndOutbox(context.Background(), storage.AlertState{
+	err := s.SaveAlertStateAndOutbox(context.Background(), model.AlertState{
 		RuleName: "r", SeriesKey: "k", State: "firing", Since: created.Unix(),
 		UpdatedAt: created.Unix(), ValueJSON: "{}",
-	}, []storage.OutboxMessage{{
+	}, []model.OutboxMessage{{
 		DedupeKey: notifier + "|" + created.Format(time.RFC3339Nano),
 		Notifier:  notifier, Event: "firing", Payload: payload, CreatedAt: created.Unix(),
 	}})
@@ -50,7 +51,7 @@ func enqueue(t *testing.T, s *storage.Store, created time.Time, notifier, payloa
 	}
 }
 
-func pendingAt(t *testing.T, s *storage.Store, now time.Time) []storage.OutboxEntry {
+func pendingAt(t *testing.T, s *storage.Store, now time.Time) []model.OutboxEntry {
 	t.Helper()
 	entries, err := s.PendingOutbox(context.Background(), now, 100)
 	if err != nil {

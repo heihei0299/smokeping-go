@@ -12,7 +12,6 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 	"github.com/heihei0299/smokeping-go/internal/web/contract"
 )
 
@@ -192,7 +191,7 @@ func (b *Builder) buildViews(ctx context.Context, rt *contract.Snapshot) ([]Targ
 	return targets, groupViews, nil
 }
 
-func indexSeriesState(statuses []storage.SeriesStatus, alerts []storage.AlertState) (map[string]*model.Round, map[string]bool) {
+func indexSeriesState(statuses []model.SeriesStatus, alerts []model.AlertState) (map[string]*model.Round, map[string]bool) {
 	firing := make(map[string]bool, len(alerts))
 	for _, st := range alerts {
 		if st.State == model.AlertStateFiring {
@@ -360,7 +359,7 @@ func (b *Builder) AlertRecords(ctx context.Context) ([]AlertRecord, error) {
 	return alertRecordsFromStates(states, meta), nil
 }
 
-func alertRecordsFromStates(states []storage.AlertState, meta map[string]model.SeriesMeta) []AlertRecord {
+func alertRecordsFromStates(states []model.AlertState, meta map[string]model.SeriesMeta) []AlertRecord {
 	out := make([]AlertRecord, 0, len(states))
 	for _, st := range states {
 		rec := AlertRecord{
@@ -439,11 +438,11 @@ func (b *Builder) Notifications(ctx context.Context) ([]NotificationRecord, erro
 			CreatedAt: row.CreatedAt, NextAttemptAt: row.NextAttemptAt,
 		}
 		switch row.Status {
-		case storage.OutboxStatusDelivered:
+		case model.OutboxStatusDelivered:
 			rec.StatusClass, rec.StatusLabel = "ok", "已发送"
 			t := row.DeliveredAt
 			rec.DeliveredAt = &t
-		case storage.OutboxStatusFailed:
+		case model.OutboxStatusFailed:
 			rec.StatusClass, rec.StatusLabel = "down", "永久失败"
 		default:
 			rec.StatusClass, rec.StatusLabel = "degraded", "待发送/重试"

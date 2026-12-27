@@ -10,30 +10,29 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 	"github.com/heihei0299/smokeping-go/internal/web/contract"
 )
 
 type fakeStore struct {
 	mu             sync.Mutex
-	statuses       []storage.SeriesStatus
-	targetStatuses map[string][]storage.SeriesStatus
-	alerts         []storage.AlertState
-	outbox         []storage.OutboxRecord
+	statuses       []model.SeriesStatus
+	targetStatuses map[string][]model.SeriesStatus
+	alerts         []model.AlertState
+	outbox         []model.OutboxRecord
 
 	statusCalls int
 }
 
-func (f *fakeStore) ListAlertStates(ctx context.Context) ([]storage.AlertState, error) {
+func (f *fakeStore) ListAlertStates(ctx context.Context) ([]model.AlertState, error) {
 	return f.alerts, nil
 }
 
-func (f *fakeStore) ListAlertStatesForSeries(ctx context.Context, keys []string) ([]storage.AlertState, error) {
+func (f *fakeStore) ListAlertStatesForSeries(ctx context.Context, keys []string) ([]model.AlertState, error) {
 	want := make(map[string]bool, len(keys))
 	for _, key := range keys {
 		want[key] = true
 	}
-	out := make([]storage.AlertState, 0, len(f.alerts))
+	out := make([]model.AlertState, 0, len(f.alerts))
 	for _, st := range f.alerts {
 		if want[st.SeriesKey] {
 			out = append(out, st)
@@ -42,19 +41,19 @@ func (f *fakeStore) ListAlertStatesForSeries(ctx context.Context, keys []string)
 	return out, nil
 }
 
-func (f *fakeStore) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]storage.SeriesStatus, error) {
+func (f *fakeStore) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]model.SeriesStatus, error) {
 	f.mu.Lock()
 	f.statusCalls++
 	f.mu.Unlock()
 	return f.statuses, nil
 }
 
-func (f *fakeStore) ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]storage.SeriesStatus, error) {
+func (f *fakeStore) ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]model.SeriesStatus, error) {
 	return f.targetStatuses[targetID], nil
 }
 
-func (f *fakeStore) QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts storage.PointQueryOptions) (storage.PointResult, error) {
-	return storage.PointResult{}, nil
+func (f *fakeStore) QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts model.PointQueryOptions) (model.PointResult, error) {
+	return model.PointResult{}, nil
 }
 
 func (f *fakeStore) LookupSeries(ctx context.Context, key string) (model.SeriesMeta, error) {
@@ -65,7 +64,7 @@ func (f *fakeStore) LookupSeriesMany(ctx context.Context, keys []string) (map[st
 	return map[string]model.SeriesMeta{}, nil
 }
 
-func (f *fakeStore) ListOutbox(ctx context.Context, limit int) ([]storage.OutboxRecord, error) {
+func (f *fakeStore) ListOutbox(ctx context.Context, limit int) ([]model.OutboxRecord, error) {
 	return f.outbox, nil
 }
 
@@ -113,14 +112,14 @@ func TestBuilderSharedViewsBuildsTargetsAndGroups(t *testing.T) {
 	beta := model.AssignmentFor(rt.Targets[1], icmp)
 	now := time.Now().UTC()
 	store := &fakeStore{
-		statuses: []storage.SeriesStatus{
+		statuses: []model.SeriesStatus{
 			{Meta: model.SeriesMeta{Key: alpha.SeriesKey}, Latest: &model.Round{
 				SeriesKey: alpha.SeriesKey, ScheduledAt: now.Add(-10 * time.Second),
 				Sent: 5, Received: 5, RTTMedianUS: 2000, RTTAvgUS: 2500,
 			}},
 			{Meta: model.SeriesMeta{Key: beta.SeriesKey}, Latest: nil},
 		},
-		alerts: []storage.AlertState{{SeriesKey: beta.SeriesKey, State: "firing"}},
+		alerts: []model.AlertState{{SeriesKey: beta.SeriesKey, State: "firing"}},
 	}
 
 	targets, groups, err := New(store).SharedViews(context.Background(), rt)
@@ -169,19 +168,19 @@ func TestBuilderTargetPageViewAlertRecordsAndNotifications(t *testing.T) {
 	now := time.Now().UTC()
 	delivered := now.Add(-time.Minute)
 	store := &fakeStore{
-		statuses: []storage.SeriesStatus{
+		statuses: []model.SeriesStatus{
 			{Meta: model.SeriesMeta{Key: alpha.SeriesKey, TargetID: "alpha", TargetTitle: "Alpha", Group: "B-group", ProbeName: "icmp", Host: "192.0.2.1"}, Latest: nil},
 		},
-		targetStatuses: map[string][]storage.SeriesStatus{
+		targetStatuses: map[string][]model.SeriesStatus{
 			"alpha": {{Meta: model.SeriesMeta{Key: alpha.SeriesKey, TargetID: "alpha", TargetTitle: "Alpha"}, Latest: nil}},
 		},
-		alerts: []storage.AlertState{{
+		alerts: []model.AlertState{{
 			RuleName: "loss", SeriesKey: alpha.SeriesKey, State: "firing",
 			FailCount: 2, OKCount: 1, Since: now.Add(-time.Hour).Unix(),
 			LastNotified: now.Add(-time.Minute).Unix(), UpdatedAt: now.Unix(),
 			ValueJSON: `{"loss_pct":50}`,
 		}},
-		outbox: []storage.OutboxRecord{
+		outbox: []model.OutboxRecord{
 			{ID: 1, Notifier: "webhook", Event: "alert", Status: "delivered", Attempts: 1, CreatedAt: now, DeliveredAt: delivered},
 			{ID: 2, Notifier: "webhook", Event: "alert", Status: "failed", Attempts: 3, LastError: "boom", CreatedAt: now},
 			{ID: 3, Notifier: "webhook", Event: "alert", Status: "pending", Attempts: 0, CreatedAt: now},

@@ -9,34 +9,33 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/model"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 	"github.com/heihei0299/smokeping-go/internal/web/contract"
 )
 
 type stubStore struct {
-	alerts   []storage.AlertState
-	statuses []storage.SeriesStatus
-	outbox   []storage.OutboxRecord
+	alerts   []model.AlertState
+	statuses []model.SeriesStatus
+	outbox   []model.OutboxRecord
 }
 
-func (s *stubStore) ListAlertStates(ctx context.Context) ([]storage.AlertState, error) {
+func (s *stubStore) ListAlertStates(ctx context.Context) ([]model.AlertState, error) {
 	return s.alerts, nil
 }
 
-func (s *stubStore) ListAlertStatesForSeries(ctx context.Context, keys []string) ([]storage.AlertState, error) {
+func (s *stubStore) ListAlertStatesForSeries(ctx context.Context, keys []string) ([]model.AlertState, error) {
 	return s.alerts, nil
 }
 
-func (s *stubStore) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]storage.SeriesStatus, error) {
+func (s *stubStore) ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]model.SeriesStatus, error) {
 	return s.statuses, nil
 }
 
-func (s *stubStore) ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]storage.SeriesStatus, error) {
+func (s *stubStore) ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]model.SeriesStatus, error) {
 	return s.statuses, nil
 }
 
-func (s *stubStore) QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts storage.PointQueryOptions) (storage.PointResult, error) {
-	return storage.PointResult{From: from, To: to, Step: step}, nil
+func (s *stubStore) QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts model.PointQueryOptions) (model.PointResult, error) {
+	return model.PointResult{From: from, To: to, Step: step}, nil
 }
 
 func (s *stubStore) LookupSeries(ctx context.Context, key string) (model.SeriesMeta, error) {
@@ -51,7 +50,7 @@ func (s *stubStore) LookupSeriesMany(ctx context.Context, keys []string) (map[st
 	return out, nil
 }
 
-func (s *stubStore) ListOutbox(ctx context.Context, limit int) ([]storage.OutboxRecord, error) {
+func (s *stubStore) ListOutbox(ctx context.Context, limit int) ([]model.OutboxRecord, error) {
 	return s.outbox, nil
 }
 
@@ -69,19 +68,19 @@ func TestAPIStatusAlertsNotificationsAndTargetsOutput(t *testing.T) {
 	key := rt.Assignments[0].SeriesKey
 
 	store := &stubStore{
-		alerts: []storage.AlertState{{
+		alerts: []model.AlertState{{
 			RuleName: "loss", SeriesKey: key, State: "firing",
 			FailCount: 1, OKCount: 0, Since: now.Add(-time.Hour).Unix(),
 			UpdatedAt: now.Unix(), ValueJSON: `{"loss_pct":100}`,
 		}},
-		statuses: []storage.SeriesStatus{{Meta: model.SeriesMeta{
+		statuses: []model.SeriesStatus{{Meta: model.SeriesMeta{
 			Key: key, TargetID: "alpha", TargetTitle: "Alpha", Group: "Test",
 			ProbeName: "icmp", Host: "192.0.2.1",
 		}, Latest: &model.Round{
 			SeriesKey: key, ScheduledAt: now.Add(-30 * time.Second),
 			Sent: 5, Received: 4, RTTMedianUS: 2000, RTTAvgUS: 2500,
 		}}},
-		outbox: []storage.OutboxRecord{
+		outbox: []model.OutboxRecord{
 			{ID: 1, Notifier: "webhook", Event: "alert", Status: "delivered", Attempts: 1, CreatedAt: now, DeliveredAt: now},
 			{ID: 2, Notifier: "webhook", Event: "alert", Status: "failed", Attempts: 2, LastError: "boom", CreatedAt: now},
 			{ID: 3, Notifier: "webhook", Event: "alert", Status: "pending", Attempts: 0, CreatedAt: now},

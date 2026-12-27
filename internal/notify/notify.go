@@ -24,8 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
 const (
@@ -74,7 +74,7 @@ type pendingRetry struct {
 
 // OutboxStore is the outbox persistence surface used by the dispatcher.
 type OutboxStore interface {
-	PendingOutbox(ctx context.Context, now time.Time, limit int) ([]storage.OutboxEntry, error)
+	PendingOutbox(ctx context.Context, now time.Time, limit int) ([]model.OutboxEntry, error)
 	MarkOutboxDelivered(ctx context.Context, id int64, at time.Time) error
 	RetryOutbox(ctx context.Context, id int64, attempts int, next time.Time, errMsg string) error
 	FailOutbox(ctx context.Context, id int64, attempts int, errMsg string) error
@@ -264,7 +264,7 @@ func (d *Dispatcher) pass(ctx context.Context) (int, error) {
 	return processed, firstErr
 }
 
-func (d *Dispatcher) deliverEntry(ctx context.Context, e storage.OutboxEntry) error {
+func (d *Dispatcher) deliverEntry(ctx context.Context, e model.OutboxEntry) error {
 	if at, ok := d.pendingDelivered(e.ID); ok {
 		// The previous delivery succeeded but recording it failed. Retry only
 		// the state transition; do not send the notification a second time.

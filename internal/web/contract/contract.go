@@ -1,7 +1,7 @@
 // Package contract holds the read-only types shared by the web HTTP layer and
 // its assets, views and API subpackages. It is a leaf package: it imports only
-// model, settings and storage, so every web subpackage can depend on it
-// without creating an import cycle.
+// model and settings, so every web subpackage can depend on it without
+// creating an import cycle.
 package contract
 
 import (
@@ -10,7 +10,6 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
 // Counters are process-lifetime totals exposed through status and metrics.
@@ -55,17 +54,17 @@ type Snapshot struct {
 }
 
 // QueryStore is the read-only storage port declared by the web package. It
-// lists only the methods the pages and JSON API call; *storage.Store
+// lists only the methods the pages and JSON API call; the concrete store
 // implements it.
 type QueryStore interface {
-	ListAlertStates(ctx context.Context) ([]storage.AlertState, error)
-	ListAlertStatesForSeries(ctx context.Context, keys []string) ([]storage.AlertState, error)
-	ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]storage.SeriesStatus, error)
-	ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]storage.SeriesStatus, error)
-	QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts storage.PointQueryOptions) (storage.PointResult, error)
+	ListAlertStates(ctx context.Context) ([]model.AlertState, error)
+	ListAlertStatesForSeries(ctx context.Context, keys []string) ([]model.AlertState, error)
+	ListSeriesStatuses(ctx context.Context, includeRetired bool) ([]model.SeriesStatus, error)
+	ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]model.SeriesStatus, error)
+	QueryPointsForSeries(ctx context.Context, meta model.SeriesMeta, from, to time.Time, step time.Duration, opts model.PointQueryOptions) (model.PointResult, error)
 	LookupSeries(ctx context.Context, key string) (model.SeriesMeta, error)
 	LookupSeriesMany(ctx context.Context, keys []string) (map[string]model.SeriesMeta, error)
-	ListOutbox(ctx context.Context, limit int) ([]storage.OutboxRecord, error)
+	ListOutbox(ctx context.Context, limit int) ([]model.OutboxRecord, error)
 	PingContext(ctx context.Context) error
 }
 

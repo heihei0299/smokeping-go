@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/alert"
-	"github.com/heihei0299/smokeping-go/internal/storage"
+	"github.com/heihei0299/smokeping-go/internal/model"
 )
 
 // alertLoop drains the durable alert evaluation queue and retries a deferred
@@ -54,6 +54,6 @@ func (a *App) wakeAlerts() {
 
 // evaluatePendingAlertRound evaluates and dequeues one round. It reports false
 // only when the queue could not be advanced, so the caller should stop.
-func (a *App) evaluatePendingAlertRound(ctx context.Context, cfg alert.Config, pr storage.PendingAlertRound) bool {
+func (a *App) evaluatePendingAlertRound(ctx context.Context, cfg alert.Config, pr model.PendingAlertRound) bool {
 	return a.alertWorker.EvaluatePending(ctx, cfg, pr)
 }

@@ -17,7 +17,6 @@ import (
 
 	"github.com/heihei0299/smokeping-go/internal/model"
 	"github.com/heihei0299/smokeping-go/internal/settings"
-	"github.com/heihei0299/smokeping-go/internal/storage"
 )
 
 const (
@@ -53,8 +52,8 @@ type Payload struct {
 // current state reads plus the atomic evaluation commit.
 type Store interface {
 	GetAlertWatermark(ctx context.Context, rule, seriesKey string) (int64, error)
-	GetAlertState(ctx context.Context, rule, key string) (*storage.AlertState, error)
-	SaveAlertEvaluation(ctx context.Context, rule, seriesKey string, scheduledAt int64, st *storage.AlertState, msgs []storage.OutboxMessage) (bool, error)
+	GetAlertState(ctx context.Context, rule, key string) (*model.AlertState, error)
+	SaveAlertEvaluation(ctx context.Context, rule, seriesKey string, scheduledAt int64, st *model.AlertState, msgs []model.OutboxMessage) (bool, error)
 }
 
 // Config is the read-only alert configuration view: the compiled rules and
@@ -233,7 +232,7 @@ func (e *Engine) apply(ctx context.Context, cfg Config, rule settings.AlertRule,
 	if err != nil {
 		return err
 	}
-	st := storage.AlertState{
+	st := model.AlertState{
 		RuleName:  rule.Name,
 		SeriesKey: meta.Key,
 		State:     StateOK,
@@ -269,7 +268,7 @@ func (e *Engine) apply(ctx context.Context, cfg Config, rule settings.AlertRule,
 		return nil
 	}
 
-	var msgs []storage.OutboxMessage
+	var msgs []model.OutboxMessage
 	if notify && event != "" {
 		payload := buildPayload(cfg, rule, meta, round, event, values, loss, now)
 		body, err := json.Marshal(payload)
@@ -282,7 +281,7 @@ func (e *Engine) apply(ctx context.Context, cfg Config, rule settings.AlertRule,
 				dedupeParts = []string{rule.Name, meta.Key, event, fmt.Sprintf("repeat-%d", now.Unix())}
 			}
 			dedupeParts = append(dedupeParts, notifier)
-			msgs = append(msgs, storage.OutboxMessage{
+			msgs = append(msgs, model.OutboxMessage{
 				DedupeKey: strings.Join(dedupeParts, "|"),
 				Notifier:  notifier,
 				Event:     event,
@@ -311,7 +310,7 @@ func (e *Engine) apply(ctx context.Context, cfg Config, rule settings.AlertRule,
 	return nil
 }
 
-func advanceAlertState(st, prev *storage.AlertState, rule settings.AlertRule, failing bool, now time.Time) (event string, notify bool) {
+func advanceAlertState(st, prev *model.AlertState, rule settings.AlertRule, failing bool, now time.Time) (event string, notify bool) {
 	if failing {
 		st.FailCount++
 		if st.FailCount > 1_000_000 {

@@ -12,11 +12,7 @@ import (
 
 // PendingAlertRound is one persisted round that has not yet been evaluated
 // against the alert rules.
-type PendingAlertRound struct {
-	Round      model.Round
-	Attempts   int
-	Generation int64
-}
+type PendingAlertRound = model.PendingAlertRound
 
 // GetAlertWatermark returns the newest scheduled_at (unix seconds) already
 // evaluated for a rule/series pair. It returns 0 when no round was evaluated.

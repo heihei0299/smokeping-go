@@ -61,7 +61,7 @@ func alertRound(a model.Assignment, at time.Time, lossRTT bool, rttMS float64) m
 	return r
 }
 
-func outbox(t *testing.T, s *storage.Store, ctx context.Context) []storage.OutboxEntry {
+func outbox(t *testing.T, s *storage.Store, ctx context.Context) []model.OutboxEntry {
 	t.Helper()
 	entries, err := s.PendingOutbox(ctx, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), 100)
 	if err != nil {
@@ -70,7 +70,7 @@ func outbox(t *testing.T, s *storage.Store, ctx context.Context) []storage.Outbo
 	return entries
 }
 
-func outboxRuleEvent(t *testing.T, e storage.OutboxEntry) (string, string) {
+func outboxRuleEvent(t *testing.T, e model.OutboxEntry) (string, string) {
 	t.Helper()
 	var p Payload
 	if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {

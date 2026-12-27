@@ -21,7 +21,7 @@ func (f evaluatorFunc) Evaluate(ctx context.Context, cfg Config, meta model.Seri
 }
 
 type fakeQueueStore struct {
-	pending      []storage.PendingAlertRound
+	pending      []model.PendingAlertRound
 	pendingOnce  bool
 	pendingErr   error
 	pendingCalls int
@@ -45,7 +45,7 @@ type fakeQueueStore struct {
 	lastDeferMsg      string
 }
 
-func (f *fakeQueueStore) PendingAlertRounds(_ context.Context, _ time.Time, _ int) ([]storage.PendingAlertRound, error) {
+func (f *fakeQueueStore) PendingAlertRounds(_ context.Context, _ time.Time, _ int) ([]model.PendingAlertRound, error) {
 	f.pendingCalls++
 	if f.pendingErr != nil {
 		return nil, f.pendingErr
@@ -99,8 +99,8 @@ func workerLossRule() []settings.AlertRule {
 	}}
 }
 
-func pendingRound(seriesKey string, at time.Time, attempts int, generation int64) storage.PendingAlertRound {
-	return storage.PendingAlertRound{
+func pendingRound(seriesKey string, at time.Time, attempts int, generation int64) model.PendingAlertRound {
+	return model.PendingAlertRound{
 		Round:      model.Round{SeriesKey: seriesKey, ScheduledAt: at},
 		Attempts:   attempts,
 		Generation: generation,
@@ -403,21 +403,21 @@ func TestWorkerDrainStopsOnPersistenceFailure(t *testing.T) {
 	}{
 		{
 			name:        "pending list failure",
-			fake:        &fakeQueueStore{pending: []storage.PendingAlertRound{first}, pendingErr: errors.New("list boom")},
+			fake:        &fakeQueueStore{pending: []model.PendingAlertRound{first}, pendingErr: errors.New("list boom")},
 			wantMsg:     "list pending alert rounds",
 			wantExtra:   []string{"list boom"},
 			wantPending: 1,
 		},
 		{
 			name:        "lookup failure",
-			fake:        &fakeQueueStore{pending: []storage.PendingAlertRound{first, second}, lookupErr: errors.New("lookup boom")},
+			fake:        &fakeQueueStore{pending: []model.PendingAlertRound{first, second}, lookupErr: errors.New("lookup boom")},
 			wantMsg:     "lookup pending alert series",
 			wantExtra:   []string{"lookup boom"},
 			wantPending: 1,
 		},
 		{
 			name:         "completion failure after evaluation",
-			fake:         &fakeQueueStore{pending: []storage.PendingAlertRound{first, second}, completeErr: errors.New("complete boom")},
+			fake:         &fakeQueueStore{pending: []model.PendingAlertRound{first, second}, completeErr: errors.New("complete boom")},
 			wantMsg:      "complete alert evaluation",
 			wantExtra:    []string{"complete boom"},
 			wantPending:  1,
@@ -426,7 +426,7 @@ func TestWorkerDrainStopsOnPersistenceFailure(t *testing.T) {
 		},
 		{
 			name:        "defer failure",
-			fake:        &fakeQueueStore{pending: []storage.PendingAlertRound{first, second}, deferErr: errors.New("defer boom")},
+			fake:        &fakeQueueStore{pending: []model.PendingAlertRound{first, second}, deferErr: errors.New("defer boom")},
 			evalErr:     errors.New("eval boom"),
 			wantMsg:     "defer failed alert evaluation",
 			wantExtra:   []string{"defer boom", "eval boom"},
@@ -436,7 +436,7 @@ func TestWorkerDrainStopsOnPersistenceFailure(t *testing.T) {
 		},
 		{
 			name:         "removed series drop failure",
-			fake:         &fakeQueueStore{pending: []storage.PendingAlertRound{first, second}, lookupErr: storage.ErrSeriesNotFound, completeErr: errors.New("drop boom")},
+			fake:         &fakeQueueStore{pending: []model.PendingAlertRound{first, second}, lookupErr: storage.ErrSeriesNotFound, completeErr: errors.New("drop boom")},
 			wantMsg:      "drop alert evaluation for removed series",
 			wantExtra:    []string{"drop boom"},
 			wantPending:  1,
@@ -444,7 +444,7 @@ func TestWorkerDrainStopsOnPersistenceFailure(t *testing.T) {
 		},
 		{
 			name:         "retired series completion failure",
-			fake:         &fakeQueueStore{pending: []storage.PendingAlertRound{first, second}, meta: model.SeriesMeta{RetiredAt: base}, completeErr: errors.New("retire boom")},
+			fake:         &fakeQueueStore{pending: []model.PendingAlertRound{first, second}, meta: model.SeriesMeta{RetiredAt: base}, completeErr: errors.New("retire boom")},
 			wantMsg:      "complete retired-series alert round",
 			wantExtra:    []string{"retire boom"},
 			wantPending:  1,
@@ -493,7 +493,7 @@ func TestWorkerDrainStopsOnCanceledContext(t *testing.T) {
 	t.Run("before first batch", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		fake := &fakeQueueStore{pending: []storage.PendingAlertRound{first}}
+		fake := &fakeQueueStore{pending: []model.PendingAlertRound{first}}
 		logger, _ := captureLogs()
 		evalCalls := 0
 		worker := NewWorker(fake, evaluatorFunc(func(context.Context, Config, model.SeriesMeta, model.Round) error {
@@ -511,7 +511,7 @@ func TestWorkerDrainStopsOnCanceledContext(t *testing.T) {
 
 	t.Run("during evaluation error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		fake := &fakeQueueStore{pending: []storage.PendingAlertRound{first}}
+		fake := &fakeQueueStore{pending: []model.PendingAlertRound{first}}
 		logger, logs := captureLogs()
 		evalCalls := 0
 		worker := NewWorker(fake, evaluatorFunc(func(context.Context, Config, model.SeriesMeta, model.Round) error {
@@ -537,7 +537,7 @@ func TestWorkerDrainStopsOnCanceledContext(t *testing.T) {
 	t.Run("between rows", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		fake := &fakeQueueStore{
-			pending:         []storage.PendingAlertRound{first, second},
+			pending:         []model.PendingAlertRound{first, second},
 			completeOutcome: storage.AlertRoundCompleted,
 		}
 		logger, _ := captureLogs()

@@ -150,7 +150,7 @@ func (a *API) Series(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	pointOpts := storage.PointQueryOptions{
+	pointOpts := model.PointQueryOptions{
 		OmitSmoke:  q.Get("smoke") == "0",
 		OmitUptime: q.Get("uptime") == "0",
 	}
@@ -229,16 +229,16 @@ func (a *API) lookupSeries(w http.ResponseWriter, r *http.Request, key string) (
 }
 
 func (a *API) querySeriesPoints(w http.ResponseWriter, r *http.Request, meta model.SeriesMeta,
-	from, to time.Time, step time.Duration, opts storage.PointQueryOptions) (storage.PointResult, bool) {
+	from, to time.Time, step time.Duration, opts model.PointQueryOptions) (model.PointResult, bool) {
 	res, err := a.deps.Store.QueryPointsForSeries(r.Context(), meta, from, to, step, opts)
 	if err != nil {
 		a.writePointQueryError(w, err, true)
-		return storage.PointResult{}, false
+		return model.PointResult{}, false
 	}
 	return res, true
 }
 
-func writeSeriesResponse(w http.ResponseWriter, meta model.SeriesMeta, res storage.PointResult, info probeInfo) {
+func writeSeriesResponse(w http.ResponseWriter, meta model.SeriesMeta, res model.PointResult, info probeInfo) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"series":           meta,
 		"from":             res.From,
@@ -398,7 +398,7 @@ func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func alertFiringCount(states []storage.AlertState) int {
+func alertFiringCount(states []model.AlertState) int {
 	n := 0
 	for _, st := range states {
 		if st.State == model.AlertStateFiring {
@@ -567,7 +567,7 @@ func (a *API) Graph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	overlay := fields == "overlay"
-	pointOpts := storage.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
+	pointOpts := model.PointQueryOptions{OmitSmoke: omitSmoke, OmitUptime: omitUptime}
 	results := a.queryGraphPoints(r.Context(), metas, keys, from, to, step, pointOpts)
 	out, ok := a.buildGraphSeries(w, keys, metas, probes, results, omitSmoke, compact, overlay)
 	if !ok {
@@ -633,7 +633,7 @@ type graphQueryResult struct {
 }
 
 func (a *API) queryGraphPoints(ctx context.Context, metas map[string]model.SeriesMeta, keys []string,
-	from, to time.Time, step time.Duration, pointOpts storage.PointQueryOptions) []graphQueryResult {
+	from, to time.Time, step time.Duration, pointOpts model.PointQueryOptions) []graphQueryResult {
 	results := make([]graphQueryResult, len(keys))
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 4 {
