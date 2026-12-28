@@ -20,14 +20,23 @@ type fakeStore struct {
 	alerts         []model.AlertState
 	outbox         []model.OutboxRecord
 
-	statusCalls int
+	statusCalls       int
+	alertCalls        int
+	targetStatusCalls int
+	seriesAlertCalls  int
 }
 
 func (f *fakeStore) ListAlertStates(ctx context.Context) ([]model.AlertState, error) {
+	f.mu.Lock()
+	f.alertCalls++
+	f.mu.Unlock()
 	return f.alerts, nil
 }
 
 func (f *fakeStore) ListAlertStatesForSeries(ctx context.Context, keys []string) ([]model.AlertState, error) {
+	f.mu.Lock()
+	f.seriesAlertCalls++
+	f.mu.Unlock()
 	want := make(map[string]bool, len(keys))
 	for _, key := range keys {
 		want[key] = true
@@ -49,6 +58,9 @@ func (f *fakeStore) ListSeriesStatuses(ctx context.Context, includeRetired bool)
 }
 
 func (f *fakeStore) ListSeriesStatusesForTarget(ctx context.Context, targetID string, includeRetired bool) ([]model.SeriesStatus, error) {
+	f.mu.Lock()
+	f.targetStatusCalls++
+	f.mu.Unlock()
 	return f.targetStatuses[targetID], nil
 }
 

@@ -71,6 +71,9 @@ func (s *Store) SaveAlertEvaluation(ctx context.Context, rule, seriesKey string,
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("storage: commit alert evaluation: %w", err)
 	}
+	if st != nil || len(msgs) > 0 {
+		s.bumpReadRevision()
+	}
 	return true, nil
 }
 

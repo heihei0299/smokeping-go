@@ -132,9 +132,39 @@ func (s *Store) maintain(ctx context.Context) (MaintenanceStats, error) {
 		return st, err
 	}
 	st.AlertPendingOrphans += orphans
-	// Passive checkpoint keeps the WAL bounded without blocking readers.
-	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	if err := s.refreshLatestCache(ctx); err != nil {
+		return st, err
+	}
+	if st.RawDeleted+st.Rollup5mDel+st.Rollup1hDel+st.SeriesDeleted+st.AlertPendingOrphans > 0 {
+		s.bumpReadRevision()
+	}
+	s.checkpointWAL(ctx)
+	optimizePlanner(ctx, s.db)
 	return st, nil
+}
+
+// walTruncateThresholdPages is the WAL size, in pages, above which maintenance
+// truncates the WAL file after a passive checkpoint. It is a package-level
+// setting so tests can exercise the threshold without writing thousands of
+// pages.
+var walTruncateThresholdPages = 4096
+
+// checkpointWAL runs a passive checkpoint, which never blocks readers, and
+// truncates the WAL file once its size exceeds walTruncateThresholdPages. A
+// passive checkpoint copies frames into the database but leaves the WAL file
+// at its high-water size; a long-running writer would otherwise keep that
+// space forever. Truncation is skipped while another connection is busy so
+// maintenance does not wait on readers.
+func (s *Store) checkpointWAL(ctx context.Context) {
+	var busy, logFrames, checkpointed int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).
+		Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return
+	}
+	if busy != 0 || logFrames <= walTruncateThresholdPages {
+		return
+	}
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 }
 
 func (s *Store) deleteBatched(ctx context.Context, query string, cutoff int64) (int64, error) {

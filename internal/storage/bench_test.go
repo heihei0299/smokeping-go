@@ -233,3 +233,71 @@ func BenchmarkQuery30DaysOverlay(b *testing.B) {
 		}
 	}
 }
+
+// benchmarkStatusStore builds series with perSeries one-minute rounds each and
+// the clock at the newest round, so status reads have to find the newest round
+// of every series.
+func benchmarkStatusStore(b *testing.B, series, perSeries int) (*Store, []model.Assignment) {
+	b.Helper()
+	s, assignments, base := benchmarkStore(b, series)
+	ctx := context.Background()
+	rounds := make([]model.Round, 0, len(assignments)*perSeries)
+	for _, a := range assignments {
+		for i := 0; i < perSeries; i++ {
+			rounds = append(rounds, roundAt(a,
+				base.Add(time.Duration(i-perSeries+1)*time.Minute),
+				3, 3, 12000, 13000, 14000, 18000, 2000))
+		}
+	}
+	if _, err := s.IngestRounds(ctx, rounds); err != nil {
+		b.Fatal(err)
+	}
+	return s, assignments
+}
+
+// BenchmarkListSeriesStatuses1000Series measures the overview/compare status
+// read for 1000 series that each have twelve rounds of history.
+func BenchmarkListSeriesStatuses1000Series(b *testing.B) {
+	s, assignments := benchmarkStatusStore(b, 1000, 12)
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		statuses, err := s.ListSeriesStatuses(ctx, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(statuses) != len(assignments) {
+			b.Fatalf("statuses = %d", len(statuses))
+		}
+	}
+}
+
+// BenchmarkListAlertStatesForSeries1000Series measures the target detail alert
+// read against 1000 series x 3 rules of persisted alert state.
+func BenchmarkListAlertStatesForSeries1000Series(b *testing.B) {
+	s, assignments := benchmarkStatusStore(b, 1000, 1)
+	ctx := context.Background()
+	insert := `INSERT INTO alert_state(rule_name,series_key,state,fail_count,ok_count,
+		since,last_notified,updated_at,value_json) VALUES(?,?,'ok',0,0,1,0,1,'{}')`
+	for _, a := range assignments {
+		for rule := 0; rule < 3; rule++ {
+			if _, err := s.db.ExecContext(ctx, insert, fmt.Sprintf("rule-%d", rule), a.SeriesKey); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	keys := make([]string, 0, 4)
+	for i := 0; i < 4; i++ {
+		keys = append(keys, assignments[i].SeriesKey)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		states, err := s.ListAlertStatesForSeries(ctx, keys)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(states) != 12 {
+			b.Fatalf("alert states = %d", len(states))
+		}
+	}
+}

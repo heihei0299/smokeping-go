@@ -117,11 +117,66 @@ type viewsCall struct {
 
 // Builder loads view models from the store. It owns the request-coalescing
 // flight so concurrent page and API loads for one configuration snapshot share
-// a single store read.
+// a single store read, and a bounded read cache keyed by the store's data
+// revision so repeated views of the same snapshot do not hit the store again.
+// Derived views are still built per request, so freshness-based fields are
+// evaluated against the request time.
 type Builder struct {
 	store  contract.QueryStore
 	mu     sync.Mutex
 	flight *viewsCall
+
+	inputMu     sync.Mutex
+	statuses    []cachedStatuses
+	alerts      cachedAlerts
+	hasAlerts   bool
+	targetCache map[string]cachedTargetInputs
+}
+
+const (
+	// maxStatusCacheEntries bounds the cached status reads one Builder keeps.
+	// A page load needs one bulk read; the rest cover includeRetired and
+	// recently requested target-scoped reads.
+	maxStatusCacheEntries = 32
+	// maxTargetCacheEntries bounds cached per-target status/alert input pairs.
+	maxTargetCacheEntries = 64
+)
+
+// revisionedStore is implemented by stores that publish a read-visible data
+// revision. The second result is false when the store is not open for reads;
+// stores without the method (test doubles) bypass the cache as well.
+type revisionedStore interface {
+	ReadRevision() (uint64, bool)
+}
+
+func storeRevision(store contract.QueryStore) (uint64, bool) {
+	r, ok := store.(revisionedStore)
+	if !ok {
+		return 0, false
+	}
+	return r.ReadRevision()
+}
+
+type statusCacheKey struct {
+	revision       uint64
+	includeRetired bool
+	targetID       string
+}
+
+type cachedStatuses struct {
+	key      statusCacheKey
+	statuses []model.SeriesStatus
+}
+
+type cachedAlerts struct {
+	revision uint64
+	alerts   []model.AlertState
+}
+
+type cachedTargetInputs struct {
+	revision uint64
+	statuses []model.SeriesStatus
+	alerts   []model.AlertState
 }
 
 // New returns a Builder reading from store.
@@ -130,8 +185,9 @@ func New(store contract.QueryStore) *Builder {
 }
 
 // SharedViews coalesces concurrent home/targets/compare view loads for the
-// same immutable configuration snapshot. It is a request-coalescing flight,
-// not a TTL cache, so it never serves data older than a completed build.
+// same immutable configuration snapshot. The flight itself is not a TTL cache:
+// sequential calls rebuild from the revision-keyed read cache, so they never
+// serve data from before a committed store change.
 func (b *Builder) SharedViews(ctx context.Context, rt *contract.Snapshot) ([]TargetView, []GroupView, error) {
 	b.mu.Lock()
 	if call := b.flight; call != nil && call.rt == rt {
@@ -158,12 +214,130 @@ func (b *Builder) SharedViews(ctx context.Context, rt *contract.Snapshot) ([]Tar
 	return targets, groups, err
 }
 
-func (b *Builder) buildViews(ctx context.Context, rt *contract.Snapshot) ([]TargetView, []GroupView, error) {
-	statuses, err := b.store.ListSeriesStatuses(ctx, false)
+// seriesStatuses reads statuses through the revision-keyed cache. The cached
+// slices are shared between requests and must be treated as read-only.
+func (b *Builder) seriesStatuses(ctx context.Context, includeRetired bool, targetID string) ([]model.SeriesStatus, error) {
+	rev, cached := storeRevision(b.store)
+	key := statusCacheKey{revision: rev, includeRetired: includeRetired, targetID: targetID}
+	if cached {
+		b.inputMu.Lock()
+		for i := range b.statuses {
+			if b.statuses[i].key == key {
+				statuses := b.statuses[i].statuses
+				b.inputMu.Unlock()
+				return statuses, nil
+			}
+		}
+		b.inputMu.Unlock()
+	}
+	var (
+		statuses []model.SeriesStatus
+		err      error
+	)
+	if targetID == "" {
+		statuses, err = b.store.ListSeriesStatuses(ctx, includeRetired)
+	} else {
+		statuses, err = b.store.ListSeriesStatusesForTarget(ctx, targetID, includeRetired)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cached {
+		b.inputMu.Lock()
+		// Keep only entries of the current revision so the cache follows the
+		// live snapshot instead of accumulating stale revisions.
+		kept := b.statuses[:0]
+		for _, entry := range b.statuses {
+			if entry.key.revision == rev {
+				kept = append(kept, entry)
+			}
+		}
+		b.statuses = kept
+		if len(b.statuses) >= maxStatusCacheEntries {
+			b.statuses = b.statuses[1:]
+		}
+		b.statuses = append(b.statuses, cachedStatuses{key: key, statuses: statuses})
+		b.inputMu.Unlock()
+	}
+	return statuses, nil
+}
+
+// alertStates reads every alert state through the revision-keyed cache.
+func (b *Builder) alertStates(ctx context.Context) ([]model.AlertState, error) {
+	rev, cached := storeRevision(b.store)
+	if cached {
+		b.inputMu.Lock()
+		if b.hasAlerts && b.alerts.revision == rev {
+			alerts := b.alerts.alerts
+			b.inputMu.Unlock()
+			return alerts, nil
+		}
+		b.inputMu.Unlock()
+	}
+	alerts, err := b.store.ListAlertStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cached {
+		b.inputMu.Lock()
+		b.alerts = cachedAlerts{revision: rev, alerts: alerts}
+		b.hasAlerts = true
+		b.inputMu.Unlock()
+	}
+	return alerts, nil
+}
+
+// targetInputs reads one target's series statuses and alert states through
+// the bounded revision-keyed target cache.
+func (b *Builder) targetInputs(ctx context.Context, targetID string) ([]model.SeriesStatus, []model.AlertState, error) {
+	rev, cached := storeRevision(b.store)
+	if cached {
+		b.inputMu.Lock()
+		entry, found := b.targetCache[targetID]
+		b.inputMu.Unlock()
+		if found && entry.revision == rev {
+			return entry.statuses, entry.alerts, nil
+		}
+	}
+	statuses, err := b.store.ListSeriesStatusesForTarget(ctx, targetID, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	alerts, err := b.store.ListAlertStates(ctx)
+	keys := make([]string, 0, len(statuses))
+	for i := range statuses {
+		keys = append(keys, statuses[i].Meta.Key)
+	}
+	alerts, err := b.store.ListAlertStatesForSeries(ctx, keys)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cached {
+		b.inputMu.Lock()
+		if b.targetCache == nil {
+			b.targetCache = make(map[string]cachedTargetInputs)
+		}
+		if _, exists := b.targetCache[targetID]; !exists && len(b.targetCache) >= maxTargetCacheEntries {
+			for id, entry := range b.targetCache {
+				if entry.revision != rev {
+					delete(b.targetCache, id)
+				}
+			}
+			if len(b.targetCache) >= maxTargetCacheEntries {
+				clear(b.targetCache)
+			}
+		}
+		b.targetCache[targetID] = cachedTargetInputs{revision: rev, statuses: statuses, alerts: alerts}
+		b.inputMu.Unlock()
+	}
+	return statuses, alerts, nil
+}
+
+func (b *Builder) buildViews(ctx context.Context, rt *contract.Snapshot) ([]TargetView, []GroupView, error) {
+	statuses, err := b.seriesStatuses(ctx, false, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	alerts, err := b.alertStates(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -371,11 +545,11 @@ func formatAge(d time.Duration) string {
 
 // AlertRecords loads alert states joined with series metadata.
 func (b *Builder) AlertRecords(ctx context.Context) ([]AlertRecord, error) {
-	states, err := b.store.ListAlertStates(ctx)
+	states, err := b.alertStates(ctx)
 	if err != nil {
 		return nil, err
 	}
-	statuses, err := b.store.ListSeriesStatuses(ctx, true)
+	statuses, err := b.seriesStatuses(ctx, true, "")
 	if err != nil {
 		return nil, err
 	}
@@ -419,19 +593,13 @@ func alertRecordsFromStates(states []model.AlertState, meta map[string]model.Ser
 // The home and compare pages still need deployment-wide views, but a detail
 // page must not scan every series just to pick one target.
 func (b *Builder) TargetPageView(ctx context.Context, rt *contract.Snapshot, target model.TargetSpec) (TargetView, []AlertRecord, error) {
-	statuses, err := b.store.ListSeriesStatusesForTarget(ctx, target.ID, false)
+	statuses, states, err := b.targetInputs(ctx, target.ID)
 	if err != nil {
 		return TargetView{}, nil, err
 	}
-	keys := make([]string, 0, len(statuses))
 	meta := make(map[string]model.SeriesMeta, len(statuses))
 	for i := range statuses {
-		keys = append(keys, statuses[i].Meta.Key)
 		meta[statuses[i].Meta.Key] = statuses[i].Meta
-	}
-	states, err := b.store.ListAlertStatesForSeries(ctx, keys)
-	if err != nil {
-		return TargetView{}, nil, err
 	}
 	latest := make(map[string]latestObservation, len(statuses))
 	for i := range statuses {

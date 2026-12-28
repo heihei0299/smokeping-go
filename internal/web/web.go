@@ -144,13 +144,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method == http.MethodGet && assets.AcceptsGzip(r) &&
+	if r.Method == http.MethodGet &&
 		!strings.HasPrefix(r.URL.Path, "/static/") &&
 		!strings.HasPrefix(r.URL.Path, agentroutes.Prefix) {
-		cw := assets.NewCompressWriter(w, r)
-		s.mux.ServeHTTP(cw, r)
-		cw.Finish()
-		return
+		if enc := assets.ParseEncodings(r); enc.AcceptsGzip() {
+			cw := assets.NewCompressWriterWithEncodings(w, enc)
+			s.mux.ServeHTTP(cw, r)
+			cw.Finish()
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }

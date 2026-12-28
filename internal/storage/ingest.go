@@ -121,7 +121,39 @@ func (s *Store) IngestRoundsWithOptions(ctx context.Context, rounds []model.Roun
 			s.addrLatest[u.seriesID] = u.latest
 		}
 	}
+	if len(result.Inserted) > 0 {
+		s.recordInsertedLatest(refs, result.Inserted)
+		s.bumpReadRevision()
+	}
 	return result, nil
+}
+
+// recordInsertedLatest advances the latest-observation cache for the rounds
+// this transaction inserted. Status readers copy the cached Round under the
+// read lock and never retain the cache pointer, so an entry that already has a
+// raw round is updated in place under the write lock; steady-state ingestion
+// therefore does not allocate a Round copy per accepted round. The newest raw
+// round wins even when the previous entry was a rollup aggregate, matching the
+// source query.
+func (s *Store) recordInsertedLatest(refs map[string]seriesRef, inserted []model.Round) {
+	s.latestMu.Lock()
+	defer s.latestMu.Unlock()
+	for i := range inserted {
+		r := inserted[i]
+		ref, ok := refs[r.SeriesKey]
+		if !ok {
+			continue
+		}
+		entry, ok := s.latest[ref.id]
+		if ok && entry.round != nil && !entry.aggregate {
+			if r.ScheduledAt.After(entry.round.ScheduledAt) {
+				*entry.round = r
+			}
+			continue
+		}
+		round := r
+		s.latest[ref.id] = seriesLatest{round: &round}
+	}
 }
 
 // ingestWindow is the retention and freshness window evaluated for one ingest

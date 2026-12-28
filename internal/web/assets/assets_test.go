@@ -187,3 +187,98 @@ func TestNewRejectsBrokenEmbeddedManifest(t *testing.T) {
 		t.Fatalf("New error = %v, want embedded Vite manifest failure", err)
 	}
 }
+
+// serveConditional performs a GET with an If-None-Match value against the same
+// handler used by the normal serve helper.
+func serveConditional(t *testing.T, a *Assets, name, etag, encoding string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/static/"+name, nil)
+	req.SetPathValue("path", name)
+	if encoding != "" {
+		req.Header.Set("Accept-Encoding", encoding)
+	}
+	req.Header.Set("If-None-Match", etag)
+	rec := httptest.NewRecorder()
+	a.ServeStatic(rec, req)
+	return rec
+}
+
+func TestStaticAssetsETagAndConditionalRequests(t *testing.T) {
+	a := testAssets(t)
+
+	plain := serve(t, a, "app.css", "")
+	if plain.Code != http.StatusOK {
+		t.Fatalf("plain status = %d", plain.Code)
+	}
+	plainTag := plain.Header().Get("ETag")
+	if plainTag == "" || !strings.HasPrefix(plainTag, `"`) {
+		t.Fatalf("plain ETag = %q, want a strong quoted validator", plainTag)
+	}
+	notModified := serveConditional(t, a, "app.css", plainTag, "")
+	if notModified.Code != http.StatusNotModified {
+		t.Fatalf("conditional status = %d, want 304", notModified.Code)
+	}
+	if notModified.Body.Len() != 0 {
+		t.Fatalf("304 body = %d bytes, want 0", notModified.Body.Len())
+	}
+	if got := notModified.Header().Get("ETag"); got != plainTag {
+		t.Fatalf("304 ETag = %q, want %q", got, plainTag)
+	}
+	if got := notModified.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("304 Cache-Control = %q, want no-cache", got)
+	}
+
+	gz := serve(t, a, "app.css", "gzip")
+	gzTag := gz.Header().Get("ETag")
+	if gzTag == "" || gzTag == plainTag {
+		t.Fatalf("gzip ETag = %q, plain ETag = %q; variants need their own validator", gzTag, plainTag)
+	}
+	if got := gz.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+		t.Fatalf("gzip Vary = %q", got)
+	}
+	gzNotModified := serveConditional(t, a, "app.css", gzTag, "gzip")
+	if gzNotModified.Code != http.StatusNotModified {
+		t.Fatalf("gzip conditional status = %d, want 304", gzNotModified.Code)
+	}
+	if got := gzNotModified.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+		t.Fatalf("gzip 304 Vary = %q", got)
+	}
+	// The gzip validator must not satisfy an identity request.
+	mismatched := serveConditional(t, a, "app.css", gzTag, "")
+	if mismatched.Code != http.StatusOK {
+		t.Fatalf("identity request with gzip ETag status = %d, want 200", mismatched.Code)
+	}
+}
+
+func TestDistAssetETagVariesByEncoding(t *testing.T) {
+	a := testAssets(t)
+	entry, ok := a.vite["src/entries/overview.tsx"]
+	if !ok || entry.File == "" {
+		t.Fatal("embedded manifest has no overview entry")
+	}
+	name := "dist/" + entry.File
+
+	plain := serve(t, a, name, "")
+	gz := serve(t, a, name, "gzip")
+	br := serve(t, a, name, "br, gzip")
+	tags := []string{
+		plain.Header().Get("ETag"),
+		gz.Header().Get("ETag"),
+		br.Header().Get("ETag"),
+	}
+	seen := map[string]bool{}
+	for i, tag := range tags {
+		if tag == "" {
+			t.Fatalf("variant %d has no ETag", i)
+		}
+		if seen[tag] {
+			t.Fatalf("variants share ETag %q", tag)
+		}
+		seen[tag] = true
+	}
+	if rec := serveConditional(t, a, name, tags[2], "br, gzip"); rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional brotli status = %d, want 304", rec.Code)
+	} else if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("304 Cache-Control = %q", cc)
+	}
+}

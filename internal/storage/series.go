@@ -110,6 +110,7 @@ func (s *Store) RegisterAssignments(ctx context.Context, assignments []model.Ass
 		return fmt.Errorf("storage: commit series registration: %w", err)
 	}
 	s.cache = newCache
+	s.bumpReadRevision()
 	return nil
 }
 
@@ -213,7 +214,102 @@ func (s *Store) ListSeriesStatusesForTarget(ctx context.Context, targetID string
 	return s.listSeriesStatuses(ctx, includeRetired, targetID)
 }
 
+// seriesLatest is the cached newest observation of one series: the newest raw
+// round while one is retained, otherwise the newest rollup bucket aggregate
+// (aggregate=true). The cached Round is only read or updated while latestMu is
+// held, and status readers copy the Round value before returning it, so
+// callers never share mutable state with the cache.
+type seriesLatest struct {
+	round     *model.Round
+	aggregate bool
+}
+
+// listSeriesStatuses answers from the in-memory series and latest-observation
+// caches. Ingest advances the cache on commit and maintenance rebuilds it
+// after retention, so the result matches the database query (raw rounds win
+// whenever one is retained; otherwise the newest rollup bucket is returned as
+// an aggregate observation) without per-series subqueries.
 func (s *Store) listSeriesStatuses(ctx context.Context, includeRetired bool, targetID string) ([]SeriesStatus, error) {
+	if s.closed.Load() {
+		return nil, errors.New("storage: store is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	refs := make([]seriesRef, 0, len(s.cache))
+	for _, ref := range s.cache {
+		meta := ref.meta
+		if meta == nil {
+			continue
+		}
+		if !includeRetired && !meta.RetiredAt.IsZero() {
+			continue
+		}
+		if targetID != "" && meta.TargetID != targetID {
+			continue
+		}
+		refs = append(refs, ref)
+	}
+	s.mu.RUnlock()
+
+	// Sort the small refs (the metadata pointers are immutable snapshots)
+	// instead of swapping the much wider SeriesStatus values.
+	sort.Slice(refs, func(i, j int) bool {
+		a, b := refs[i].meta, refs[j].meta
+		if a.Group != b.Group {
+			return a.Group < b.Group
+		}
+		if a.TargetID != b.TargetID {
+			return a.TargetID < b.TargetID
+		}
+		if a.ProbeName != b.ProbeName {
+			return a.ProbeName < b.ProbeName
+		}
+		return a.Key < b.Key
+	})
+
+	s.latestMu.RLock()
+	out := make([]SeriesStatus, 0, len(refs))
+	for _, ref := range refs {
+		st := SeriesStatus{Meta: *ref.meta}
+		if obs, ok := s.latest[ref.id]; ok && obs.round != nil {
+			round := *obs.round
+			st.Latest = &round
+			st.LatestAggregate = obs.aggregate
+		}
+		out = append(out, st)
+	}
+	s.latestMu.RUnlock()
+	return out, nil
+}
+
+// refreshLatestCache rebuilds the latest-observation cache from the database.
+// It runs after Open and after every maintenance pass so the cache reflects
+// existing history at startup and any retention deletion, including passes
+// that were interrupted part way through.
+func (s *Store) refreshLatestCache(ctx context.Context) error {
+	statuses, err := s.querySeriesStatusesFromDB(ctx, true, "")
+	if err != nil {
+		return err
+	}
+	latest := make(map[int64]seriesLatest, len(statuses))
+	for i := range statuses {
+		st := &statuses[i]
+		if st.Latest == nil {
+			continue
+		}
+		latest[st.Meta.ID] = seriesLatest{round: st.Latest, aggregate: st.LatestAggregate}
+	}
+	s.latestMu.Lock()
+	s.latest = latest
+	s.latestMu.Unlock()
+	return nil
+}
+
+// querySeriesStatusesFromDB is the source query for the status list and the
+// latest-observation cache.
+func (s *Store) querySeriesStatusesFromDB(ctx context.Context, includeRetired bool, targetID string) ([]SeriesStatus, error) {
 	query := `
 		SELECT s.id, s.series_key, s.target_id, s.probe_name, s.agent_id, s.host,
 			s.probe_type, s.port, s.mode, s.family, s.target_title, s.group_name,

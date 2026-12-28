@@ -65,6 +65,7 @@ func (s *Store) SaveAlertStateAndOutbox(ctx context.Context, st AlertState, msgs
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("storage: commit alert transition: %w", err)
 	}
+	s.bumpReadRevision()
 	return nil
 }
 
@@ -184,6 +185,7 @@ func (s *Store) MarkOutboxDelivered(ctx context.Context, id int64, at time.Time)
 	if err != nil {
 		return fmt.Errorf("storage: mark outbox delivered: %w", err)
 	}
+	s.bumpReadRevision()
 	return nil
 }
 
@@ -197,6 +199,7 @@ func (s *Store) RetryOutbox(ctx context.Context, id int64, attempts int, next ti
 	if err != nil {
 		return fmt.Errorf("storage: retry outbox: %w", err)
 	}
+	s.bumpReadRevision()
 	return nil
 }
 
@@ -210,6 +213,7 @@ func (s *Store) FailOutbox(ctx context.Context, id int64, attempts int, errMsg s
 	if err != nil {
 		return fmt.Errorf("storage: fail outbox: %w", err)
 	}
+	s.bumpReadRevision()
 	return nil
 }
 
@@ -333,6 +337,9 @@ func (s *Store) PruneAlertStates(ctx context.Context, keepRules, keepSeries map[
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("storage: commit alert prune: %w", err)
+	}
+	if n > 0 {
+		s.bumpReadRevision()
 	}
 	return n, nil
 }

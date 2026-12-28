@@ -39,11 +39,29 @@ type Assets struct {
 	assetHash  map[string]string
 	staticData map[string][]byte
 	staticGzip map[string][]byte
+	distData   map[string][]byte
 	distGzip   map[string][]byte
 	distBrotli map[string][]byte
-	staticFS   fs.FS
-	vite       viteManifest
-	devOrigin  string
+	// etags holds the strong ETag per served representation. Encodings
+	// produce different bytes, so each variant needs its own validator for
+	// conditional requests.
+	etags     map[string]assetETags
+	staticFS  fs.FS
+	vite      viteManifest
+	devOrigin string
+}
+
+// assetETags is the set of ETag validators of one asset name: one per content
+// coding the asset is served with. Empty strings mean the variant is absent.
+type assetETags struct {
+	identity string
+	gzip     string
+	brotli   string
+}
+
+func contentETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:8]) + `"`
 }
 
 func loadViteManifest(staticFS fs.FS) (viteManifest, error) {
@@ -120,8 +138,10 @@ func New(staticFS fs.FS) (*Assets, error) {
 	hashes := make(map[string]string)
 	staticData := make(map[string][]byte)
 	staticGzip := make(map[string][]byte)
+	distData := make(map[string][]byte)
 	distGzip := make(map[string][]byte)
 	distBrotli := make(map[string][]byte)
+	etags := make(map[string]assetETags)
 	entries, err := fs.ReadDir(staticFS, ".")
 	if err == nil {
 		for _, e := range entries {
@@ -135,11 +155,14 @@ func New(staticFS fs.FS) (*Assets, error) {
 			staticData[e.Name()] = b
 			sum := sha256.Sum256(b)
 			hashes[e.Name()] = hex.EncodeToString(sum[:4])
+			tags := assetETags{identity: contentETag(b)}
 			if compressibleContentType(mime.TypeByExtension(path.Ext(e.Name()))) {
 				if gz, gerr := gzipBytes(b); gerr == nil {
 					staticGzip[e.Name()] = gz
+					tags.gzip = contentETag(gz)
 				}
 			}
+			etags[e.Name()] = tags
 		}
 	}
 	distAssets, err := fs.ReadDir(staticFS, "dist/assets")
@@ -158,6 +181,8 @@ func New(staticFS fs.FS) (*Assets, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read embedded Vite asset %s: %w", name, err)
 		}
+		distData[name] = b
+		tags := assetETags{identity: contentETag(b)}
 		if compressibleContentType(mime.TypeByExtension(path.Ext(name))) && len(b) >= gzipMinSize {
 			gz, gerr := fs.ReadFile(staticFS, name+".gz")
 			if gerr != nil {
@@ -167,14 +192,18 @@ func New(staticFS fs.FS) (*Assets, error) {
 				}
 			}
 			distGzip[name] = gz
+			tags.gzip = contentETag(gz)
 			if br, berr := fs.ReadFile(staticFS, name+".br"); berr == nil {
 				distBrotli[name] = br
+				tags.brotli = contentETag(br)
 			}
 		}
+		etags[name] = tags
 	}
 	return &Assets{
 		assetHash: hashes, staticData: staticData, staticGzip: staticGzip,
-		distGzip: distGzip, distBrotli: distBrotli, staticFS: staticFS,
+		distData: distData, distGzip: distGzip, distBrotli: distBrotli,
+		etags: etags, staticFS: staticFS,
 		vite: manifest, devOrigin: webDevOrigin(),
 	}, nil
 }
@@ -291,10 +320,15 @@ func (a *Assets) ServeStatic(w http.ResponseWriter, r *http.Request) {
 	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	if gz, ok := a.staticGzip[name]; ok && AcceptsGzip(r) {
+	tag := a.etags[name].identity
+	if gz, ok := a.staticGzip[name]; ok && ParseEncodings(r).AcceptsGzip() {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
 		data = gz
+		tag = a.etags[name].gzip
+	}
+	if tag != "" {
+		w.Header().Set("ETag", tag)
 	}
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
@@ -313,8 +347,8 @@ func (a *Assets) serveDistAsset(w http.ResponseWriter, r *http.Request, name str
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(a.staticFS, name)
-	if err != nil {
+	data, ok := a.distData[name]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -323,17 +357,24 @@ func (a *Assets) serveDistAsset(w http.ResponseWriter, r *http.Request, name str
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	qbr, qgz := encodingQuality(r, "br"), encodingQuality(r, "gzip")
+	enc := ParseEncodings(r)
+	qbr, qgz := enc.Brotli, enc.Gzip
 	br, hasBr := a.distBrotli[name]
 	gz, hasGz := a.distGzip[name]
+	tag := a.etags[name].identity
 	if hasBr && qbr > 0 && (!hasGz || qgz <= 0 || qbr >= qgz) {
 		w.Header().Set("Content-Encoding", "br")
 		w.Header().Add("Vary", "Accept-Encoding")
 		data = br
+		tag = a.etags[name].brotli
 	} else if hasGz && qgz > 0 {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
 		data = gz
+		tag = a.etags[name].gzip
+	}
+	if tag != "" {
+		w.Header().Set("ETag", tag)
 	}
 	http.ServeContent(w, r, path.Base(name), time.Time{}, bytes.NewReader(data))
 }

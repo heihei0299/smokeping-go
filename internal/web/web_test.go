@@ -433,3 +433,34 @@ func TestComparePageShellAndTargetsAPI(t *testing.T) {
 		t.Fatalf("plain compare shell status = %d body=%s", plain.Code, plain.Body.String())
 	}
 }
+
+func TestStaticAssetConditionalRequestsKeepCacheHeaders(t *testing.T) {
+	s := newTestServer(testRuntime())
+	first := doRequest(s, http.MethodGet, "/static/app.css?v=abc123", nil, "", "", false)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status = %d", first.Code)
+	}
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("static asset has no ETag")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/static/app.css?v=abc123", nil)
+	req.Header.Set("If-None-Match", etag)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional status = %d, want 304", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("304 body = %d bytes", rec.Body.Len())
+	}
+	if got := rec.Header().Get("ETag"); got != etag {
+		t.Fatalf("304 ETag = %q, want %q", got, etag)
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("304 Cache-Control = %q", cc)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("304 X-Content-Type-Options = %q", got)
+	}
+}

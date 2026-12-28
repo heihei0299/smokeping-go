@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heihei0299/smokeping-go/internal/model"
@@ -45,7 +46,36 @@ type Store struct {
 
 	mu    sync.RWMutex
 	cache map[string]seriesRef
+
+	// latestMu guards latest, the newest stored observation per series id.
+	// Ingest advances it after commit and maintenance rebuilds it from the
+	// database after retention, so status reads no longer run a correlated
+	// MAX(scheduled_at) lookup for every series.
+	latestMu sync.RWMutex
+	latest   map[int64]seriesLatest
+
+	// readRev is a publication counter for data the read-only web views
+	// display (series, rounds, rollups, alert state, outbox). It advances
+	// after each committing mutation so bounded view caches can key on it and
+	// never serve a previous snapshot after a write.
+	readRev atomic.Uint64
+	// closed stops ReadRevision from vouching for cached reads once Close
+	// starts tearing the database down, so views fall back to the store and
+	// surface its error instead of serving stale cached data.
+	closed atomic.Bool
 }
+
+// ReadRevision returns the current read-visible data revision and whether the
+// store is still open. Caches that snapshot store reads key on it; a closed
+// store reports ok=false so callers bypass their cache and observe the error.
+func (s *Store) ReadRevision() (uint64, bool) {
+	if s.closed.Load() {
+		return 0, false
+	}
+	return s.readRev.Load(), true
+}
+
+func (s *Store) bumpReadRevision() { s.readRev.Add(1) }
 
 type seriesRef struct {
 	id      int64
@@ -166,6 +196,10 @@ CREATE TABLE IF NOT EXISTS alert_state (
 	PRIMARY KEY(rule_name, series_key)
 );
 
+-- Target pages read alert state by series key only, which the
+-- (rule_name, series_key) primary key cannot serve as a search key.
+CREATE INDEX IF NOT EXISTS alert_state_series_idx ON alert_state(series_key);
+
 CREATE TABLE IF NOT EXISTS outbox (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	dedupe_key TEXT NOT NULL UNIQUE,
@@ -272,11 +306,16 @@ func Open(path string, retention Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := optimizeSchema(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Store{
 		db:        db,
 		retention: retention,
 		now:       time.Now,
 		cache:     make(map[string]seriesRef),
+		latest:    make(map[int64]seriesLatest),
 	}
 	// Startup compensation for an earlier interrupted retention pass that left
 	// alert queue rows whose raw rounds no longer exist. The cleanup runs in
@@ -328,7 +367,34 @@ func Open(path string, retention Retention) (*Store, error) {
 	s.queries = queries
 	s.alerts = alerts
 	s.writes = writes
+	if err := s.refreshLatestCache(ctx); err != nil {
+		writes.close()
+		alerts.close()
+		queries.close()
+		db.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+// optimizeSchema refreshes SQLite planner statistics after the schema and its
+// indexes have been ensured. The 0x10002 flags follow SQLite's recommendation
+// for long-lived connections: consider every table (not only tables this
+// connection already queried) and run the needed ANALYZE subcommands. SQLite
+// bounds each subcommand since 3.46, so this stays cheap on large databases;
+// it also gives a newly created index statistics without a separate ANALYZE.
+func optimizeSchema(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `PRAGMA optimize=0x10002`); err != nil {
+		return fmt.Errorf("storage: optimize schema: %w", err)
+	}
+	return nil
+}
+
+// optimizePlanner asks SQLite's ANALYZE advisor whether statistics should be
+// refreshed for the queries seen on this connection and the data that changed
+// since the last analysis. It is best effort and usually a no-op.
+func optimizePlanner(ctx context.Context, db *sql.DB) {
+	_, _ = db.ExecContext(ctx, `PRAGMA optimize`)
 }
 
 func (s *Store) loadCache(ctx context.Context) error {
@@ -539,9 +605,15 @@ func (s *Store) SetClock(now func() time.Time) {
 
 // Close closes the database.
 func (s *Store) Close() error {
+	s.closed.Store(true)
 	s.writes.close()
 	s.queries.close()
 	s.alerts.close()
+	// SQLite recommends running PRAGMA optimize before a connection closes so
+	// the advisor can act on the workload it observed.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	optimizePlanner(ctx, s.db)
+	cancel()
 	return s.db.Close()
 }
 
